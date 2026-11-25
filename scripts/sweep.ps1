@@ -28,7 +28,8 @@ foreach ($r in 1..$Repeats) {
     foreach ($s in $order) {
         $label = "sweep${tag}_$($s.Label)"
         Write-Output "== $label $($s.Env)"
-        & powershell -ExecutionPolicy Bypass -File $bench -Label $label -Env $s.Env @extra
+        $envArg = @(); if ($s.Env) { $envArg = @("-Env", $s.Env) }
+        & powershell -ExecutionPolicy Bypass -File $bench -Label $label @envArg @extra
     }
 }
 python -I (Join-Path $PSScriptRoot "sweep_rank.py") (Join-Path $root "bench\results.csv") "sweep${tag}_"
