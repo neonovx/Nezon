@@ -2353,7 +2353,10 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => {
                 set_tail(0);
-                unsafe { list.list.Dispatch(x, y, z) };
+                // A program whose groups are cut in host groups of one console
+                // wave each (`HostShader::group_split`) runs that many times the
+                // groups in x.
+                unsafe { list.list.Dispatch(x.saturating_mul(group_split(p)).min(65_535), y, z) };
             }
         }
         if let Some((param, word, _)) = tail {
@@ -3441,6 +3444,8 @@ impl State {
                     crate::indirect::bound_split(list, (&args.buffer, offset))
                 } else if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+                } else if kind == DISPATCH && group_split(p) > 1 {
+                    crate::indirect::bound_scaled(list, (&args.buffer, offset), count_arg, (kind, step, records), group_split(p))
                 } else {
                     crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
                 };
@@ -3528,6 +3533,15 @@ impl State {
         }
         true
     }
+}
+
+/// How many host groups stand for one of the console's in x
+/// (`victory_shader::emit::HostShader::group_split`): 1 for most programs.
+fn group_split(p: &crate::pipeline::host::HostPipeline) -> u32 {
+    p.stages
+        .first()
+        .filter(|_| p.compute)
+        .map_or(1, |stage| stage.translated().host.group_split.max(1))
 }
 
 /// Where a compute pipeline's program takes the number of its first thread

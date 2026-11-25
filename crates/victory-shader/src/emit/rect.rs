@@ -417,6 +417,7 @@ mod tests {
             written_root_uavs: Vec::new(),
             writes_guest_memory: false,
             root_indexed_views: Vec::new(),
+            group_split: 1,
         };
         (
             host(crate::native::HwStage::Vs, vs),

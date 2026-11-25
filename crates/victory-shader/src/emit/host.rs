@@ -619,6 +619,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         written_root_uavs: Vec::new(),
         writes_guest_memory: false,
         root_indexed_views: Vec::new(),
+        group_split: 1,
     }
 }
 

@@ -132,6 +132,7 @@ fn lowered_for_dispatch(native: &NativeProgram, p: &ir::Program, wide: &HashSet<
         written_root_uavs: lowered.written_root_uavs,
         writes_guest_memory: lowered.writes_guest_memory,
         root_indexed_views: res.root_indexed_views,
+        group_split: 1,
     })
 }
 

@@ -37,7 +37,9 @@ cbuffer Record : register(b0) {
     // Bit 0: a count buffer bounds the records. Bit 1: the records are a
     // window clamped ahead of their draws: one that asks for more than can
     // run is left empty and costs nothing. Bit 2: one dispatch, written as
-    // SPLIT records of at most 65,535 groups in x each.
+    // SPLIT records of at most 65,535 groups in x each. Bits 8-15: a dispatch
+    // whose groups the host runs that many times in x (each console group in
+    // host groups of one console wave), 0 or 1 for none.
     uint has_count;
     uint count_offset;
 };
@@ -89,6 +91,8 @@ void main(uint3 id : SV_DispatchThreadID) {
             g = uint3(0, 0, 0);
         }
         cost = g.x * g.y * g.z * 64u;
+        uint times = max((has_count >> 8) & 0xFFu, 1u);
+        g.x = min(g.x * times, 65535u);
         groups = g;
     } else {
         // Mesh dispatches: the console's are one-dimensional.
@@ -270,6 +274,20 @@ pub(crate) fn bound(
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
     record_clamp(c, &list.list, &dst, budget, src, count, spec).then_some(dst)
+}
+
+/// [`bound`] for one dispatch record whose groups the host runs `times` as
+/// many times in x (`victory_shader::emit::HostShader::group_split`).
+pub(crate) fn bound_scaled(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    times: u32,
+) -> Option<ID3D12Resource> {
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    record_clamp_as(c, &list.list, &dst, budget, src, count, spec, times.min(255) << 8).then_some(dst)
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will

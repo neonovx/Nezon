@@ -305,6 +305,10 @@ struct Lower<'a> {
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
     wave_base: Option<V>,
+    /// Thread groups cut into host groups of one console wave
+    /// ([`with_split_groups`]): how many console waves a console group has,
+    /// and its threads.
+    split: Option<(u32, [u32; 3])>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -988,6 +992,28 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_split_groups`].
+    static SPLIT: std::cell::Cell<Option<(u32, [u32; 3])>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with a compute program's thread groups of `n` console waves
+/// (`threads` in all) cut into host groups of one console wave each (64
+/// threads): the host dispatches `n` times as many groups in x
+/// (`HostShader::group_split`), and each thread is given the console's
+/// group (x divided by `n`) and its thread in it (the console wave the host
+/// group stands for: x modulo `n`). Only for programs whose console waves
+/// share nothing (no LDS, no barrier): a group of several console waves
+/// cannot take branches wave-wide (`super::widen`), one of one can.
+pub(super) fn with_split_groups<R>(n: u32, threads: [u32; 3], f: impl FnOnce() -> R) -> R {
+    let was = SPLIT.replace(Some((n, threads)));
+    let r = f();
+    SPLIT.set(was);
+    r
+}
+
+/// The split [`with_split_groups`] sets: its `n` (1 without).
+pub(super) fn split_groups() -> u32 {
+    SPLIT.get().map_or(1, |s| s.0)
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -1296,7 +1322,8 @@ impl<'a> Lower<'a> {
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
-            s.threads = Some(cs.threads);
+            // (cut into host groups of one console wave: [`with_split_groups`])
+            s.threads = Some(if SPLIT.get().is_some() { [64, 1, 1] } else { cs.threads });
             s.lds_dwords = cs.lds_bytes() / 4;
             s.lds_title = s.lds_dwords;
             // Code reading other lanes needs the console's wave size and
@@ -1315,7 +1342,7 @@ impl<'a> Lower<'a> {
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
-            let group = cs.threads.iter().product::<u32>();
+            let group = s.threads.unwrap_or(cs.threads).iter().product::<u32>();
             let one_wave = group <= wave;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
@@ -1588,6 +1615,7 @@ impl<'a> Lower<'a> {
             pair: None,
             halves,
             wave_base: None,
+            split: SPLIT.get().filter(|_| matches!(x.native.io, StageIo::Cs(_))),
             flat: None,
             no_barrier,
             fence_only,
@@ -2382,6 +2410,10 @@ impl<'a> Lower<'a> {
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => {
                 let id = self.compute_id("groupId.i32", 94, c);
+                if let (Some((n, _)), 0, Val::I32(g)) = (self.split, c, &id) {
+                    let k = self.s.m.i32(n);
+                    return Val::I32(self.s.m.bin(self.s.entry, Bin::UDiv, *g, k));
+                }
                 if !self.one_dimensional() {
                     return id;
                 }
@@ -2461,7 +2493,13 @@ impl<'a> Lower<'a> {
         const MOST: u32 = 20;
         let reads = |c| self.x.io.inputs.iter().any(|i| i.1 == Input::GroupId(c));
         let words = self.x.native.layout.iter().map(|e| u32::from(e.user_data) + e.sgprs).max().unwrap_or(0);
-        matches!(self.x.native.io, StageIo::Cs(_)) && reads(0) && !reads(1) && !reads(2) && words <= MOST && !crate::spill::is_spilled(self.x.native)
+        self.split.is_none()
+            && matches!(self.x.native.io, StageIo::Cs(_))
+            && reads(0)
+            && !reads(1)
+            && !reads(2)
+            && words <= MOST
+            && !crate::spill::is_spilled(self.x.native)
     }
 
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
@@ -4177,6 +4215,33 @@ impl<'a> Lower<'a> {
     /// plus the lane index. (A bijection while each host wave holds a
     /// wave-aligned run of flat ids, as the console's waves do.)
     fn thread_id(&mut self, c: u8) -> Val {
+        if let Some((n, [x, y, _])) = self.split {
+            // The console thread: the console wave this host group stands
+            // for (its x modulo `n`), then the thread in it.
+            let e = self.s.entry;
+            let i32t = self.s.t.i32;
+            let inner = if self.console_lanes {
+                self.s.flags |= flags::WAVE_OPS;
+                self.console_thread()
+            } else {
+                self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
+            };
+            let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
+            let k = self.s.m.i32(n);
+            let w = self.s.m.bin(e, Bin::URem, g, k);
+            let k64 = self.s.m.i32(64);
+            let at = self.s.m.bin(e, Bin::Mul, w, k64);
+            let f = self.s.m.bin(e, Bin::Add, at, inner);
+            let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
+            return Val::I32(match c {
+                0 => self.s.m.bin(e, Bin::URem, f, xk),
+                1 => {
+                    let t = self.s.m.bin(e, Bin::UDiv, f, xk);
+                    self.s.m.bin(e, Bin::URem, t, yk)
+                }
+                _ => self.s.m.bin(e, Bin::UDiv, f, xy),
+            });
+        }
         if !self.console_lanes {
             return self.compute_id("threadIdInGroup.i32", 95, c);
         }
