@@ -267,6 +267,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    word(&mut out, s.group_split);
     out
 }
 
@@ -335,6 +336,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let group_split = r.word()?.max(1);
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -345,6 +347,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        group_split,
     })
 }
 
@@ -379,6 +382,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            group_split: 1,
         }
     }
 

@@ -840,7 +840,7 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// 256 bytes there (then copied as before). From Nezon ecfe40c;
 /// here opt-in (`VICTORY_TABLE_CONSTANTS=copy`): cool_fox's own fills may
 /// already avoid the wait.
-fn constant_in_copy(list: &HostList, address: u64, size: u32) -> Option<u64> {
+fn constant_in_copy(list: &HostList, address: u64, size: u32) -> Option<(ID3D12Resource, u64)> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("VICTORY_TABLE_CONSTANTS").is_ok_and(|v| v == "copy")) {
         return None;
@@ -856,7 +856,7 @@ fn constant_in_copy(list: &HostList, address: u64, size: u32) -> Option<u64> {
         return None;
     }
     shadow.refresh(list, address, len);
-    Some(gpu)
+    Some((shadow.buffer.clone(), gpu))
 }
 
 /// The host address of a root view: its buffer's host copy, or for a
@@ -3183,8 +3183,10 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
-        // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        // SAFETY: an open list with everything set. A program whose groups
+        // are cut in host groups of one console wave each
+        // (`HostShader::group_split`) runs that many times the groups in x.
+        unsafe { list.list.Dispatch(x.saturating_mul(group_split(p)).min(65_535), y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -3868,8 +3870,8 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
-                        if let Some(gpu) = constant_in_copy(list, address, size) {
-                            host.constant_at(index, gpu, size);
+                        if let Some((buffer, gpu)) = constant_in_copy(list, address, size) {
+                            host.constant_at(index, &buffer, gpu, size);
                             continue;
                         }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
@@ -4285,7 +4287,7 @@ impl State {
             return false;
         }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let batch = if batches() > 0 && max == 1 && count.is_none() && !(kind == DISPATCH && group_split(p) > 1) {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -4353,6 +4355,8 @@ impl State {
                 // whose unfilled slots must not spend the list's budget.
                 let bounded = if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+                } else if kind == DISPATCH && group_split(p) > 1 {
+                    crate::indirect::bound_scaled(list, (&args.buffer, offset), count_arg, (kind, step, records), group_split(p))
                 } else {
                     crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
                 };
@@ -4424,6 +4428,15 @@ impl State {
         }
         true
     }
+}
+
+/// How many host groups stand for one of the console's in x
+/// (`victory_shader::emit::HostShader::group_split`): 1 for most programs.
+fn group_split(p: &crate::pipeline::host::HostPipeline) -> u32 {
+    p.stages
+        .first()
+        .filter(|_| p.compute)
+        .map_or(1, |stage| stage.translated().host.group_split.max(1))
 }
 
 /// `DispatchX`: the counts are threads (the console's dispatch initiator bit

@@ -354,6 +354,10 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Compute: how many host thread groups stand for one console group
+    /// (in x): the host dispatches that many times the groups in x
+    /// (`lower::with_split_groups`). 1: as the console's.
+    pub group_split: u32,
 }
 
 impl HostShader {
@@ -429,11 +433,18 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
+/// Whether [`widen`] cuts thread groups of several console waves that
+/// share nothing into host groups of one (`VICTORY_SPLIT_GROUPS=0`: no).
+fn split_groups_on() -> bool {
+    std::env::var_os("VICTORY_SPLIT_GROUPS").is_none_or(|v| v != "0")
+}
+
 /// Programs taken wave-wide ([`widen`]) by default, by the names their
 /// containers carry: exact with it, approximate without (each checked to
 /// translate and validate).
 fn wide_by_name(c: &Container) -> bool {
-    const NAMES: [&[u8]; 4] = [
+    const NAMES: [&[u8]; 5] = [
+        b"CS_ShadowRenderTiled",
         b"CS_ClusterLightsWorldSpace",
         b"CS_IrradianceCache_",
         b"CS_GenerateShadowMasks_HairOnly",
@@ -725,6 +736,25 @@ fn widen(
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        // Several console waves that share nothing (no LDS, no barrier): each in a
+        // host group of its own (`lower::with_split_groups`), where branches can be
+        // taken wave-wide. (`VICTORY_SPLIT_GROUPS=0` leaves them approximate.)
+        crate::native::StageIo::Cs(cs)
+            if split_groups_on()
+                && lower::split_groups() == 1
+                && cs.lds_bytes() == 0
+                && cs.threads.iter().product::<u32>() % 64 == 0
+                && (2..=16).contains(&(cs.threads.iter().product::<u32>() / 64))
+                && !p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name() == "s_barrier")) =>
+        {
+            let n = cs.threads.iter().product::<u32>() / 64;
+            if why {
+                eprintln!("WAVE64-WIDE thread groups of {:?} cut into {n} host groups", cs.threads);
+            }
+            return lower::with_split_groups(n, cs.threads, || widen(c, native, p, why, active_loop_only));
+        }
+        crate::native::StageIo::Cs(cs)
+            if lower::split_groups() > 1 && cs.threads.iter().product::<u32>() == 64 * lower::split_groups() => {}
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
@@ -911,6 +941,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        group_split: lower::split_groups(),
     };
     Ok((shader, wave_size))
 }
@@ -1693,6 +1724,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            group_split: 1,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1705,6 +1737,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                group_split: 1,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2305,6 +2338,7 @@ mod tests {
             return;
         };
         let cs = super::HostShader {
+            group_split: 1,
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -2467,6 +2501,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                group_split: 1,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -2874,6 +2909,7 @@ mod barycentric_tests {
         }
         s.m.terminate(s.entry, Term::Ret);
         let vs = HostShader {
+            group_split: 1,
             stage: HwStage::Vs,
             dxil: s.finish(),
             user_data: Vec::new(),

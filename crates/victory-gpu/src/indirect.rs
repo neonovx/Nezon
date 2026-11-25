@@ -51,7 +51,9 @@ cbuffer Record : register(b0) {
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 1: the records are a
     // window clamped ahead of their draws: one that asks for more than can
-    // run is left empty and costs nothing.
+    // run is left empty and costs nothing. Bits 8-15: a dispatch whose
+    // groups the host runs that many times in x (each console group in host
+    // groups of one console wave), 0 or 1 for none.
     uint has_count;
     uint count_offset;
 };
@@ -124,6 +126,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         cost = g.x * g.y * g.z * 64u;
+        uint times = max((has_count >> 8) & 0xFFu, 1u);
+        g.x = min(g.x * times, 65535u);
         groups = g;
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
@@ -404,6 +408,25 @@ pub(crate) fn bound(
     clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
 }
 
+/// [`bound`] for one dispatch record whose groups the host runs `times` as
+/// many times in x (`victory_shader::emit::HostShader::group_split`).
+pub(crate) fn bound_scaled(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    times: u32,
+) -> Option<ID3D12Resource> {
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    let before = list.indirect_state(&dst);
+    let recorded = record_clamp_how(c, &list.list, (&dst, before), budget, src, count, spec, times.min(255) << 8);
+    if recorded {
+        list.indirect_readable(&dst);
+    }
+    recorded.then_some(dst)
+}
+
 /// [`bound`] for a window of records clamped ahead of the draws that will
 /// read them (`crate::draw`'s windows; no count buffer). The records past
 /// the ones the title filled are whatever the buffer holds, and each
@@ -462,6 +485,22 @@ fn record_clamp_as(
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
 ) -> bool {
+    record_clamp_how(c, l, (dst, before), budget, (src, src_offset), count, (kind, stride, records), u32::from(ahead) << 1)
+}
+
+/// [`record_clamp_as`] with the clamp's mode bits `how` (bit 1: ahead;
+/// bits 8-15: a group multiplier, [`bound_scaled`]).
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_how(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    (src, src_offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+    how: u32,
+) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
         src_offset,
@@ -505,7 +544,7 @@ fn record_clamp_as(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset];
+    let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
