@@ -86,14 +86,15 @@ fn too_dear(shaders: &[Arc<Shader>]) -> bool {
 /// material), all bound at the world's first frame, each 5 to 9 s of AMD's
 /// compiler. They stood in the queue before the passes that make the
 /// picture, and with the structure builder off there is no hit to shade.
-/// Made by default, the picture before loading time (with the builder on
-/// they shade what reflections and indirect light hit);
-/// `VICTORY_RT_RESOLVE=0` leaves them out while the builder is off.
+/// Left out by default while the builder is off (Nezon: 225 -> 210 ms a
+/// frame in the first room, picture unchanged); `VICTORY_RT_RESOLVE=1`
+/// makes them (with the builder on they shade what reflections and
+/// indirect light hit, and are always made).
 fn without_structures(shaders: &[Arc<Shader>]) -> bool {
     static OUT: OnceLock<bool> = OnceLock::new();
     let out = *OUT.get_or_init(|| {
         let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
-        std::env::var_os("VICTORY_RT_RESOLVE").is_some_and(|v| v == "0") && !builder
+        std::env::var_os("VICTORY_RT_RESOLVE").is_none_or(|v| v != "1") && !builder
     });
     out && named(shaders, b"CS_RaytracingResolve")
 }
