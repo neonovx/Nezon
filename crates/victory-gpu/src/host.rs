@@ -6543,9 +6543,21 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
+///
+/// With [`crate::safecopy`] (on by default; `VICTORY_SAFE_COPY=0`: the
+/// kernel's `ReadProcessMemory`, as before) one `rep movsb` whose faults
+/// end it instead of the process: the kernel call locked the pages of every
+/// copy, some 35,000 calls a frame (VIctory-7900XTX measured 39 ms of
+/// kernel time a frame on the submitting thread).
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if crate::safecopy::on() {
+        // SAFETY: the destination is mapped writable memory of `len` bytes
+        // (ours, or title memory whose guards the caller opened); a fault
+        // on either side fails the copy.
+        return unsafe { crate::safecopy::copy(dst, src, len) };
+    }
     let mut done = 0;
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
