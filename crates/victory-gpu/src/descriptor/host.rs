@@ -3278,6 +3278,29 @@ fn magenta() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
+/// Bytes of [`zero_constants`]: the most a constant buffer view shows.
+const ZERO_CONSTANTS: u32 = 65536;
+
+/// The GPU address of a buffer of [`ZERO_CONSTANTS`] zero bytes that
+/// constant buffer views the host cannot make show instead of nothing
+/// (made on first use, kept for the run).
+fn zero_constants() -> Option<u64> {
+    static ZERO: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ZERO.get_or_init(|| {
+        let host = host()?;
+        let (buffer, data) = host.upload_buffer(u64::from(ZERO_CONSTANTS))?;
+        // SAFETY: the buffer's whole mapping; a live buffer.
+        let gpu = unsafe {
+            std::ptr::write_bytes(data, 0, ZERO_CONSTANTS as usize);
+            buffer.GetGPUVirtualAddress()
+        };
+        crate::host::name(&buffer, || "zeros for constant buffer views".to_owned());
+        // Kept for the run: views made from it may be read at any time.
+        std::mem::forget(buffer);
+        Some(gpu)
+    })
+}
+
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
@@ -3310,8 +3333,17 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
         View::Constant(..) => {
-            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
-            // SAFETY: a slot of our heap; a zero location makes a null view.
+            // A view of a zeroed buffer rather than a null view: shaders read
+            // constant buffers through heap indices they compute, and the
+            // G-buffer mesh shader da22b2adfd4f76d3 read one the title left as
+            // `Constant(0, 0)`: "Shader Instruction Error" on NVIDIA with a
+            // null view, gone with this. Reads give zeros either way.
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                BufferLocation: zero_constants().unwrap_or(0),
+                SizeInBytes: if zero_constants().is_some() { ZERO_CONSTANTS } else { 0 },
+            };
+            // SAFETY: a slot of our heap; the range lies in the zeroed buffer
+            // (or a zero location makes a null view).
             return unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
         }
         _ => return null_view(at),
