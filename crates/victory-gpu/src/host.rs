@@ -6862,6 +6862,18 @@ struct Meter {
     ram_mb: f64,
 }
 
+
+/// How often the frame report (fps and its parts, each over the last second)
+/// is logged: `VICTORY_REPORT_SECONDS`, 5 unless set (`scriptsench.ps1`
+/// sets 1, for a sample every second).
+fn report_period() -> std::time::Duration {
+    static PERIOD: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *PERIOD.get_or_init(|| {
+        let secs = std::env::var("VICTORY_REPORT_SECONDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(5.0f64);
+        std::time::Duration::from_secs_f64(secs.max(1.0))
+    })
+}
+
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
@@ -6995,7 +7007,7 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
-        if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
+        if self.logged.elapsed() >= report_period() {
             self.logged = std::time::Instant::now();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",

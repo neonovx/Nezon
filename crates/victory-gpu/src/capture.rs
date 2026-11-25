@@ -1344,15 +1344,16 @@ mod tests {
 /// the launcher's library through its programmatic capture calls (Nsight
 /// Graphics SDK): a capture point tied to the scene rather than to the
 /// launch, whose loading time varies.
+///
+/// The heavy scene's start is logged in every diagnostics run ("heavy scene
+/// started"): `scriptsench.ps1` measures from it.
 fn ngfx_trigger(attempts: u64) {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     static AFTER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let Some(after) = *AFTER.get_or_init(|| {
+    let after = *AFTER.get_or_init(|| {
         std::env::var("VICTORY_NGFX_HEAVY_MS").ok().and_then(|v| v.trim().parse().ok())
-    }) else {
-        return;
-    };
+    });
     /// When the heavy scene started; whether the capture was asked for.
     static STATE: Mutex<(Option<Instant>, bool)> = Mutex::new((None, false));
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1360,9 +1361,9 @@ fn ngfx_trigger(attempts: u64) {
     match *state {
         (None, _) if attempts >= HEAVY_ATTEMPTS => {
             state.0 = Some(now);
-            tracing::info!(after, "heavy scene: Nsight capture in {after} ms (VICTORY_NGFX_HEAVY_MS)");
+            tracing::info!(attempts, ?after, "heavy scene started (Nsight capture after VICTORY_NGFX_HEAVY_MS ms, if set)");
         }
-        (Some(start), false) if now.duration_since(start) >= Duration::from_millis(after) => {
+        (Some(start), false) if after.is_some_and(|after| now.duration_since(start) >= Duration::from_millis(after)) => {
             state.1 = true;
             let result = ngfx_request_capture();
             tracing::info!(?result, "asked Nsight Graphics to capture the next frame");
@@ -1390,8 +1391,8 @@ fn ngfx_request_capture() -> Result<(), String> {
             .map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, Call>(f) })
             .ok_or_else(|| format!("{} not exported", String::from_utf8_lossy(&symbol[..symbol.len() - 1])))
     };
-    let init = find(b"NGFX_GraphicsCapture_InitializeCaptureActivityD3D12 ")?;
-    let request = find(b"NGFX_GraphicsCapture_RequestCaptureD3D12 ")?;
+    let init = find(b"NGFX_GraphicsCapture_InitializeCaptureActivityD3D12\0")?;
+    let request = find(b"NGFX_GraphicsCapture_RequestCaptureD3D12\0")?;
     // { version }
     let mut init_params = [4 | 1 << 16];
     // SAFETY: the SDK's parameter block, by its layout.

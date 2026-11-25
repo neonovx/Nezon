@@ -80,3 +80,5 @@ crates/victory-formats/src/bcpack-tables.bin
 
 # Nsight frame captures and replay reports (scripts/capture.ps1)
 /captures/
+/bench/*.log
+/bench/*.log.out
