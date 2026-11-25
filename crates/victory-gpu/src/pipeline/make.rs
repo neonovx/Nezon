@@ -81,6 +81,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
+        if for_structures(shaders) {
+        return Some("feeds or traces ray-tracing structures, which are not built; left out");
+    }
     None
 }
 
@@ -98,6 +101,26 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "369cbe906ea72764"
         ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
     })
+}
+
+/// Whether a shader only feeds the console's ray-tracing structures or
+/// traces rays through them, while the structure builder is off (so they
+/// are never built): the title's `bvh_skinning` passes
+/// (`CSComputeSkinning*`, every program of that name is one: they skin
+/// characters into the structures' vertex buffers) and the screen-probe
+/// ray tracers that walk them (`CS_ScreenProbes_TraceRays_*_BVH_*`; the
+/// `Fallback` and `Voxels` tracers stay). On an RTX 5070 they took 89 ms
+/// of the card's 318 a world frame (skinning 37 and 20 ms, the tracer
+/// 32); without them the frame went from about 730 to 600-690 ms (one 300
+/// s run, no crash). `VICTORY_BVH_PASSES=1` makes them as before.
+fn for_structures(shaders: &[Arc<Shader>]) -> bool {
+    static OUT: OnceLock<bool> = OnceLock::new();
+    let out = *OUT.get_or_init(|| {
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        std::env::var_os("VICTORY_BVH_PASSES").is_none_or(|v| v != "1") && !builder
+    });
+    out && (named(shaders, b"CSComputeSkinning")
+        || named(shaders, b"CS_ScreenProbes_TraceRays") && named(shaders, b"_BVH_"))
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
