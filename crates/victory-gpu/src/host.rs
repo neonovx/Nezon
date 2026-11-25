@@ -944,7 +944,7 @@ fn record_preludes(plans: Vec<PlannedPrelude>) {
 /// owns one prelude allocator, so it cannot be reset by two workers.
 fn parallel_preludes(runs: &[&HostList]) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    if runs.len() < 4 || !*ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_PRELUDES").is_some_and(|v| v == "1")) {
+    if runs.len() < 4 || !*ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_PRELUDES").is_none_or(|v| v != "0")) {
         return false;
     }
     let mut unique = std::collections::HashSet::with_capacity(runs.len());
@@ -5930,7 +5930,9 @@ fn fill_workers() -> usize {
         std::env::var("VICTORY_FILL_WORKERS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1)
+            // Nezon: 4 by default (195.7 against 206.2 ms a frame with parallel
+            // preludes, no crash); `VICTORY_FILL_WORKERS=1` for one.
+            .unwrap_or(4)
             .clamp(1, 6)
     })
 }
