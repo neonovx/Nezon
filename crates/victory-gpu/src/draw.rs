@@ -829,6 +829,36 @@ pub(crate) fn dispatched() -> u64 {
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
 
+/// A table's constant buffer read in place from the host copy of its
+/// memory, as root views are ([`root_view`]), rather than copied out of
+/// title memory into the list's upload memory when the list is submitted.
+/// The title keeps its per-draw constants in a ring inside a buffer that
+/// a compute pass may write (174 MB, its whole range taken as written), so
+/// each such copy found the flights' writes in the way and the submitting
+/// thread waited for the card, about 90 ms a frame. The copy is brought up
+/// to date at submission as any other range is. `None`: no copy, or not on
+/// 256 bytes there (then copied as before). From Nezon ecfe40c;
+/// here opt-in (`VICTORY_TABLE_CONSTANTS=copy`): cool_fox's own fills may
+/// already avoid the wait.
+fn constant_in_copy(list: &HostList, address: u64, size: u32) -> Option<u64> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_TABLE_CONSTANTS").is_ok_and(|v| v == "copy")) {
+        return None;
+    }
+    // The view reads whole 256-byte rows.
+    let len = u64::from(size.max(1)).next_multiple_of(256);
+    let shadow = crate::shadow::find(address, len)?;
+    if shadow.left(address) < len {
+        return None;
+    }
+    let gpu = shadow.gpu(address);
+    if gpu % 256 != 0 {
+        return None;
+    }
+    shadow.refresh(list, address, len);
+    Some(gpu)
+}
+
 /// The host address of a root view: its buffer's host copy, or for a
 /// constant buffer not 256-byte aligned there (the console needs 16) a
 /// copy in upload memory.
@@ -3838,6 +3868,10 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        if let Some(gpu) = constant_in_copy(list, address, size) {
+                            host.constant_at(index, gpu, size);
+                            continue;
+                        }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;
