@@ -1417,6 +1417,7 @@ impl<'a> Lower<'a> {
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
+            s.lds_title = s.lds_dwords;
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -1585,6 +1586,7 @@ impl<'a> Lower<'a> {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            s.lds_title = s.lds_dwords;
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -5001,14 +5003,24 @@ impl<'a> Lower<'a> {
             return Err("LDS the program does not allocate");
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
-        // shortcut: LDS addresses are taken as dword-aligned and in bounds
-        // (out-of-bounds console accesses read 0 and drop writes).
+        // shortcut: LDS addresses are taken as dword-aligned.
+        // 2026-11-25: and bounded. The console reads 0 and drops writes out
+        // of range; NVIDIA stops the card ("Out-Of-Range Address Error",
+        // Nsight Aftermath, RTX 4090), and lanes with EXEC clear do reach
+        // here where early-outs were left out (`ir::without_early_outs`) and
+        // compute addresses past the end (the 8x8 mip downsamplers
+        // 5b2ce592c3a5dd09 and e798cc38df9dabc0). An access out of the
+        // title's part goes to the spare dword past the end (`Shader::lds`).
         let dword = |l: &mut Self, bytes: u32| -> V {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
             let index = l.s.m.bin(c, Bin::LShr, at, two);
+            let title = l.s.m.i32(l.s.lds_title);
+            let inside = l.s.m.cmp(c, pred::IULT, index, title);
+            let spare = l.s.m.i32(l.s.lds_dwords);
+            let index = l.s.m.select(c, inside, index, spare);
             let lds = l.s.lds();
             l.s.m.element(c, lds, index)
         };
