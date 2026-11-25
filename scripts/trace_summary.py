@@ -21,12 +21,11 @@ def main():
         print('no D3DPERF_EVENTS.xls')
         return 1
     rows = []
-    with open(events, newline='', encoding='utf-8', errors='replace') as f:
-        for r in csv.DictReader(f, delimiter='\t'):
-            try:
-                rows.append((r['event_text'], float(r['time_ms'])))
-            except (KeyError, ValueError):
-                pass
+    text = open(events, encoding='utf-8', errors='replace').read()
+    text = text.split('\n', 1)[1]  # header
+    # Event names may hold newlines: a record ends at a tab, a number, a newline.
+    for m in re.finditer(r'(.*?)\t(-?[0-9.]+(?:[eE][-+]?\d+)?)\r?\n', text, re.S):
+        rows.append((' '.join(m.group(1).split()), float(m.group(2))))
     total = sum(t for _, t in rows)
     print(f'{len(rows)} events, {total:.1f} ms in events')
 
@@ -39,8 +38,8 @@ def main():
         kind[k] += t
         count[k] += 1
         # The pipeline name: the shader hashes after the kind and its size.
-        m = re.match(r'(\S+) (\S+) (.*?)( targets | \[|$)', text)
-        p = m.group(3).strip() if m else text[:80]
+        m = re.search(r'\[([a-z]+ [0-9a-f]{16}(?:[ ,]+[a-z]+ [0-9a-f]{16})*)\]', text)
+        p = m.group(1) if m else ' '.join(text.split()[:2])
         pipe[(k, p)] += t
         pcount[(k, p)] += 1
     print('\nby kind (ms, count, us each):')
