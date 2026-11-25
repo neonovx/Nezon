@@ -29,10 +29,6 @@ if ($Trace) {
     Write-Output "trace exit=$LASTEXITCODE dir=$traceOut"
 }
 # Steady-state frame time: median of the iterations after the first two.
-$csv = Get-ChildItem $Out -Filter iteration_times.csv -Recurse | Select-Object -First 1
-if ($csv) {
-    $rows = Import-Csv $csv.FullName | ForEach-Object { [double]($_.' msFrameTime') } | Select-Object -Skip 2 | Sort-Object
-    if ($rows) { Write-Output ("median frame ms={0:N1} min={1:N1} max={2:N1} (n={3})" -f $rows[[int]($rows.Count / 2)], $rows[0], $rows[-1], $rows.Count) }
-}
+python -I (Join-Path $PSScriptRoot "replay_summary.py") $Out
 }
 finally { Remove-Item $lock -ErrorAction SilentlyContinue }
