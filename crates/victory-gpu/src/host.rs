@@ -870,6 +870,11 @@ pub(crate) struct HostList {
     /// The title's dispatches recorded on it (`crate::list`'s cuts after
     /// so many), zeroed at its reset.
     dispatches: AtomicU32,
+    /// Title buffer copies moved ahead of the list ([`HostList::early_copy`]):
+    /// destination copy, offset, source copy, offset, bytes; and the
+    /// command list that runs them before this one.
+    early: Mutex<Vec<(ID3D12Resource, u64, ID3D12Resource, u64, u64)>>,
+    early_list: OnceLock<Option<Prelude>>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -884,6 +889,10 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// Title buffer copies run on the card ahead of their lists
+/// ([`HostList::early_copy`]), since the start.
+pub(crate) static EARLY_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The queue thread resolves these transitions in guest submission order.
 /// Their resource references must stay alive while a worker records the list.
@@ -2500,6 +2509,15 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 /// [`late_blocked`] against `written`, the title memory flights' shaders
 /// may write (in order, joined); `count` whether the kind of read is
 /// counted for the frame line.
+/// See [`blocked_by`]'s copies (`VICTORY_OPTIMISTIC_COPIES=1`).
+fn optimistic_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    // Nezon: on by default (Series S, 10-minute run: a quarter of frames at
+    // 105-114 ms against 145, the game got further, no corruption seen);
+    // `VICTORY_OPTIMISTIC_COPIES=0` waits as before.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPTIMISTIC_COPIES").is_none_or(|v| v != "0"))
+}
+
 fn blocked_by(written: &PendingWrites, runs: &[&HostList], count: bool) -> Option<usize> {
     if written.is_empty() {
         return None;
@@ -2508,6 +2526,13 @@ fn blocked_by(written: &PendingWrites, runs: &[&HostList], count: bool) -> Optio
         for step in &list.deferred().copies {
             match step {
                 &Step::Copy(dst, src, len) => {
+                    // Optimistic copies (`VICTORY_OPTIMISTIC_COPIES`, on): a copy
+                    // whose source alone lies in memory flights' shaders may write
+                    // runs without settling them (the source as it is now: wrong
+                    // where a shader is still writing it).
+                    if optimistic_copies() && !written.touches(dst, dst + len) {
+                        continue;
+                    }
                     if written.touches(src, src + len) || written.touches(dst, dst + len) {
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
@@ -3507,6 +3532,8 @@ impl Host {
                 budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 dispatches: AtomicU32::new(0),
+                early: Mutex::default(),
+                early_list: OnceLock::new(),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
@@ -4655,6 +4682,9 @@ impl Host {
         for list in runs {
             list.run_deferred(&mut batch);
             firsts.push(lists.len());
+            if let Some(early) = list.record_early() {
+                lists.push(Some(early));
+            }
             if let Some(plan) = list.plan_prelude() {
                 lists.push(plan.commands.1.cast().ok());
                 if parallel {
@@ -5156,6 +5186,60 @@ impl HostList {
         }
     }
 
+    /// Whether a step recorded so far uses title memory in `[a, b)` (a
+    /// refresh or shader write of a host copy, a copy, a fill): with none, a
+    /// copy of that memory can run ahead of the list's commands
+    /// ([`HostList::early_copy`]) without one of them seeing it early or late.
+    pub(crate) fn uses_before(&self, a: usize, b: usize) -> bool {
+        let deferred = self.deferred();
+        deferred.copies.iter().any(|step| match step {
+            &Step::Copy(d, s, n) => (d < b && a < d + n) || (s < b && a < s + n),
+            Step::Refresh(_, at, n) | Step::GpuWrite(_, at, n) => *at < b && a < at + n,
+            Step::Fill(_) | Step::Fills(_) => step.fills().iter().any(|f| f.src < b && a < f.src + f.len),
+            _ => false,
+        })
+    }
+
+    /// Runs a title buffer copy on the card, between two host copies, in a
+    /// command list of its own ahead of this one (both buffers in the common
+    /// state there): no step of the list used the memory before
+    /// ([`HostList::uses_before`]), so the order is the title's.
+    pub(crate) fn early_copy(&self, dst: &ID3D12Resource, at_d: u64, src: &ID3D12Resource, at_s: u64, len: u64) {
+        self.early
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((dst.clone(), at_d, src.clone(), at_s, len));
+    }
+
+    /// At submission: the command list of the copies moved ahead
+    /// ([`HostList::early_copy`]), recorded and closed; none without any.
+    fn record_early(&self) -> Option<ID3D12CommandList> {
+        let copies = std::mem::take(&mut *self.early.lock().unwrap_or_else(|e| e.into_inner()));
+        if copies.is_empty() {
+            return None;
+        }
+        let (allocator, list) = self.early_list.get_or_init(|| host().and_then(|h| h.make_prelude())).as_ref()?;
+        let (common, dest, source) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        // SAFETY: the list's last submission has run (it is reset before
+        // reuse); live buffers, held by the list's steps.
+        let recorded = unsafe {
+            allocator.Reset().and_then(|()| {
+                list.Reset(allocator, None)?;
+                for (d, at_d, s, at_s, len) in &copies {
+                    list.ResourceBarrier(&[transition(d, common, dest), transition(s, common, source)]);
+                    list.CopyBufferRegion(d, *at_d, s, *at_s, *len);
+                    list.ResourceBarrier(&[transition(d, dest, common), transition(s, source, common)]);
+                }
+                list.Close()
+            })
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a list of copies ahead did not record ({e})"));
+        }
+        EARLY_COPIES.fetch_add(copies.len() as u64, Ordering::Relaxed);
+        list.cast().ok()
+    }
+
     /// The title's dispatches recorded on the list so far.
     pub(crate) fn dispatches(&self) -> u32 {
         self.dispatches.load(Ordering::Relaxed)
@@ -5173,6 +5257,7 @@ impl HostList {
         let started = std::time::Instant::now();
         self._alive.used();
         self.dispatches.store(0, Ordering::Relaxed);
+        self.early.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // Releasing the last title resource can call the title's allocator.
         let old = std::mem::take(&mut *self.deferred());
         drop(old);

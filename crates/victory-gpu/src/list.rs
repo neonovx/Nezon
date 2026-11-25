@@ -824,10 +824,48 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
+        if early_copy(list, to as u64, from as u64, len) {
+            return;
+        }
         list.defer_copy(to, from, len as usize);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
+}
+
+/// A title buffer copy run on the card, ahead of the list, between the
+/// host copies of both buffers (`VICTORY_EARLY_COPIES=1`; off by default),
+/// as the console runs it, instead of on the CPU at submission. A CPU copy
+/// whose source the card may still be writing (the title's per-frame ring,
+/// inside a buffer a compute pass writes) made the submitting thread wait
+/// for the card, about 34 ms a frame with the Series S profile. Only where
+/// no step the list recorded before uses either range, so the copy's
+/// place ahead of the list is the title's order; the source's copy is
+/// brought up to date first, and the destination is declared written by the
+/// card (title memory gets the bytes when the list's work is copied back).
+#[cfg(windows)]
+fn early_copy(list: &crate::host::HostList, to: u64, from: u64, len: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if len == 0 || len % 4 != 0 || !*ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_COPIES").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    let (Some(d), Some(s)) = (crate::shadow::find(to, len), crate::shadow::find(from, len)) else {
+        return false;
+    };
+    let (Some(at_d), Some(at_s)) = (d.offset_in(to), s.offset_in(from)) else {
+        return false;
+    };
+    if d.left(to) < len || s.left(from) < len || std::sync::Arc::ptr_eq(&d, &s) {
+        return false;
+    }
+    let (t, f, n) = (to as usize, from as usize, len as usize);
+    if list.uses_before(t, t + n) || list.uses_before(f, f + n) {
+        return false;
+    }
+    s.refresh(list, from, len);
+    d.gpu_writes(list, to, len);
+    list.early_copy(&d.buffer, at_d, &s.buffer, at_s, len);
+    true
 }
 
 /// Whether one of two resources is a target in a stand-in format and the
