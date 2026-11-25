@@ -924,11 +924,13 @@ impl PlannedPrelude {
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(&allocator, None)?;
+                crate::host::perf_list_range(&list, Some("prelude"));
                 record_transitions(&list, &self.to_copy);
                 for (depth, twin, colour) in &self.syncs {
                     record_twin_copy(&list, &depth.texture, twin, *colour);
                 }
                 record_transitions(&list, &self.barriers);
+                crate::host::perf_list_range(&list, None);
                 list.Close()
             })
         };
@@ -1471,6 +1473,36 @@ fn record_twin_copy(
 
 /// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
 /// builds).
+/// `VICTORY_PERF_RANGES=1` (diagnostics builds): every draw, dispatch and
+/// copy gets an event range on its host list, so GPU Trace and other capture
+/// tools time each one by name (shader hashes in the name).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn perf_ranges() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PERF_RANGES").is_some_and(|v| v == "1"))
+}
+
+/// With [`perf_ranges`], one event range over a list of our own work
+/// (preludes, card uploads and compares, copy-back fetches): `Some(name)`
+/// right after the list opens, `None` right before it closes.
+pub(crate) fn perf_list_range(list: &ID3D12GraphicsCommandList, name: Option<&str>) {
+    #[cfg(feature = "diagnostics")]
+    if perf_ranges() {
+        // SAFETY: an open list; the name is copied when recorded.
+        unsafe {
+            match name {
+                Some(name) => {
+                    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                    list.BeginEvent(0, Some(wide.as_ptr().cast()), 2 * wide.len() as u32);
+                }
+                None => list.EndEvent(),
+            }
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (list, name);
+}
+
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -3743,6 +3775,7 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    crate::host::perf_list_range(list, Some("card upload and hash"));
                     for (shadow, ranges) in &dirty {
                         let Some((staging, before, size)) = shadow.card_sides() else {
                             continue;
@@ -3788,6 +3821,7 @@ impl Host {
                             list.Dispatch(run.pieces, 1, 1);
                         }
                     }
+                    crate::host::perf_list_range(list, None);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -3850,6 +3884,7 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    crate::host::perf_list_range(list, Some("card compare"));
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -3874,6 +3909,7 @@ impl Host {
                         list.Dispatch(r.span.pieces, 1, 1);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
+                    crate::host::perf_list_range(list, None);
                     list.Close()?;
                     list.cast()
                 })()
@@ -4046,7 +4082,9 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
+                crate::host::perf_list_range(&list, Some("copy-back fetch (relay)"));
                 copy_fetch_runs(&list, &buffer, pieces.iter().map(|(shadow, lo, hi, at)| (&shadow.buffer, *lo, *hi, *at)));
+                crate::host::perf_list_range(&list, None);
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 if let Some(queue) = &copy_queue {
@@ -4274,7 +4312,9 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    crate::host::perf_list_range(list, Some("copy-back fetch"));
                     copy_fetch_runs(list, fetched, pieces.iter().map(|&(i, lo, hi, at)| (&plan.ranges[i].shadow.buffer, lo, hi, at)));
+                    crate::host::perf_list_range(list, None);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     *submitted += 1;
@@ -5245,6 +5285,8 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        self.perf_range(None);
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -5292,11 +5334,13 @@ impl HostList {
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
+                crate::host::perf_list_range(list, Some("early copies"));
                 for (d, at_d, s, at_s, len) in &copies {
                     list.ResourceBarrier(&[transition(d, common, dest), transition(s, common, source)]);
                     list.CopyBufferRegion(d, *at_d, s, *at_s, *len);
                     list.ResourceBarrier(&[transition(d, dest, common), transition(s, source, common)]);
                 }
+                crate::host::perf_list_range(list, None);
                 list.Close()
             })
         };
@@ -5738,6 +5782,37 @@ impl HostList {
         Some(PlannedPrelude { commands: commands.clone(), to_copy, syncs, barriers })
     }
 
+    /// With [`perf_ranges`]: ends the list's open event range and, with a
+    /// text, opens the next (one range per draw, dispatch or copy, named as
+    /// the op lists name it), for per-event GPU timing in capture tools.
+    #[cfg(feature = "diagnostics")]
+    fn perf_range(&self, text: Option<&str>) {
+        if !perf_ranges() {
+            return;
+        }
+        static OPEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+        let key = std::ptr::from_ref(self) as usize;
+        let was_open = {
+            let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+            let open = open.get_or_insert_with(Default::default);
+            let was = open.remove(&key);
+            if text.is_some() {
+                open.insert(key);
+            }
+            was
+        };
+        // SAFETY: an open list; the text is copied when recorded.
+        unsafe {
+            if was_open {
+                self.list.EndEvent();
+            }
+            if let Some(text) = text {
+                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                self.list.BeginEvent(0, Some(wide.as_ptr().cast()), 2 * wide.len() as u32);
+            }
+        }
+    }
+
     /// Notes what the command about to be recorded does, as a marker
     /// command whose text the list keeps (diagnostics, with device-removed
     /// data on): the report pairs the breadcrumbs' marker commands with the
@@ -5756,6 +5831,13 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
+        let what: Box<dyn FnOnce() -> String> = if perf_ranges() {
+            let text = what();
+            self.perf_range(Some(&text));
+            Box::new(move || text)
+        } else {
+            Box::new(what)
+        };
         if !dred_on() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
@@ -6941,6 +7023,18 @@ struct Meter {
     ram_mb: f64,
 }
 
+
+/// How often the frame report (fps and its parts, each over the last second)
+/// is logged: `VICTORY_REPORT_SECONDS`, 5 unless set (`scriptsench.ps1`
+/// sets 1, for a sample every second).
+fn report_period() -> std::time::Duration {
+    static PERIOD: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *PERIOD.get_or_init(|| {
+        let secs = std::env::var("VICTORY_REPORT_SECONDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(5.0f64);
+        std::time::Duration::from_secs_f64(secs.max(1.0))
+    })
+}
+
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
@@ -7074,7 +7168,7 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
-        if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
+        if self.logged.elapsed() >= report_period() {
             self.logged = std::time::Instant::now();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
