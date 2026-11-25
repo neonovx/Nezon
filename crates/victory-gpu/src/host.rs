@@ -924,11 +924,13 @@ impl PlannedPrelude {
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(&allocator, None)?;
+                crate::host::perf_list_range(&list, Some("prelude"));
                 record_transitions(&list, &self.to_copy);
                 for (depth, twin, colour) in &self.syncs {
                     record_twin_copy(&list, &depth.texture, twin, *colour);
                 }
                 record_transitions(&list, &self.barriers);
+                crate::host::perf_list_range(&list, None);
                 list.Close()
             })
         };
@@ -1478,6 +1480,27 @@ fn record_twin_copy(
 pub(crate) fn perf_ranges() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PERF_RANGES").is_some_and(|v| v == "1"))
+}
+
+/// With [`perf_ranges`], one event range over a list of our own work
+/// (preludes, card uploads and compares, copy-back fetches): `Some(name)`
+/// right after the list opens, `None` right before it closes.
+pub(crate) fn perf_list_range(list: &ID3D12GraphicsCommandList, name: Option<&str>) {
+    #[cfg(feature = "diagnostics")]
+    if perf_ranges() {
+        // SAFETY: an open list; the name is copied when recorded.
+        unsafe {
+            match name {
+                Some(name) => {
+                    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                    list.BeginEvent(0, Some(wide.as_ptr().cast()), 2 * wide.len() as u32);
+                }
+                None => list.EndEvent(),
+            }
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (list, name);
 }
 
 pub(crate) fn dred_on() -> bool {
@@ -3727,6 +3750,7 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    crate::host::perf_list_range(list, Some("card upload and hash"));
                     for (shadow, ranges) in &dirty {
                         let Some((staging, before, size)) = shadow.card_sides() else {
                             continue;
@@ -3772,6 +3796,7 @@ impl Host {
                             list.Dispatch(run.pieces, 1, 1);
                         }
                     }
+                    crate::host::perf_list_range(list, None);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -3833,6 +3858,7 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    crate::host::perf_list_range(list, Some("card compare"));
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -3857,6 +3883,7 @@ impl Host {
                         list.Dispatch(r.span.pieces, 1, 1);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
+                    crate::host::perf_list_range(list, None);
                     list.Close()?;
                     list.cast()
                 })()
@@ -3997,7 +4024,9 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
+                crate::host::perf_list_range(&list, Some("copy-back fetch (relay)"));
                 copy_fetch_runs(&list, &buffer, pieces.iter().map(|(shadow, lo, hi, at)| (&shadow.buffer, *lo, *hi, *at)));
+                crate::host::perf_list_range(&list, None);
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 // In the order of the queue: the sends of title bytes so
@@ -4216,7 +4245,9 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    crate::host::perf_list_range(list, Some("copy-back fetch"));
                     copy_fetch_runs(list, fetched, pieces.iter().map(|&(i, lo, hi, at)| (&plan.ranges[i].shadow.buffer, lo, hi, at)));
+                    crate::host::perf_list_range(list, None);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     *submitted += 1;
@@ -5236,11 +5267,13 @@ impl HostList {
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
+                crate::host::perf_list_range(list, Some("early copies"));
                 for (d, at_d, s, at_s, len) in &copies {
                     list.ResourceBarrier(&[transition(d, common, dest), transition(s, common, source)]);
                     list.CopyBufferRegion(d, *at_d, s, *at_s, *len);
                     list.ResourceBarrier(&[transition(d, dest, common), transition(s, source, common)]);
                 }
+                crate::host::perf_list_range(list, None);
                 list.Close()
             })
         };
