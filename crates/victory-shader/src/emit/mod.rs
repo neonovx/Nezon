@@ -345,6 +345,21 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
+/// Programs taken wave-wide ([`widen`]) by default, by the names their
+/// containers carry: exact with it, approximate without (each checked to
+/// translate and validate).
+fn wide_by_name(c: &Container) -> bool {
+    const NAMES: [&[u8]; 4] = [
+        b"CS_ClusterLightsWorldSpace",
+        b"CS_IrradianceCache_",
+        b"CS_GenerateShadowMasks_HairOnly",
+        b"CS_DeferredFallbacksAlpha_SkyProbe",
+    ];
+    c.parts
+        .iter()
+        .any(|part| NAMES.iter().any(|n| part.data.windows(n.len()).any(|w| w == *n)))
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -427,7 +442,15 @@ pub fn emit(
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
-        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
+        // Nezon: on by default for the lighting programs that otherwise take an
+        // approximate form (`wide_by_name`): the light clustering
+        // (`CS_ClusterLightsWorldSpace`, approximate: characters lit by the wrong
+        // lights, black silhouettes), the irradiance cache, hair shadow masks and
+        // the sky-probe fallback. `VICTORY_WAVE_WIDE=0` turns it off for them too.
+        let wide_on = match std::env::var_os("VICTORY_WAVE_WIDE") {
+            Some(v) => v == "1",
+            None => wide_by_name(c),
+        };
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
