@@ -2059,7 +2059,9 @@ fn dispatches_per_part() -> u32 {
         std::env::var("VICTORY_CUT_DISPATCHES")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(32)
+            // Nezon: 0 (off) by default, an AMD preemption workaround that
+            // recorded into closed lists on NVIDIA.
+            .unwrap_or(0)
     })
 }
 

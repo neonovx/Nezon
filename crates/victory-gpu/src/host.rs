@@ -984,7 +984,9 @@ fn lazy_prelude() -> bool {
 /// `VICTORY_SUBMIT_EACH=0`: one call for the whole submission, as before.
 fn submit_each() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_EACH").is_none_or(|v| v != "0"))
+    // Nezon: off by default (an AMD preemption workaround; on NVIDIA its
+    // list cuts recorded into closed lists): `VICTORY_SUBMIT_EACH=1`.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_EACH").is_some_and(|v| v == "1"))
 }
 
 /// Sends `lists` to `queue`: in one call, or with [`submit_each`] one call
