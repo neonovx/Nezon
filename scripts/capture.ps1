@@ -8,6 +8,9 @@
 param(
     # Milliseconds after launch before the capture (default: inside the world).
     [int]$DelayMs = 150000,
+    # Instead: milliseconds after the heavy scene's first frame (Nezon presses
+    # Nsight's capture key itself, VICTORY_NGFX_HEAVY_MS): the same shot run to run.
+    [int]$AfterHeavyMs = -1,
     [int]$FrameCount = 1,
     [string]$Label = "frame",
     [string]$Keys = "20:Enter,30:Enter,40:Enter,50:Enter,60:Enter,75:Enter,90:Enter,110:Enter",
@@ -15,7 +18,10 @@ param(
     [string]$Env = "",
     [string]$Exe = "",
     [int]$TimeoutSeconds = 900,
-    [string]$Owner = "Frame capture and replay tool"
+    [string]$Owner = "Frame capture and replay tool",
+    # Make a C++ capture instead (Nsight "Generate C++ Capture"): a buildable
+    # project that replays the frame, whose shaders can be swapped.
+    [switch]$Cpp
 )
 $root = Split-Path $PSScriptRoot -Parent
 if (-not $Exe) { $Exe = Join-Path $root "target\diag\victory.exe" }
@@ -43,9 +49,22 @@ try {
     foreach ($kv in ($Env -split ';')) { if ($kv -match '^\s*([^=]+)=(.*)$') { Set-Item "Env:$($Matches[1].Trim())" $Matches[2] } }
 
     $log = Join-Path $out "run.log"
+    if ($AfterHeavyMs -ge 0) {
+        $env:VICTORY_NGFX_HEAVY_MS = "$AfterHeavyMs"
+        $trigger = "--capture-hotkey"
+    } else {
+        Remove-Item Env:VICTORY_NGFX_HEAVY_MS -ErrorAction SilentlyContinue
+        $trigger = "--capture-countdown-timer $DelayMs"
+    }
     $argsList = @("-e", "`"$Exe`"", "--wd", "`"$(Split-Path $game)`"",
-        "--output-dir", "`"$out`"", "-n", $FrameCount, "--capture-countdown-timer", $DelayMs,
+        "--output-dir", "`"$out`"", "-n", $FrameCount, $trigger,
         "--no-hud", "--terminate-after-capture", "--no-block-on-interfering-application", "--args", "`"run $game --execute`"")
+    if ($Cpp) {
+        $ngfx = Join-Path (Split-Path $ngfx) "ngfx.exe"
+        $argsList = @("--no-timeout", "--activity", "`"Generate C++ Capture`"", "--output-dir", "`"$out`"",
+            "--exe", "`"$Exe`"", "--dir", "`"$(Split-Path $game)`"", "--args", "`"run $game --execute`"",
+            "--wait-seconds", [int]($DelayMs / 1000))
+    }
     Write-Output "capturing into $out (after $DelayMs ms)"
     $p = Start-Process -FilePath $ngfx -ArgumentList $argsList -NoNewWindow -PassThru `
         -RedirectStandardOutput $log -RedirectStandardError "$log.err"
@@ -56,7 +75,7 @@ try {
     }
     Start-Sleep -Seconds 2
     Get-Process victory -ErrorAction SilentlyContinue | Stop-Process -Force -Confirm:$false
-    $files = Get-ChildItem $out -Filter "*.ngfx-capture" -Recurse
+    $files = Get-ChildItem $out -Include "*.ngfx-capture", "*.vcxproj", "*.sln", "CMakeLists.txt" -Recurse
     foreach ($f in $files) { Write-Output ("capture={0} size={1:N0} MB" -f $f.FullName, ($f.Length / 1MB)) }
     if (-not $files) { Write-Output "no capture written; see $log" }
 }
