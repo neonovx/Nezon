@@ -1471,6 +1471,15 @@ fn record_twin_copy(
 
 /// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
 /// builds).
+/// `VICTORY_PERF_RANGES=1` (diagnostics builds): every draw, dispatch and
+/// copy gets an event range on its host list, so GPU Trace and other capture
+/// tools time each one by name (shader hashes in the name).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn perf_ranges() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PERF_RANGES").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -5178,6 +5187,8 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        self.perf_range(None);
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -5671,6 +5682,37 @@ impl HostList {
         Some(PlannedPrelude { commands: commands.clone(), to_copy, syncs, barriers })
     }
 
+    /// With [`perf_ranges`]: ends the list's open event range and, with a
+    /// text, opens the next (one range per draw, dispatch or copy, named as
+    /// the op lists name it), for per-event GPU timing in capture tools.
+    #[cfg(feature = "diagnostics")]
+    fn perf_range(&self, text: Option<&str>) {
+        if !perf_ranges() {
+            return;
+        }
+        static OPEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+        let key = std::ptr::from_ref(self) as usize;
+        let was_open = {
+            let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+            let open = open.get_or_insert_with(Default::default);
+            let was = open.remove(&key);
+            if text.is_some() {
+                open.insert(key);
+            }
+            was
+        };
+        // SAFETY: an open list; the text is copied when recorded.
+        unsafe {
+            if was_open {
+                self.list.EndEvent();
+            }
+            if let Some(text) = text {
+                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                self.list.BeginEvent(0, Some(wide.as_ptr().cast()), 2 * wide.len() as u32);
+            }
+        }
+    }
+
     /// Notes what the command about to be recorded does, as a marker
     /// command whose text the list keeps (diagnostics, with device-removed
     /// data on): the report pairs the breadcrumbs' marker commands with the
@@ -5689,6 +5731,13 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
+        let what: Box<dyn FnOnce() -> String> = if perf_ranges() {
+            let text = what();
+            self.perf_range(Some(&text));
+            Box::new(move || text)
+        } else {
+            Box::new(what)
+        };
         if !dred_on() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
