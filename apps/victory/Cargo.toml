@@ -1,5 +1,6 @@
 [package]
 name = "victory"
+default-run = "victory"
 description = "Command-line front end: inspect, census, convert, run."
 version.workspace = true
 edition.workspace = true

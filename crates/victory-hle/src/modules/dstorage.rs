@@ -1051,15 +1051,10 @@ fn into_destination(
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
-        // Opens the guarded blocks and tells the GPU side a placed texture
-        // there changes. `fill` writes from user mode (a file read is read
-        // beside first, see `execute`), so a block guarded again meanwhile
-        // faults into the guard instead of failing the write.
-        victory_gpu::kernel_will_write(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        return fill(out).map(drop);
+        return fill_virtual_destination(out, fill, victory_gpu::title_bytes_written);
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let pages = &filled(request.destination.cast(), (offset + len).div_ceil(PAGE))[..];
@@ -1107,6 +1102,22 @@ fn into_destination(
         );
         Err(E_INVALIDARG)
     }
+}
+
+/// Open any guards before the write. After the producer succeeds, publish its
+/// completed extent before the queue signals completion to the title.
+fn fill_virtual_destination(
+    out: &mut [u8],
+    fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
+    publish: impl FnOnce(&[u8]),
+) -> Result<(), HRESULT> {
+    victory_gpu::kernel_will_write(out.as_ptr() as usize, out.len());
+    let produced = fill(out)?;
+    let written = out.get(..produced).ok_or(INVALID_DATA)?;
+    if !written.is_empty() {
+        publish(written);
+    }
+    Ok(())
 }
 
 /// The page numbers of a destination. The title fills the array after it
@@ -1625,6 +1636,33 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(result(array, 0), E_PENDING);
         assert_eq!(out, [0; 16]);
+    }
+
+    #[test]
+    fn virtual_destination_publishes_only_completed_bytes() {
+        use std::cell::Cell;
+        let mut destination = [0xcc; 8];
+        let start = destination.as_ptr();
+        let published = Cell::new(false);
+        fill_virtual_destination(
+            &mut destination,
+            |out| {
+                assert!(!published.get());
+                out[..3].copy_from_slice(b"rgb");
+                Ok(3)
+            },
+            |bytes| {
+                assert_eq!(bytes.as_ptr(), start);
+                assert_eq!(bytes, b"rgb");
+                published.set(true);
+            },
+        ).unwrap();
+        assert!(published.get());
+        assert_eq!(destination[3..], [0xcc; 5]);
+        for result in [Err(INVALID_DATA), Ok(0), Ok(9)] {
+            let answer = fill_virtual_destination(&mut destination, |_| result, |_| panic!("no completed bytes"));
+            assert_eq!(answer, if result == Ok(0) { Ok(()) } else { Err(INVALID_DATA) });
+        }
     }
 
     #[test]

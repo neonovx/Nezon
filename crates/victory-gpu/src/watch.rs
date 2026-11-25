@@ -24,6 +24,7 @@
 //! system call writing into a guarded block fails (none is known to).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Mutex;
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
@@ -374,11 +375,76 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
 
+/// Clean 64 KiB blocks, stored as disjoint, non-adjacent half-open runs.
+/// A cached buffer can cover thousands of consecutive protected blocks.
+#[derive(Default)]
+struct CleanBlocks(BTreeMap<usize, usize>);
+
+impl CleanBlocks {
+    fn insert(&mut self, mut start: usize, mut end: usize) {
+        if start >= end {
+            return;
+        }
+        if let Some((&before, &stop)) = self.0.range(..=start).next_back()
+            && stop >= start
+        {
+            if stop >= end {
+                return;
+            }
+            start = before;
+        }
+        while let Some((&next, &stop)) = self.0.range(start..=end).next() {
+            self.0.remove(&next);
+            end = end.max(stop);
+        }
+        self.0.insert(start, end);
+    }
+
+    fn remove(&mut self, block: usize) {
+        let Some((&start, &end)) = self.0.range(..=block).next_back() else {
+            return;
+        };
+        if block >= end {
+            return;
+        }
+        if start == block {
+            self.0.remove(&start);
+        } else {
+            self.0.insert(start, block);
+        }
+        if block + 1 < end {
+            self.0.insert(block + 1, end);
+        }
+    }
+
+    /// Snapshot just the gaps, so guarding them may update this index.
+    /// A fully clean range needs one tree lookup and no allocation.
+    fn gaps(&self, first: usize, last: usize) -> Vec<Range<usize>> {
+        let mut cursor = first;
+        if let Some((_, &end)) = self.0.range(..=first).next_back() {
+            cursor = cursor.max(end);
+        }
+        let mut gaps = Vec::new();
+        if cursor < last {
+            for (&start, &end) in self.0.range(cursor..last) {
+                if cursor < start {
+                    gaps.push(cursor..start);
+                }
+                cursor = end;
+            }
+            if cursor < last {
+                gaps.push(cursor..last);
+            }
+        }
+        gaps
+    }
+}
+
 struct Guards {
     /// Blocks we made read-only.
     protected: BTreeSet<usize>,
     /// Of those, the ones not written since a copy took them.
-    clean: BTreeSet<usize>,
+    clean: CleanBlocks,
     /// Blocks already copied as zeros. While they remain wholly uncommitted,
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
     absent: BTreeSet<usize>,
@@ -390,7 +456,7 @@ struct Guards {
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     protected: BTreeSet::new(),
-    clean: BTreeSet::new(),
+    clean: CleanBlocks(BTreeMap::new()),
     absent: BTreeSet::new(),
     aliased: BTreeSet::new(),
 });
@@ -422,49 +488,39 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     install();
     let mut g = guards();
     let mut written = Vec::new();
-    let mut run: Option<usize> = None;
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    // The range's clean blocks, in order: read off the set in one pass,
-    // not looked up one block at a time. A frame asks about some 10 GB of
-    // view memory, 150,000 blocks, nearly all clean: the lookups were most
-    // of the 60-90 ms a frame of "guards" (run 54). What the loop adds to
-    // the set meanwhile is the block it stands at or ones before it.
-    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
-    if clean.len() == last - first {
-        // Nothing written, mapped or new since the range was last taken.
-        return Some(written);
-    }
-    let mut next_clean = 0;
     let mut uncommitted_until = first;
-    for block in first..=last {
-        while next_clean < clean.len() && clean[next_clean] < block {
-            next_clean += 1;
-        }
-        let is_clean = next_clean < clean.len() && clean[next_clean] == block;
-        let mut open = block < last && !is_clean;
-        if open && g.absent.contains(&block) {
-            // Ordinary commits need no runtime mapping notification. Reuse
-            // this asking's query for the following blocks in the same region.
-            if block >= uncommitted_until {
-                uncommitted_until = uncommitted_end(block);
-            }
-            open = block >= uncommitted_until;
-            if open {
+    for gap in g.clean.gaps(first, last) {
+        let mut run = None;
+        for block in gap.clone() {
+            if g.absent.contains(&block) {
+                // Ordinary commits need no runtime mapping notification. Reuse
+                // this query for the following blocks in the same region.
+                if block >= uncommitted_until {
+                    uncommitted_until = uncommitted_end(block);
+                }
+                if block < uncommitted_until {
+                    if let Some(from) = run.take() {
+                        protect(&mut g, from, block);
+                    }
+                    continue;
+                }
                 g.absent.remove(&block);
             }
-        }
-        if open {
             written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
             if g.protected.contains(&block) {
                 // Written through the runtime, still read-only.
-                g.clean.insert(block);
+                g.clean.insert(block, block + 1);
             } else {
                 run.get_or_insert(block);
                 continue;
             }
+            if let Some(from) = run.take() {
+                protect(&mut g, from, block);
+            }
         }
         if let Some(from) = run.take() {
-            protect(&mut g, from, block);
+            protect(&mut g, from, gap.end);
         }
     }
     Some(written)
@@ -602,7 +658,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     };
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.extend(from..to);
-        g.clean.extend(from..to);
+        g.clean.insert(from, to);
     };
     if set(from, to) {
         note(g, from, to);
@@ -667,7 +723,7 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
         .collect();
     for &block in &blocks {
         g.protected.remove(&block);
-        g.clean.remove(&block);
+        g.clean.remove(block);
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
@@ -684,6 +740,15 @@ pub fn writing(at: usize, len: usize) {
     open(&mut guards(), at, at.saturating_add(len));
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
+}
+
+/// A producer finished filling these title bytes. Its pre-write notification
+/// can already have been consumed while a DirectStorage worker was decoding.
+/// No guard needs opening again: the write has finished.
+pub fn title_bytes_written(bytes: &[u8]) {
+    if !bytes.is_empty() {
+        crate::descriptor::host::remapped(bytes.as_ptr() as usize, bytes.len());
+    }
 }
 
 /// The runtime mapped a view of the physical bytes `[offset, offset + len)`
@@ -708,8 +773,9 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     }
 }
 
-/// Held shared by a read of title memory in place, and alone by the runtime
-/// while it changes what title memory shows.
+/// A direct read pins the virtual addresses it will read. A mapping change
+/// announces the whole extent it can temporarily remove before waiting for
+/// its readers, so new reads cannot starve it. Disjoint reads can proceed.
 ///
 /// The runtime does not change a mapping in one step. To unmap one page of
 /// a view it unmaps the whole view and maps what stays again
@@ -721,40 +787,117 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// had asked whether the texture was all mapped and been told yes. Asking
 /// cannot help; not changing the mapping while such a read is under way
 /// does.
-static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-/// What the runtime holds while it changes what title memory shows
-/// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
-
-/// The runtime is about to map, unmap or move physical pages of title
-/// memory: until what it returns is dropped, no read of title memory in
-/// place is under way and none begins ([`title_memory_reading`]). Taken
-/// around the whole change, the unmapping and the mapping again.
-pub fn title_memory_remapping() -> Remapping {
-    Remapping(MAPPING.write().unwrap_or_else(|e| e.into_inner()))
+struct Mapping {
+    changing: Option<Range<usize>>,
+    readers: Vec<Range<usize>>,
 }
 
-/// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+static MAPPING: Mutex<Mapping> = Mutex::new(Mapping {
+    changing: None,
+    readers: Vec::new(),
+});
+static WRITER: Mutex<()> = Mutex::new(());
+static MAPPING_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+const ALL_MEMORY: Range<usize> = 0..usize::MAX;
+
+fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
+    a.start.max(b.start) < a.end.min(b.end)
+}
+
+impl Mapping {
+    fn changing(&self, range: &Range<usize>) -> bool {
+        self.changing.as_ref().is_some_and(|w| overlaps(w, range))
+    }
+
+    fn pin(&mut self, range: Range<usize>) -> Reading {
+        self.readers.push(range.clone());
+        Reading(range)
+    }
+}
+
+/// The only active change of physical mappings.
+pub struct Remapping {
+    _writer: std::sync::MutexGuard<'static, ()>,
+    range: Range<usize>,
+    previous: Vec<crate::inplace::PhysicalSpan>,
+}
+
+/// Protects a mapping change whose extent is unknown.
+pub fn title_memory_remapping() -> Remapping {
+    title_memory_remapping_range(ALL_MEMORY)
+}
+
+/// Protects every address that can be unmapped during the operation,
+/// including whole old views that Windows temporarily removes.
+pub fn title_memory_remapping_range(range: Range<usize>) -> Remapping {
+    let writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = MAPPING.lock().unwrap_or_else(|e| e.into_inner());
+    state.changing = Some(range.clone());
+    drop(
+        MAPPING_CHANGED
+            .wait_while(state, |s| s.readers.iter().any(|r| overlaps(r, &range)))
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    let previous = crate::inplace::physical_spans(&range);
+    Remapping {
+        _writer: writer,
+        range,
+        previous,
+    }
+}
+
+impl Drop for Remapping {
+    fn drop(&mut self) {
+        let current = crate::inplace::physical_spans(&self.range);
+        crate::inplace::physical_changes(&self.previous, &current, crate::writeback::remapped);
+        MAPPING.lock().unwrap_or_else(|e| e.into_inner()).changing = None;
+        MAPPING_CHANGED.notify_all();
+    }
+}
+
+/// Keeps a direct read's virtual address range mapped.
+pub struct Reading(Range<usize>);
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let mut state = MAPPING.lock().unwrap_or_else(|e| e.into_inner());
+        let i = state
+            .readers
+            .iter()
+            .position(|r| *r == self.0)
+            .expect("active mapping reader");
+        state.readers.swap_remove(i);
+        if state.changing(&self.0) {
+            MAPPING_CHANGED.notify_all();
+        }
+    }
+}
 
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    title_memory_reading_range(ALL_MEMORY)
 }
 
-/// [`title_memory_reading`] if it can be had at once: `None` while the
-/// runtime changes a mapping (or waits to), for a caller that has another
-/// way to read and would rather not wait.
-pub fn title_memory_reading_now() -> Option<Reading> {
-    match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
-        Err(std::sync::TryLockError::WouldBlock) => None,
-    }
+/// Pins only the range the caller will read. Do not nest mapping guards.
+pub fn title_memory_reading_range(range: Range<usize>) -> Reading {
+    let state = MAPPING.lock().unwrap_or_else(|e| e.into_inner());
+    MAPPING_CHANGED
+        .wait_while(state, |s| s.changing(&range))
+        .unwrap_or_else(|e| e.into_inner())
+        .pin(range)
+}
+
+/// Pins a range immediately if available, for callers with a fallback.
+pub(crate) fn title_memory_reading_now(range: Range<usize>) -> Option<Reading> {
+    let mut state = match MAPPING.try_lock() {
+        Ok(state) => state,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    (!state.changing(&range)).then(|| state.pin(range))
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
@@ -777,7 +920,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let blocks: Vec<usize> = g.protected.range(range).copied().collect();
     for block in blocks {
         g.protected.remove(&block);
-        g.clean.remove(&block);
+        g.clean.remove(block);
     }
     let aliased: Vec<usize> = g.aliased.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).copied().collect();
     for block in aliased {
@@ -845,6 +988,35 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    #[test]
+    fn clean_runs_match_individual_pages_after_overlaps_and_invalidations() {
+        let mut clean = CleanBlocks::default();
+        let mut pages = BTreeSet::new();
+        let check = |clean: &CleanBlocks, pages: &BTreeSet<usize>| {
+            for first in 0..=24 {
+                for last in first..=24 {
+                    assert_eq!(
+                        clean.gaps(first, last).into_iter().flatten().collect::<Vec<_>>(),
+                        (first..last).filter(|block| !pages.contains(block)).collect::<Vec<_>>()
+                    );
+                }
+            }
+        };
+        for (first, last) in [(4, 9), (12, 20), (9, 12), (6, 15), (2, 5), (17, 22), (9, 9)] {
+            clean.insert(first, last);
+            pages.extend(first..last);
+            check(&clean, &pages);
+        }
+        for block in [13, 2, 21, 14, 12, 0, 10, 20, 13] {
+            clean.remove(block);
+            pages.remove(&block);
+            check(&clean, &pages);
+        }
+        clean.insert(0, 24);
+        assert!(clean.gaps(0, 24).is_empty());
+        assert_eq!(clean.0.len(), 1);
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
@@ -1202,6 +1374,44 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "run on Windows to measure mapped-view guard checks"]
+    fn measures_mapped_guard_scans() {
+        use std::time::Instant;
+        for blocks in [8, 1024] {
+            let size = blocks * BLOCK;
+            let (section, main, alias) = two_views(size);
+            assert_eq!(guard(main, main + size).unwrap().len(), blocks);
+            for dirty in [false, true] {
+                let rounds = if dirty { 500 } else { 12_000 };
+                let mut samples = Vec::new();
+                for _ in 0..5 {
+                    let begin = Instant::now();
+                    for cycle in 0..rounds {
+                        let block = (cycle * 17) % blocks;
+                        if dirty {
+                            // SAFETY: the second mapped view covers the same section as main.
+                            unsafe { ((alias + block * BLOCK) as *mut u8).write_volatile(1) };
+                        }
+                        let changed = guard(main, main + size).unwrap();
+                        if dirty {
+                            assert_eq!(changed, [(main + block * BLOCK) / PAGE]);
+                        } else {
+                            assert!(changed.is_empty());
+                        }
+                    }
+                    samples.push(begin.elapsed().as_secs_f64() * 1e6 / rounds as f64);
+                }
+                samples.sort_by(f64::total_cmp);
+                println!(
+                    "{blocks} blocks, alias write={dirty}: median {:.3} us/check; samples {samples:?}",
+                    samples[2]
+                );
+            }
+            drop_views(section, &[main, alias], size);
+        }
+    }
+
     /// The section of [`two_views`] is closed and its views unmapped; the
     /// guard is told they are gone first.
     fn drop_views(section: usize, views: &[usize], bytes: usize) {
@@ -1333,7 +1543,10 @@ mod tests {
 
 #[cfg(test)]
 mod mapping_tests {
-    use super::{title_memory_reading, title_memory_remapping};
+    use super::{
+        title_memory_reading, title_memory_reading_range, title_memory_remapping,
+        title_memory_remapping_range,
+    };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
@@ -1350,7 +1563,7 @@ mod mapping_tests {
             let changed = changed.clone();
             std::thread::spawn(move || {
                 began.send(()).unwrap();
-                let _changing = title_memory_remapping();
+                let _changing = title_memory_remapping_range(0x10000..0x20000);
                 changed.store(true, Ordering::SeqCst);
             })
         };
@@ -1368,7 +1581,7 @@ mod mapping_tests {
             let read = read.clone();
             std::thread::spawn(move || {
                 began.send(()).unwrap();
-                let _reading = title_memory_reading();
+                let _reading = title_memory_reading_range(0x30000..0x40000);
                 read.store(true, Ordering::SeqCst);
             })
         };

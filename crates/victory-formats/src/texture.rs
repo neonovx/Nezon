@@ -261,8 +261,65 @@ const BLOCK_256_2D: [[u32; 2]; 5] = [[16, 16], [16, 8], [8, 8], [8, 4], [4, 4]];
 const BLOCK_256_3D: [[u32; 3]; 5] = [[8, 4, 8], [4, 4, 8], [4, 4, 4], [4, 2, 4], [2, 2, 4]];
 const BLOCK_1K_3D: [[u32; 3]; 5] = [[16, 8, 8], [8, 8, 8], [8, 8, 4], [8, 4, 4], [4, 4, 4]];
 
+/// Set with the emulated console model, before creating any title resources.
+/// Series X and S route pipe/bank address bits differently in XOR modes.
+static SERIES_S_TILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_series_s_tiling(series_s: bool) {
+    SERIES_S_TILING.store(series_s, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// AMD GFX10_SW_64K_R_X_1xaa_RBPLUS, no additional base pipe XOR.
+/// Each entry is the in-block byte offset toggled by one coordinate bit.
+/// High coordinate bits from adjacent blocks also affect the pipe selection.
+/// Tables correspond to 32 pipes / 8 packers on Series X, 8 / 4 on Series S.
+fn render_xor_pattern(series_s: bool, element_bytes: u32) -> [Vec<u32>; 3] {
+    let (x, y): (&[u16], &[u16]) = match (series_s, element_bytes) {
+        (false, 2) => (
+            &[2, 4, 8, 0x80, 0x200, 0x800, 0x1400, 0x8100, 0x1000],
+            &[0x10, 0x20, 0x40, 0x2000, 0x300, 0x400, 0x4800, 0x8100, 0x1000],
+        ),
+        (false, 4) => (
+            &[4, 8, 0x40, 0x2000, 0x200, 0x800, 0x1400, 0x8100, 0x1000],
+            &[0x10, 0x20, 0x80, 0x4000, 0x300, 0x400, 0x8800, 0x100, 0x1000],
+        ),
+        (false, 8) => (
+            &[8, 0x20, 0x40, 0x4000, 0x200, 0x800, 0x1400, 0x8100, 0x1000],
+            &[0x10, 0x80, 0x2000, 0x8000, 0x300, 0x400, 0x800, 0x100, 0x1000],
+        ),
+        (true, 2) => (
+            &[2, 4, 8, 0x80, 0x200, 0x1400, 0x2100, 0x8000, 0x4000],
+            &[0x10, 0x20, 0x40, 0x800, 0x300, 0x400, 0x4100, 0x8000, 0x2000],
+        ),
+        (true, 4) => (
+            &[4, 8, 0x40, 0x800, 0x200, 0x2400, 0x4100, 0x8000],
+            &[0x10, 0x20, 0x80, 0x1000, 0x300, 0x400, 0x8100, 0x4000, 0x2000],
+        ),
+        (true, 8) => (
+            &[8, 0x20, 0x40, 0x1000, 0x200, 0x4400, 0x8100, 0x2000],
+            &[0x10, 0x80, 0x800, 0x2000, 0x300, 0x400, 0x8100, 0x4000],
+        ),
+        _ => return Default::default(),
+    };
+    fn contributions(basis: &[u16]) -> Vec<u32> {
+        let mut offsets = vec![0; 1 << basis.len()];
+        for (bit, &value) in basis.iter().enumerate() {
+            let n = 1 << bit;
+            for i in 0..n {
+                offsets[n + i] = offsets[i] ^ u32::from(value);
+            }
+        }
+        offsets
+    }
+    [contributions(x), contributions(y), Vec::new()]
+}
+
 impl Layout {
     pub fn new(desc: &Desc) -> Result<Layout, Error> {
+        Self::new_for_model(desc, SERIES_S_TILING.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn new_for_model(desc: &Desc, series_s: bool) -> Result<Layout, Error> {
         let d = *desc;
         let block_log2 = d.swizzle.block_log2().ok_or(Error::Invalid)?;
         let valid = (1..=MAX_EXTENT).contains(&d.width)
@@ -284,7 +341,7 @@ impl Layout {
         if block_log2 == 0 {
             Ok(Layout::linear(d))
         } else {
-            Ok(Layout::tiled(d, block_log2))
+            Ok(Layout::tiled(d, block_log2, series_s))
         }
     }
 
@@ -326,7 +383,7 @@ impl Layout {
         }
     }
 
-    fn tiled(d: Desc, block_log2: u32) -> Layout {
+    fn tiled(d: Desc, block_log2: u32, series_s: bool) -> Layout {
         let element_log2 = d.element_bytes.trailing_zeros();
         let bpe = u64::from(d.element_bytes);
         let block_bytes = 1u64 << block_log2;
@@ -491,6 +548,9 @@ impl Layout {
                 usize::from(d.swizzle.display())
             };
             pattern(kind, element_log2, block_log2).map(|bits| spread(&bits))
+        } else if d.swizzle == Swizzle::SW_64KB_R_X && d.dimension == Dimension::Tex2d
+            && d.depth == 1 && d.mips == 1 && d.samples == 1 && d.block == 1 {
+            render_xor_pattern(series_s, d.element_bytes)
         } else {
             Default::default()
         };
@@ -508,13 +568,10 @@ impl Layout {
         }
     }
 
-    /// Whether [`Layout::offset`] and the copies work for this layout:
-    /// linear and the modes without pipe or bank XOR, single-sampled.
-    ///
-    /// shortcut: no addressing for the XOR modes (`_X`, `_T`) and MSAA;
-    /// they need the GPU's pipe and bank configuration (Series X and S
-    /// differ). Titles use them for render targets and depth, which the
-    /// host renders; add them when a title copies into or out of one.
+    /// Whether offsets and copies have a known address equation. Render-XOR
+    /// supports single-layer, single-mip, uncompressed 2D surfaces with
+    /// two-, four-, or eight-byte elements and one sample. Other XOR and MSAA layouts
+    /// can still be sized without assuming a texel order.
     pub fn addressable(&self) -> bool {
         self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty()
     }
@@ -552,7 +609,18 @@ impl Layout {
             let row = u64::from(y) * u64::from(m.pitch) + u64::from(x);
             return Ok(base + row * u64::from(self.desc.element_bytes));
         }
+        if self.desc.swizzle == Swizzle::SW_64KB_R_X {
+            return Ok(self.render_xor_offset(m, x, y));
+        }
         Ok(base + self.row(m, y, z) + self.column(m, x))
+    }
+
+    fn render_xor_offset(&self, mip: &Mip, x: u32, y: u32) -> u64 {
+        let [w, h, _] = self.block;
+        let block = u64::from(y / h) * u64::from(mip.pitch / w) + u64::from(x / w);
+        let ox = &self.pattern[0];
+        let oy = &self.pattern[1];
+        block * self.alignment + u64::from(ox[x as usize & (ox.len() - 1)] ^ oy[y as usize & (oy.len() - 1)])
     }
 
     /// The part of an address that depends on the row (and depth in a
@@ -679,6 +747,18 @@ impl Layout {
             .ok_or(Error::TooSmall)?;
         if tiled_len < self.bytes_from(mip) as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
+        }
+        if self.desc.swizzle == Swizzle::SW_64KB_R_X {
+            // The low four byte-address bits are column/element bits only.
+            // All supported element sizes therefore have 16-byte runs.
+            for y in 0..m.height {
+                for x in (0..m.width).step_by(16 / n) {
+                    let lx = x as usize * n;
+                    let at = self.render_xor_offset(m, x, y) as usize;
+                    copy(at, y as usize * row_pitch + lx, 16.min(bytes - lx));
+                }
+            }
+            return Ok(());
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         // The row and depth contribute one common base to every column, so
@@ -902,6 +982,48 @@ mod tests {
             let mut deep = desc(1, 1, 1, 16, swizzle);
             deep.depth = u32::MAX;
             assert_eq!(Layout::new(&deep), Err(Error::Invalid));
+        }
+    }
+
+    /// FNV-1a of all little-endian u32 addresses, emitted in row order by
+    /// AMD Addr2ComputeSurfaceAddrFromCoord (GFX10.3 PAL c5e8000).
+    /// Odd dimensions check high coordinate bits and a final partial run.
+    #[test]
+    fn render_xor_matches_independent_addrlib_offsets_and_padded_rows() {
+        for (series_s, n, hashes) in [
+            (false, 2, [0x10514417061b8725, 0x11a55308ad39a7b9]),
+            (false, 4, [0xd4556429b544c925, 0x7a2302116719e58f]),
+            (false, 8, [0x30aa25589f795b25, 0xb5f483c6ddf11404]),
+            (true, 8, [0xe107baa89506c525, 0x7b7f2a812bdc611b]),
+            (true, 2, [0x67cde4ff6e728f25, 0x2eb48d52f015da36]),
+            (true, 4, [0xce798e86f5ab1d25, 0x6cddf048fc97e768]),
+        ] {
+            for ((w, h), expected) in [(256, 256), (513, 357)].into_iter().zip(hashes) {
+                let l = Layout::new_for_model(&desc(w, h, 1, n, Swizzle::SW_64KB_R_X),series_s).unwrap();
+                let pitch = w as usize * n as usize + 32;
+                let mut linear = vec![0x55; pitch * h as usize];
+                let mut tiled = vec![0xee; l.size as usize];
+                let mut reference = tiled.clone();
+                let mut hash = 0xcbf29ce484222325u64;
+                for y in 0..h {
+                    for x in 0..w {
+                        let at = l.offset(0,x,y,0).unwrap() as u32;
+                        for b in at.to_le_bytes() {
+                            hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                        }
+                        let seed = u64::from(x + w*y).wrapping_mul(0x9e3779b97f4a7c15).to_le_bytes();
+                        let src = y as usize * pitch + x as usize * n as usize;
+                        linear[src..][..n as usize].copy_from_slice(&seed[..n as usize]);
+                        reference[at as usize..][..n as usize].copy_from_slice(&seed[..n as usize]);
+                    }
+                }
+                assert_eq!(hash, expected);
+                l.tile(&mut tiled, 0, 0, &linear, pitch, 0).unwrap();
+                assert_eq!(tiled, reference);
+                let mut output = vec![0x55; linear.len()];
+                l.detile(&tiled,0,0,&mut output,pitch,0).unwrap();
+                assert_eq!(linear,output);
+            }
         }
     }
 

@@ -696,8 +696,8 @@ void main() {
     }
 
     /// The compare of copies in the card's memory (`crate::host`), on the
-    /// software adapter. Told 1 it flags the pieces whose bytes are not
-    /// what was hashed last and leaves the hashes: a piece a shader changed
+    /// software adapter. Told 1 it flags the pages whose bytes are not
+    /// what was hashed last and leaves the hashes: a page a shader changed
     /// and a later one changed back then looks untouched, which is right
     /// only if the piece was fetched after both. Told 2 (submissions sent
     /// ahead with the relay, whose pieces are fetched flight by flight) it
@@ -706,45 +706,49 @@ void main() {
     #[test]
     fn warp_card_compare_stores_the_hash_it_made_when_told() {
         let Some(mut warp) = WarpHarness::new() else {
+            assert!(std::env::var_os("VICTORY_D3D12_WARP").is_none(), "requested WARP device could not be created");
+            eprintln!("WARP D3D12 adapter unavailable; skipped card compare test");
             return;
         };
         let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
         const PIECE: usize = 64 << 10;
+        const PAGE: usize = 4096;
+        const UNWRITTEN: u32 = 0xdead_beef;
         const PIECES: u32 = 3;
         let size = PIECE * PIECES as usize;
         let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
-        let (_hashes, _, hashes_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
+        let (_hashes, _, hashes_gpu) = warp.shared_buffer(crate::shadow::card_hash_bytes(size as u64));
         let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
         let content: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
         // SAFETY: the mapping holds `size` bytes.
         unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
-        // One pass over the three pieces; what it left in `differs` (7s
-        // where it stored nothing).
-        let run = |warp: &mut WarpHarness, mode: u32| -> [u32; 3] {
+        // Read the whole output so a misplaced write cannot pass the test.
+        let run_span = |warp: &mut WarpHarness, mode: u32, first: u32, skew: u32, pieces: u32, output: u32| -> [u32; 3] {
             // SAFETY: our open list, live buffers, the compare's own root
             // signature; the mappings hold what is read and written.
             unsafe {
                 for piece in 0..PIECES as usize {
-                    differs_ptr.cast::<u32>().add(piece).write_volatile(7);
+                    differs_ptr.cast::<u32>().add(piece).write_volatile(UNWRITTEN);
                 }
                 warp.list.SetComputeRootSignature(&compare.root);
                 warp.list.SetPipelineState(&compare.pso);
-                let constants = [0u32, 0, size as u32, PIECES, 0, mode];
+                let constants = [first, skew, size as u32, pieces, output * 4, mode];
                 warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                warp.list.Dispatch(PIECES.div_ceil(64), 1, 1);
+                warp.list.Dispatch(pieces, 1, 1);
             }
             warp.submit_and_wait();
             // SAFETY: as above.
             [0, 1, 2].map(|piece| unsafe { differs_ptr.cast::<u32>().add(piece).read_volatile() })
         };
+        let run = |warp: &mut WarpHarness, mode| run_span(warp, mode, 0, 0, PIECES, 0);
         let at = PIECE + 1234;
         // SAFETY (each): inside the mapping.
         let set = |value: u8| unsafe { now_ptr.add(at).write_volatile(value) };
         // 0: the hashes are stored, nothing is flagged.
-        assert_eq!(run(&mut warp, 0), [7, 7, 7]);
+        assert_eq!(run(&mut warp, 0), [UNWRITTEN; 3]);
         assert_eq!(run(&mut warp, 1), [0, 0, 0]);
         // A change in the second piece: flagged, and with 1 flagged again
         // (the hash stays the old one).
@@ -762,6 +766,99 @@ void main() {
         set(content[at]);
         assert_eq!(run(&mut warp, 2), [0, 1, 0]);
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
+
+        // The allocation starts 16 bytes before a piece boundary. Run a
+        // single middle group with a nonzero base and output offset.
+        let middle = |warp: &mut WarpHarness, mode| run_span(warp, mode, 1, PIECE as u32 - 16, 1, 1);
+        assert_eq!(middle(&mut warp, 0), [UNWRITTEN; 3]);
+        let write = |at: usize, value| {
+            // SAFETY: tests use offsets within the live buffer, between completed passes.
+            assert!(at < size);
+            unsafe { now_ptr.add(at).write_volatile(value) };
+        };
+        // Probe every page and all four 16-byte loads in its final
+        // 64-byte block. The first page of piece 1 starts at buffer +16.
+        for lane in 0..64 {
+            let page = lane / 4;
+            let byte = 16 + (page + 1) * PAGE - 64 + (lane % 4) * 16 + 15;
+            write(byte, content[byte] ^ 0x80);
+            assert_eq!(middle(&mut warp, 1), [UNWRITTEN, 1 << page, UNWRITTEN], "lane {lane}");
+            write(byte, content[byte]);
+        }
+        for byte in [15, PIECE + 16] {
+            write(byte, content[byte] ^ 1);
+            assert_eq!(middle(&mut warp, 1), [UNWRITTEN, 0, UNWRITTEN]);
+            write(byte, content[byte]);
+        }
+        // Compare-and-update must OR separate pages and remember them
+        // when multiple pages change back in the following submission.
+        for mask in [0x8181u32, 0xffff] {
+            for page in 0..16 {
+                if mask & (1 << page) != 0 {
+                    let byte = 16 + page * PAGE;
+                    write(byte, content[byte] ^ 1);
+                }
+            }
+            assert_eq!(middle(&mut warp, 2), [UNWRITTEN, mask, UNWRITTEN]);
+            assert_eq!(middle(&mut warp, 2), [UNWRITTEN, 0, UNWRITTEN]);
+            for page in 0..16 {
+                let byte = 16 + page * PAGE;
+                write(byte, content[byte]);
+            }
+            assert_eq!(middle(&mut warp, 2), [UNWRITTEN, mask, UNWRITTEN]);
+            assert_eq!(middle(&mut warp, 2), [UNWRITTEN, 0, UNWRITTEN]);
+        }
+        // A clipped first piece only holds the last 16 bytes of guest
+        // page 15. Its flag retains the guest page index.
+        let first = |warp: &mut WarpHarness, mode| run_span(warp, mode, 0, PIECE as u32 - 16, 1, 0);
+        assert_eq!(first(&mut warp, 0), [UNWRITTEN; 3]);
+        write(0, content[0] ^ 1);
+        assert_eq!(first(&mut warp, 2), [1 << 15, UNWRITTEN, UNWRITTEN]);
+        write(0, content[0]);
+        assert_eq!(first(&mut warp, 2), [1 << 15, UNWRITTEN, UNWRITTEN]);
+        // The final piece is short at the other end of the allocation.
+        let tail = |warp: &mut WarpHarness, mode| run_span(warp, mode, 3, PIECE as u32 - 16, 1, 0);
+        assert_eq!(tail(&mut warp, 0), [UNWRITTEN; 3]);
+        for byte in [2 * PIECE + 16, size - 1] {
+            write(byte, content[byte] ^ 1);
+        }
+        assert_eq!(tail(&mut warp, 2), [0x8001, UNWRITTEN, UNWRITTEN]);
+        assert_eq!(tail(&mut warp, 2), [0, UNWRITTEN, UNWRITTEN]);
+    }
+
+    #[test]
+    fn warp_card_fetch_preserves_gaps_and_resource_boundaries() {
+        let Some(mut warp) = WarpHarness::new() else {
+            assert!(std::env::var_os("VICTORY_D3D12_WARP").is_none(), "requested WARP device could not be created");
+            return;
+        };
+        let (a, src_a, _) = warp.shared_buffer(256);
+        let (b, src_b, _) = warp.shared_buffer(256);
+        let (out, bytes, _) = warp.shared_buffer(256);
+        let first: Vec<u8> = (0..=255).collect();
+        let second: Vec<u8> = (0..=255).rev().collect();
+        let mut expected = [0xcdu8; 256];
+        // SAFETY: mapped buffers of exactly 256 bytes; no work is in flight.
+        unsafe {
+            std::ptr::copy_nonoverlapping(first.as_ptr(), src_a, 256);
+            std::ptr::copy_nonoverlapping(second.as_ptr(), src_b, 256);
+            bytes.write_bytes(0xcd, 256);
+        }
+        let slices = [
+            (&a, 1, 10, 4), (&a, 10, 18, 13), // adjacent in both
+            (&a, 18, 29, 24),                  // gap only in destination
+            (&a, 32, 39, 35),                  // gap only in source
+            (&b, 39, 47, 42),                  // different source
+            (&a, 4, 9, 50),                    // reused range of the first source
+        ];
+        for (resource, lo, hi, at) in slices {
+            let source = if resource == &a { &first } else { &second };
+            expected[at as usize..at as usize + hi - lo].copy_from_slice(&source[lo..hi]);
+        }
+        crate::host::copy_fetch_runs(&warp.list, &out, slices.into_iter());
+        warp.submit_and_wait();
+        // SAFETY: the destination is still alive and every copy has completed.
+        assert_eq!(unsafe { std::slice::from_raw_parts(bytes, 256) }, expected);
     }
 
     /// The clamp compiles with the system's compiler and the host takes it.
