@@ -287,6 +287,26 @@ pub(crate) fn builder_quarantined(this: This) -> bool {
     is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
 }
 
+/// Whether `this` is a compute pipeline whose program comes in a
+/// container with no DXIL part (SM5 DXBC code, which does not translate):
+/// in the title exactly the 20 compute programs of AMD's FSR 4 upscaler
+/// (`amd_fidelityfx_upscaler_xbox.dll`, its "NewBE" fallback after its
+/// pipeline cache fails), whose dispatches the upscaler stand-in replaces
+/// (`crate::standin`).
+#[cfg(windows)]
+pub(crate) fn without_dxil(this: This) -> bool {
+    !this.is_null() && pipeline(this).no_dxil
+}
+
+#[cfg(windows)]
+fn no_dxil(shaders: &[Arc<Shader>]) -> bool {
+    match shaders {
+        [only] if only.stage == "compute" => victory_shader::Container::parse(&only.container)
+            .is_ok_and(|c| c.part(victory_shader::FourCC::DXIL).is_none()),
+        _ => false,
+    }
+}
+
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
@@ -399,6 +419,10 @@ struct Pipeline {
     builder: bool,
     #[cfg(all(windows, feature = "diagnostics"))]
     builder_recorded: std::sync::atomic::AtomicBool,
+    /// A compute program in a container without a DXIL part
+    /// ([`without_dxil`]).
+    #[cfg(windows)]
+    no_dxil: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -599,6 +623,8 @@ fn hand_out(
         builder,
         #[cfg(all(windows, feature = "diagnostics"))]
         builder_recorded: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(windows)]
+        no_dxil: no_dxil(&shaders),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
