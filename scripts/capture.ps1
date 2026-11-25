@@ -21,7 +21,9 @@ param(
     [string]$Owner = "Frame capture and replay tool",
     # Make a C++ capture instead (Nsight "Generate C++ Capture"): a buildable
     # project that replays the frame, whose shaders can be swapped.
-    [switch]$Cpp
+    [switch]$Cpp,
+    # Extra victory arguments, e.g. "--console series-s".
+    [string]$VictoryArgs = ""
 )
 $root = Split-Path $PSScriptRoot -Parent
 if (-not $Exe) { $Exe = Join-Path $root "target\diag\victory.exe" }
@@ -58,7 +60,7 @@ try {
     }
     $argsList = @("-e", "`"$Exe`"", "--wd", "`"$(Split-Path $game)`"",
         "--output-dir", "`"$out`"", "-n", $FrameCount, $trigger,
-        "--no-hud", "--terminate-after-capture", "--no-block-on-interfering-application", "--args", "`"run $game --execute`"")
+        "--no-hud", "--terminate-after-capture", "--no-block-on-interfering-application", "--args", "`"run $game --execute $VictoryArgs`"")
     if ($Cpp) {
         $ngfx = Join-Path (Split-Path $ngfx) "ngfx.exe"
         $argsList = @("--no-timeout", "--activity", "`"Generate C++ Capture`"", "--output-dir", "`"$out`"",

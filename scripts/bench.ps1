@@ -19,6 +19,8 @@ param(
     # victory.exe to run (default: this worktree's diagnostics build).
     [string]$Exe = "",
     [int]$TimeoutSeconds = 300,
+    # Extra victory arguments, e.g. "--console series-s".
+    [string]$VictoryArgs = "",
     [switch]$NoWait
 )
 $root = Split-Path $PSScriptRoot -Parent
@@ -47,7 +49,7 @@ try {
     $env:VICTORY_CACHE_DIR = "$base\cache"; $env:VICTORY_DATA_DIR = "$base\data"
     foreach ($kv in ($Env -split ';')) { if ($kv -match '^\s*([^=]+)=(.*)$') { Set-Item "Env:$($Matches[1].Trim())" $Matches[2] } }
 
-    $p = Start-Process -FilePath $Exe -ArgumentList "run", $game, "--execute" -WorkingDirectory (Split-Path $game) `
+    $p = Start-Process -FilePath $Exe -ArgumentList (@("run", $game, "--execute") + ($VictoryArgs -split ' ' | Where-Object { $_ })) -WorkingDirectory (Split-Path $game) `
         -PassThru -RedirectStandardOutput "$log.out" -RedirectStandardError $log
     $heavyAt = $null
     while (-not $p.HasExited) {
@@ -65,5 +67,5 @@ try {
 finally { Remove-Item $lock -ErrorAction SilentlyContinue }
 
 $commit = (git -C $root rev-parse --short HEAD) 2>$null
-python -I (Join-Path $PSScriptRoot "bench_summary.py") $log --label $Label "--env=$Env" --commit "$commit" `
+python -I (Join-Path $PSScriptRoot "bench_summary.py") $log --label $Label "--env=$Env $VictoryArgs" --commit "$commit" `
     --warm $Warm --window $Window --results (Join-Path $benchDir "results.csv") --seconds ([int]((Get-Date) - $start).TotalSeconds)
