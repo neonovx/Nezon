@@ -429,6 +429,21 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
+/// Programs taken wave-wide ([`widen`]) by default, by the names their
+/// containers carry: exact with it, approximate without (each checked to
+/// translate and validate).
+fn wide_by_name(c: &Container) -> bool {
+    const NAMES: [&[u8]; 4] = [
+        b"CS_ClusterLightsWorldSpace",
+        b"CS_IrradianceCache_",
+        b"CS_GenerateShadowMasks_HairOnly",
+        b"CS_DeferredFallbacksAlpha_SkyProbe",
+    ];
+    c.parts
+        .iter()
+        .any(|part| NAMES.iter().any(|n| part.data.windows(n.len()).any(|w| w == *n)))
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -548,7 +563,12 @@ pub fn emit(
                 [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
                     | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
             );
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+        // Nezon: also on by default for the lighting programs that otherwise take
+        // an approximate form (`wide_by_name`): light clustering (characters
+        // lit by the wrong lights, black silhouettes), the irradiance cache,
+        // hair shadow masks and the sky-probe fallback. `VICTORY_WAVE_WIDE=0`
+        // turns it off for them too.
+        let wide_on = wide_option.as_ref().map_or(scene_kernel || wide_by_name(c), |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
