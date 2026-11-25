@@ -14,7 +14,8 @@ param(
     [string]$Env = "",
     [int]$Warm = 10,
     [int]$Window = 20,
-    [string]$Keys = "20:Enter,30:Enter,40:Enter,50:Enter,60:Enter,75:Enter,90:Enter,110:Enter",
+    # Enter presses (seconds after start): dense, so the scene starts ~15 s sooner than the old timers.
+    [string]$Keys = "6:Enter,9:Enter,12:Enter,15:Enter,18:Enter,21:Enter,24:Enter,27:Enter,30:Enter,33:Enter,36:Enter,40:Enter,45:Enter,50:Enter",
     # victory.exe to run (default: this worktree's diagnostics build).
     [string]$Exe = "",
     [int]$TimeoutSeconds = 300,
