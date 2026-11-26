@@ -1,12 +1,23 @@
-# ztrx launcher: runs the game for normal play (no scripted presses, no capture).
+# Nezon-on-cool_fox launcher: runs the game for normal play (no scripted presses, no capture).
 param(
     [Parameter(Mandatory = $true)][string]$Game,
-    [string]$Cache = "$env:LOCALAPPDATA\ztrx\cache",
+    [string]$Cache = "$env:LOCALAPPDATA
+ezon-coolfox\cache",
     [string]$Data = "$env:LOCALAPPDATA\ztrx\data",
     [string]$Exe = "$PSScriptRoot\..\target\release\victory.exe",
     # e.g. series-s
-    [string]$Console = ""
+    [string]$Console = "series-s",
+    # "coolfox": cool_fox's Play-VIctory.cmd switches (this branch's fast path); "none".
+    [string]$Preset = "coolfox"
 )
+if ($Preset -eq "coolfox") {
+    $fast = @{ VICTORY_AMBIENT_AIR='1.5'; VICTORY_TEXTURE_NO_WAIT='1'; VICTORY_RELAY='2'; VICTORY_WIDE_BACK='1'
+        VICTORY_CARD_REHASH_RUNS='1'; VICTORY_JOIN_COPIES='1'; VICTORY_INDIRECT_WINDOW='1'; VICTORY_RELAY_COPY='1'
+        VICTORY_CARD_STEPS='2'; VICTORY_INDIRECT_BATCH='2'; VICTORY_MAP_THREADS='1'; VICTORY_CARD_AWAKE='1'
+        VICTORY_SHOW_AFTER='1'; VICTORY_AMBIENT='0.8'; VICTORY_THIN='1'; VICTORY_JOIN_PARTS='8'
+        VICTORY_UPLOAD_AHEAD='1'; VICTORY_LEVELS_ON_DEMAND='1'; VICTORY_CARD_BUFFERS_MIN_KB='64'; VICTORY_LOG='warn' }
+    foreach ($k in $fast.Keys) { if (-not (Test-Path "Env:$k")) { Set-Item "Env:$k" $fast[$k] } }
+}
 foreach ($v in "VICTORY_KEYS", "VICTORY_CAPTURE", "VICTORY_CAPTURE_FRAMES", "VICTORY_DUMP_TARGETS") {
     Remove-Item "Env:$v" -ErrorAction SilentlyContinue
 }
