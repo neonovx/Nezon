@@ -4,8 +4,8 @@ param(
     [string]$Cache = "$env:LOCALAPPDATA\nezon-coolfox\cache",
     [string]$Data = "$env:LOCALAPPDATA\ztrx\data",
     [string]$Exe = "$PSScriptRoot\..\target\release\victory.exe",
-    # e.g. series-s
-    [string]$Console = "series-s",
+    # empty: Series X (sharp, 1440p inside); series-s: Series S
+    [string]$Console = "",
     # "coolfox": cool_fox's Play-VIctory.cmd switches (this branch's fast path); "none".
     [string]$Preset = "coolfox"
 )
