@@ -2128,7 +2128,7 @@ pub(crate) fn relay() -> bool {
 /// [`late_most`] lists in the air it waits until there are fewer. At `1`
 /// both wait for everything.
 /// Whether the pieces the relay fetches from the card's memory come over a
-/// copy queue of their own (`VICTORY_RELAY_COPY=1`; off by default) and not
+/// copy queue of their own (on by default; `VICTORY_RELAY_COPY=0`: not) and not
 /// over the queue that draws (from VIctory-7900XTX, where the landing thread
 /// stood 48 ms of a 120 ms frame waiting for fetches queued behind later
 /// submissions).
@@ -2139,10 +2139,11 @@ pub(crate) fn relay() -> bool {
 /// later are left out of the merge (`Shadow::card_merge_relay`): they are the
 /// title's, newer than what the flights wrote. A later flight still writing
 /// a piece while it is fetched is not checked for (their `VICTORY_FETCH_CHECK`
-/// is not ported; it was off by default there too).
+/// is not ported; it was off by default there too). Series S bench, three
+/// interleaved rounds: 237 -> 213 ms a frame, copy-back 55 -> 22 ms.
 fn relay_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| relay() && std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| relay() && std::env::var_os("VICTORY_RELAY_COPY").is_none_or(|v| v != "0"))
 }
 
 fn relay_exact() -> bool {
