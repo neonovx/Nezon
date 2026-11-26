@@ -5,6 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
+pub(crate) mod aside;
 use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -839,6 +840,9 @@ mod tests {
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
+    /// The heap pass begun on a thread of ours ([`aside`]): where among the
+    /// steps its refreshes go, and what it finds.
+    coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
@@ -924,11 +928,13 @@ impl PlannedPrelude {
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(&allocator, None)?;
+                crate::host::perf_list_range(&list, Some("prelude"));
                 record_transitions(&list, &self.to_copy);
                 for (depth, twin, colour) in &self.syncs {
                     record_twin_copy(&list, &depth.texture, twin, *colour);
                 }
                 record_transitions(&list, &self.barriers);
+                crate::host::perf_list_range(&list, None);
                 list.Close()
             })
         };
@@ -1471,6 +1477,36 @@ fn record_twin_copy(
 
 /// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
 /// builds).
+/// `VICTORY_PERF_RANGES=1` (diagnostics builds): every draw, dispatch and
+/// copy gets an event range on its host list, so GPU Trace and other capture
+/// tools time each one by name (shader hashes in the name).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn perf_ranges() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PERF_RANGES").is_some_and(|v| v == "1"))
+}
+
+/// With [`perf_ranges`], one event range over a list of our own work
+/// (preludes, card uploads and compares, copy-back fetches): `Some(name)`
+/// right after the list opens, `None` right before it closes.
+pub(crate) fn perf_list_range(list: &ID3D12GraphicsCommandList, name: Option<&str>) {
+    #[cfg(feature = "diagnostics")]
+    if perf_ranges() {
+        // SAFETY: an open list; the name is copied when recorded.
+        unsafe {
+            match name {
+                Some(name) => {
+                    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                    list.BeginEvent(0, Some(wide.as_ptr().cast()), 2 * wide.len() as u32);
+                }
+                None => list.EndEvent(),
+            }
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (list, name);
+}
+
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1824,6 +1860,9 @@ struct CardPlan {
     /// The lists of ours the plan recorded (whether the compare, the
     /// list), given back by `Host::card_done`.
     lists: Vec<(bool, Prelude)>,
+    /// With [`relay`]: the number of the send of title bytes taken with
+    /// this plan, the last one its flight ran behind.
+    sent_as: u64,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -2092,6 +2131,25 @@ pub(crate) fn relay() -> bool {
 /// that memory have landed, not for everything in the air; and at
 /// [`late_most`] lists in the air it waits until there are fewer. At `1`
 /// both wait for everything.
+/// Whether the pieces the relay fetches from the card's memory come over a
+/// copy queue of their own (on by default; `VICTORY_RELAY_COPY=0`: not) and not
+/// over the queue that draws (from VIctory-7900XTX, where the landing thread
+/// stood 48 ms of a 120 ms frame waiting for fetches queued behind later
+/// submissions).
+///
+/// The fetch then runs when its flights are done and beside later
+/// submissions, so of the sends of title bytes it is only known to have run
+/// behind those its own flights ran behind (`CardPlan::sent_as`); bytes sent
+/// later are left out of the merge (`Shadow::card_merge_relay`): they are the
+/// title's, newer than what the flights wrote. A later flight still writing
+/// a piece while it is fetched is not checked for (their `VICTORY_FETCH_CHECK`
+/// is not ported; it was off by default there too). Series S bench, three
+/// interleaved rounds: 237 -> 213 ms a frame, copy-back 55 -> 22 ms.
+fn relay_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| relay() && std::env::var_os("VICTORY_RELAY_COPY").is_none_or(|v| v != "0"))
+}
+
 fn relay_exact() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     // Stage 2 unless `VICTORY_RELAY=1` asks for the first one (the default
@@ -2704,6 +2762,7 @@ fn land() {
 /// value while the submitting thread waits for that thread would never
 /// see it.
 fn late_helper() {
+    crate::cores::keep_on_fast_cores("victory-late-wait");
     let Some(host) = host() else {
         return;
     };
@@ -2811,6 +2870,8 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
 /// behind the submission lock), and the memory the pieces come down to.
 struct RelayFetch {
     list: Prelude,
+    /// With [`relay_copy`]: the copy queue the fetch goes to.
+    queue: Option<ID3D12CommandQueue>,
     fence: ID3D12Fence,
     event: HANDLE,
     /// The last value signalled on `fence`.
@@ -2826,6 +2887,7 @@ struct RelayFetch {
 /// anything a caller of [`Host::settle`] may hold: resetting the landed
 /// lists and looking at what queues hold are left to [`late_helper`].
 fn relay_worker() {
+    crate::cores::keep_on_fast_cores("victory-relay");
     let Some(host) = host() else {
         return;
     };
@@ -3524,6 +3586,7 @@ impl Host {
                 allocator,
                 list,
                 deferred: Mutex::default(),
+                coming: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -3718,6 +3781,7 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    crate::host::perf_list_range(list, Some("card upload and hash"));
                     for (shadow, ranges) in &dirty {
                         let Some((staging, before, size)) = shadow.card_sides() else {
                             continue;
@@ -3763,6 +3827,7 @@ impl Host {
                             list.Dispatch(run.pieces, 1, 1);
                         }
                     }
+                    crate::host::perf_list_range(list, None);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -3779,6 +3844,7 @@ impl Host {
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
+            sent_as,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -3824,6 +3890,7 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    crate::host::perf_list_range(list, Some("card compare"));
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -3848,6 +3915,7 @@ impl Host {
                         list.Dispatch(r.span.pieces, 1, 1);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
+                    crate::host::perf_list_range(list, None);
                     list.Close()?;
                     list.cast()
                 })()
@@ -3895,13 +3963,36 @@ impl Host {
 
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
     fn make_relay_fetch(&self) -> Option<RelayFetch> {
-        let list = self.make_prelude()?;
+        // SAFETY: plain object creation.
+        let copying = relay_copy().then(|| unsafe {
+            (|| -> windows::core::Result<(Prelude, ID3D12CommandQueue)> {
+                let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                let list: ID3D12GraphicsCommandList =
+                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                list.Close()?;
+                let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                    ..Default::default()
+                })?;
+                Ok(((allocator, list), queue))
+            })()
+        });
+        let (list, queue) = match copying {
+            Some(Ok((list, queue))) => (list, Some(queue)),
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "no copy queue: what shaders wrote to the card's memory is fetched on the drawing queue");
+                (self.make_prelude()?, None)
+            }
+            None => (self.make_prelude()?, None),
+        };
         // SAFETY: plain objects of our own.
         unsafe {
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             let event = CreateEventW(None, false, false, None).ok()?;
             Some(RelayFetch {
                 list,
+                queue,
                 fence,
                 event,
                 sent: 0,
@@ -3960,9 +4051,17 @@ impl Host {
                 }
             }
         }
+        // The sends these flights ran behind: all that a fetch on the copy
+        // queue is known to have run behind.
+        let behind = plans.iter().map(|p| p.sent_as).max().unwrap_or(0);
         if pieces.is_empty() {
-            // Nothing to fetch: every send so far is older than the next fetch.
-            crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+            // Nothing to fetch: every send so far is older than the next
+            // fetch, if that goes to the queue the sends went to.
+            let after = match relay_copy() {
+                true => behind,
+                false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
+            };
+            crate::shadow::relay_fetched(after);
             return;
         }
         if fetch.is_none() {
@@ -3980,6 +4079,7 @@ impl Host {
         };
         f.sent += 1;
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
+        let copy_queue = f.queue.clone();
         let waiting = std::time::Instant::now();
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
@@ -3988,9 +4088,20 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
+                crate::host::perf_list_range(&list, Some("copy-back fetch (relay)"));
                 copy_fetch_runs(&list, &buffer, pieces.iter().map(|(shadow, lo, hi, at)| (&shadow.buffer, *lo, *hi, *at)));
+                crate::host::perf_list_range(&list, None);
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
+                if let Some(queue) = &copy_queue {
+                    // The flights have run (this thread saw their fences):
+                    // the fetch need not stand behind what was sent since.
+                    queue.ExecuteCommandLists(&lists);
+                    queue.Signal(&fence, sent)?;
+                    fence.SetEventOnCompletion(sent, event)?;
+                    WaitForSingleObject(event, INFINITE);
+                    return Ok(behind);
+                }
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -4207,7 +4318,9 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    crate::host::perf_list_range(list, Some("copy-back fetch"));
                     copy_fetch_runs(list, fetched, pieces.iter().map(|&(i, lo, hi, at)| (&plan.ranges[i].shadow.buffer, lo, hi, at)));
+                    crate::host::perf_list_range(list, None);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     *submitted += 1;
@@ -5166,7 +5279,35 @@ impl HostList {
         times
     }
 
+    /// `work` finds, on a thread of ours, refreshes that belong at this
+    /// place among the list's steps; they are there when the list is closed.
+    pub(crate) fn refreshes_coming(&self, work: impl FnOnce() -> Vec<aside::Refresh> + Send + 'static) {
+        self.take_coming();
+        let at = self.deferred().copies.len();
+        let coming = aside::begin(work);
+        *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
+    }
+
+    /// The refreshes that were still to come are put among the steps.
+    fn take_coming(&self) {
+        let Some((at, coming)) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let found = coming.wait();
+        let mut deferred = self.deferred();
+        let at = at.min(deferred.copies.len());
+        let Deferred { copies, refreshed, .. } = &mut *deferred;
+        copies
+            .splice(at..at, found.into_iter().filter_map(|(shadow, from, to)| {
+                let (from, len) = (from as usize, (to - from) as usize);
+                // Once per list, as `defer_refresh` has it.
+                let key = (std::sync::Arc::as_ptr(&shadow) as usize, from, len);
+                refreshed.insert(key).then(|| Step::Refresh(shadow, from, len))
+            }).collect::<Vec<_>>());
+    }
+
     pub(crate) fn close(&self) {
+        self.take_coming();
         self.twins_to_depth();
         self.textures_back();
         #[cfg(feature = "diagnostics")]
@@ -5178,6 +5319,8 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        self.perf_range(None);
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -5225,11 +5368,13 @@ impl HostList {
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
+                crate::host::perf_list_range(list, Some("early copies"));
                 for (d, at_d, s, at_s, len) in &copies {
                     list.ResourceBarrier(&[transition(d, common, dest), transition(s, common, source)]);
                     list.CopyBufferRegion(d, *at_d, s, *at_s, *len);
                     list.ResourceBarrier(&[transition(d, dest, common), transition(s, source, common)]);
                 }
+                crate::host::perf_list_range(list, None);
                 list.Close()
             })
         };
@@ -5256,6 +5401,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
+        *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.dispatches.store(0, Ordering::Relaxed);
         self.early.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // Releasing the last title resource can call the title's allocator.
@@ -5671,6 +5817,37 @@ impl HostList {
         Some(PlannedPrelude { commands: commands.clone(), to_copy, syncs, barriers })
     }
 
+    /// With [`perf_ranges`]: ends the list's open event range and, with a
+    /// text, opens the next (one range per draw, dispatch or copy, named as
+    /// the op lists name it), for per-event GPU timing in capture tools.
+    #[cfg(feature = "diagnostics")]
+    fn perf_range(&self, text: Option<&str>) {
+        if !perf_ranges() {
+            return;
+        }
+        static OPEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+        let key = std::ptr::from_ref(self) as usize;
+        let was_open = {
+            let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+            let open = open.get_or_insert_with(Default::default);
+            let was = open.remove(&key);
+            if text.is_some() {
+                open.insert(key);
+            }
+            was
+        };
+        // SAFETY: an open list; the text is copied when recorded.
+        unsafe {
+            if was_open {
+                self.list.EndEvent();
+            }
+            if let Some(text) = text {
+                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                self.list.BeginEvent(0, Some(wide.as_ptr().cast()), 2 * wide.len() as u32);
+            }
+        }
+    }
+
     /// Notes what the command about to be recorded does, as a marker
     /// command whose text the list keeps (diagnostics, with device-removed
     /// data on): the report pairs the breadcrumbs' marker commands with the
@@ -5689,6 +5866,13 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
+        let what: Box<dyn FnOnce() -> String> = if perf_ranges() {
+            let text = what();
+            self.perf_range(Some(&text));
+            Box::new(move || text)
+        } else {
+            Box::new(what)
+        };
         if !dred_on() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
@@ -6541,9 +6725,21 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
+///
+/// With [`crate::safecopy`] (on by default; `VICTORY_SAFE_COPY=0`: the
+/// kernel's `ReadProcessMemory`, as before) one `rep movsb` whose faults
+/// end it instead of the process: the kernel call locked the pages of every
+/// copy, some 35,000 calls a frame (VIctory-7900XTX measured 39 ms of
+/// kernel time a frame on the submitting thread).
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if crate::safecopy::on() {
+        // SAFETY: the destination is mapped writable memory of `len` bytes
+        // (ours, or title memory whose guards the caller opened); a fault
+        // on either side fails the copy.
+        return unsafe { crate::safecopy::copy(dst, src, len) };
+    }
     let mut done = 0;
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
@@ -6862,6 +7058,18 @@ struct Meter {
     ram_mb: f64,
 }
 
+
+/// How often the frame report (fps and its parts, each over the last second)
+/// is logged: `VICTORY_REPORT_SECONDS`, 5 unless set (`scriptsench.ps1`
+/// sets 1, for a sample every second).
+fn report_period() -> std::time::Duration {
+    static PERIOD: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *PERIOD.get_or_init(|| {
+        let secs = std::env::var("VICTORY_REPORT_SECONDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(5.0f64);
+        std::time::Duration::from_secs_f64(secs.max(1.0))
+    })
+}
+
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
@@ -6982,6 +7190,8 @@ impl Meter {
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
+        let split = crate::draw::HEAP_SPLIT.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
+        tracing::info!("heap pass per frame: slots {:.1} ms, copies {:.1} ms, textures {:.1} ms", split[0], split[1], split[2]);
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -6995,7 +7205,7 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
-        if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
+        if self.logged.elapsed() >= report_period() {
             self.logged = std::time::Instant::now();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
