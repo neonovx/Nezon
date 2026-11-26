@@ -266,7 +266,15 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
 pub(crate) fn target_format(format: u32) -> u32 {
-    const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
+    // Nezon: R9G9B9E5 as R11G11B10_FLOAT (26) by default, as on the old
+    // Nezon master: the same 32 bits a texel as the title's. With cool_fox's
+    // 16-bit float RGBA (64 bits) the Series S picture banded and its
+    // brightest parts (the sun, glints on water) went black on an RTX 4090.
+    // `VICTORY_E5_STAND_IN=rgba16f` uses cool_fox's.
+    static E5: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let e5 = *E5.get_or_init(|| if std::env::var("VICTORY_E5_STAND_IN").is_ok_and(|v| v == "rgba16f") { 10 } else { 26 });
+    let stand_ins: [(u32, u32); 3] = [(86, 28), (115, 28), (67, e5)];
+    const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 0)];
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
         return format;
     };
@@ -275,7 +283,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
         use windows::Win32::Graphics::Direct3D12::*;
         static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
         let refused = REFUSED.get_or_init(|| {
-            STAND_INS.map(|(f, to)| {
+            stand_ins.map(|(f, to)| {
                 let Some(host) = crate::host::host() else {
                     return false;
                 };
@@ -301,7 +309,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
             })
         });
         if refused[i] {
-            return STAND_INS[i].1;
+            return stand_ins[i].1;
         }
     }
     format
