@@ -7156,6 +7156,8 @@ impl Meter {
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
+        let split = crate::draw::HEAP_SPLIT.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
+        tracing::info!("heap pass per frame: slots {:.1} ms, copies {:.1} ms, textures {:.1} ms", split[0], split[1], split[2]);
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);

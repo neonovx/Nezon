@@ -462,6 +462,9 @@ pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
+/// The heap pass's parts, microseconds: the slots made, the copies refreshed
+/// (recorded), the textures.
+pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 /// Textures brought up to date for shaders that pick them by index
 /// ([`State::heap_textures`]), the bytes of their memory, and the slots
 /// still waiting.
@@ -1682,6 +1685,8 @@ impl State {
             ranges.insert(index, (shadow, address, address + len));
         }
         let views = ranges.len() as u32;
+        HEAP_SPLIT[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let spanning = std::time::Instant::now();
         // Per host copy, the span its picked views cover.
         let mut spans: std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
             std::collections::HashMap::new();
@@ -1725,7 +1730,10 @@ impl State {
             }
             shadow.refresh(list, *from, to - from);
         }
+        HEAP_SPLIT[1].fetch_add(spanning.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let texturing = std::time::Instant::now();
         self.heap_textures(list, heap, host);
+        HEAP_SPLIT[2].fetch_add(texturing.elapsed().as_micros() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
