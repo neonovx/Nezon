@@ -8682,6 +8682,28 @@ struct Meter {
     caption: Option<Vec<u16>>,
 }
 
+/// How often the frame report is logged: `VICTORY_REPORT_SECONDS`, 5 unless
+/// set (Nezon's `scriptsench.ps1` sets 1, for a sample every second).
+fn report_period() -> std::time::Duration {
+    static PERIOD: OnceLock<std::time::Duration> = OnceLock::new();
+    *PERIOD.get_or_init(|| {
+        let secs = std::env::var("VICTORY_REPORT_SECONDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(5.0f64);
+        std::time::Duration::from_secs_f64(secs.max(1.0))
+    })
+}
+
+/// Logs "heavy scene started" once, at the first presented frame with 1,000
+/// host draws or more (Nezon's `scriptsench.ps1` measures from it).
+fn note_heavy() {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let drawn = crate::draw::drawn();
+    let frame = drawn.saturating_sub(LAST.swap(drawn, Ordering::Relaxed));
+    if frame >= 1_000 && !DONE.swap(true, Ordering::Relaxed) {
+        tracing::info!(draws = frame, "heavy scene started");
+    }
+}
+
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
@@ -8704,6 +8726,7 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        note_heavy();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -8810,7 +8833,7 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
-        if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
+        if self.logged.elapsed() >= report_period() {
             self.logged = std::time::Instant::now();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
