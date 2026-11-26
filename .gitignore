@@ -82,3 +82,4 @@ crates/victory-formats/src/bcpack-tables.bin
 /captures/
 /bench/*.log
 /bench/*.log.out
+/shots/

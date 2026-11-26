@@ -12177,6 +12177,7 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -12377,15 +12378,24 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
             }
+            let pixel = self.s.pixel;
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            let colour = el.kind == 16 && pixel && !mesh;
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
-                    let f = match self.floats.get(&value) {
+                    let mut f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
+                    // Colour exports bounded to what a small float target
+                    // holds (`export_clamp`).
+                    if colour && export_clamp() {
+                        let (hi, lo) = (self.s.m.f32(EXPORT_MOST.to_bits()), self.s.m.f32((-EXPORT_MOST).to_bits()));
+                        let up = self.binary(35, f, lo);
+                        f = self.binary(36, up, hi);
+                    }
                     (".f32", f)
                 }
                 _ => (".i32", x),
@@ -13486,4 +13496,19 @@ mod tests {
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
     }
+}
+
+/// The most a colour export may be ([`export_clamp`]): R11G11B10's largest
+/// value, below float16's.
+const EXPORT_MOST: f32 = 65024.0;
+
+/// Whether pixel programs' float colour exports are bounded to
+/// ±[`EXPORT_MOST`] (Nezon; `VICTORY_EXPORT_CLAMP=0`: as they are). The
+/// console converts exports to 16-bit and 11-bit float targets rounding
+/// toward zero (`v_cvt_pkrtz`), so a value past their range lands on the
+/// largest one; the host rounds to nearest, so it became infinity, and
+/// later passes made that black: the sun and glints on water on an RTX 4090.
+fn export_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXPORT_CLAMP").is_none_or(|v| v != "0"))
 }
