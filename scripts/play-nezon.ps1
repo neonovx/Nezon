@@ -7,8 +7,14 @@ param(
     # empty: Series X (sharp, 1440p inside); series-s: Series S
     [string]$Console = "",
     # "coolfox": cool_fox's Play-VIctory.cmd switches (this branch's fast path); "none".
-    [string]$Preset = "coolfox"
+    [string]$Preset = "coolfox",
+    # Named ranges per command for Nsight Graphics' GPU Trace (diagnostics build).
+    [switch]$GpuMarkers
 )
+if ($GpuMarkers) {
+    $env:VICTORY_GPU_MARKERS = "1"
+    if (-not $PSBoundParameters.ContainsKey("Exe")) { $Exe = Join-Path $PSScriptRoot "..\target\diag\victory.exe" }
+}
 if ($Preset -eq "coolfox") {
     $fast = @{ VICTORY_AMBIENT_AIR='1.5'; VICTORY_TEXTURE_NO_WAIT='1'; VICTORY_RELAY='2'; VICTORY_WIDE_BACK='1'
         VICTORY_CARD_REHASH_RUNS='1'; VICTORY_JOIN_COPIES='1'; VICTORY_INDIRECT_WINDOW='1'; VICTORY_RELAY_COPY='1'

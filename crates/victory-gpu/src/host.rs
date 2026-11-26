@@ -1216,6 +1216,9 @@ pub(crate) struct HostList {
     pstats: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource, usize)>>,
     #[cfg(feature = "diagnostics")]
     pstats_state: std::sync::atomic::AtomicU8,
+    /// A marker range of a noted command is open ([`gpu_markers`]).
+    #[cfg(feature = "diagnostics")]
+    marker_open: std::sync::atomic::AtomicBool,
 }
 
 /// `VICTORY_PIPELINE_STATS=1` (diagnostics builds): pipeline statistics of
@@ -1713,6 +1716,33 @@ fn record_twin_copy(
 
 /// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
 /// builds).
+/// `VICTORY_GPU_MARKERS=1` (or `NEZON_GPU_MARKERS=1`; diagnostics builds):
+/// every command a list notes is a named range (`BeginEvent`/`EndEvent`,
+/// ANSI, no PIX library) until the next one, for Nsight Graphics' GPU
+/// Trace; our own lists (copies in the card's memory, preludes) are named
+/// ranges too.
+pub(crate) fn gpu_markers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics")
+            && ["VICTORY_GPU_MARKERS", "NEZON_GPU_MARKERS"].iter().any(|v| std::env::var_os(v).is_some_and(|v| v == "1"))
+    })
+}
+
+/// Opens a named range on `list` ([`gpu_markers`]).
+pub(crate) fn marker_begin(list: &ID3D12GraphicsCommandList, text: &str) {
+    let mut bytes: Vec<u8> = text.bytes().filter(|b| b.is_ascii() && *b != 0).take(200).collect();
+    bytes.push(0);
+    // SAFETY: an open list; the text is copied when recorded. 1: ANSI.
+    unsafe { list.BeginEvent(1, Some(bytes.as_ptr().cast()), bytes.len() as u32) };
+}
+
+/// Closes it.
+pub(crate) fn marker_end(list: &ID3D12GraphicsCommandList) {
+    // SAFETY: an open list with a range open.
+    unsafe { list.EndEvent() };
+}
+
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DRED") && !dred_faults() && !dred_light())
@@ -4043,6 +4073,16 @@ impl Host {
                 && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
                 && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
             tracing::info!(mesh, "host mesh shader support");
+            let mut o16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: writes `o16` of the given size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut o16).cast(), size_of_val(&o16) as u32)
+            };
+            tracing::info!(
+                gpu_upload_heap = asked.is_ok() && o16.GPUUploadHeapSupported.as_bool(),
+                asked = asked.is_ok(),
+                "host GPU upload heap (CPU-visible video memory, ReBAR) support"
+            );
             mesh
         })
     }
@@ -4178,6 +4218,8 @@ impl Host {
                 pstats: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 pstats_state: std::sync::atomic::AtomicU8::new(0),
+                #[cfg(feature = "diagnostics")]
+                marker_open: std::sync::atomic::AtomicBool::new(false),
             })
         }
     }
@@ -4373,6 +4415,9 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    if gpu_markers() {
+                        marker_begin(list, "Nezon: copies in the card's memory (title bytes sent up, hashes)");
+                    }
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
@@ -4450,6 +4495,9 @@ impl Host {
                         for run in runs {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
+                    }
+                    if gpu_markers() {
+                        marker_end(list);
                     }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -6436,6 +6484,10 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         self.pstats_end();
+        #[cfg(feature = "diagnostics")]
+        if self.marker_open.swap(false, Ordering::Relaxed) {
+            marker_end(&self.list);
+        }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -6503,6 +6555,8 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        #[cfg(feature = "diagnostics")]
+        self.marker_open.store(false, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         self.pstats_begin();
         #[cfg(feature = "diagnostics")]
@@ -6903,6 +6957,15 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
+        if gpu_markers() && !dred_on() {
+            let what = what();
+            if self.marker_open.swap(true, Ordering::Relaxed) {
+                marker_end(&self.list);
+            }
+            marker_begin(&self.list, &what);
+            crate::capture::op(std::ptr::from_ref(self) as usize, || what);
+            return;
+        }
         if !dred_on() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
