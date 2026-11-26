@@ -25,6 +25,8 @@ mod cores;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
+mod pool;
+#[cfg(windows)]
 mod debug_hud;
 pub mod descriptor;
 pub mod device;
