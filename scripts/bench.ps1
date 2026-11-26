@@ -24,7 +24,9 @@ param(
     [switch]$NoWait,
     # Switch preset applied before -Env: "coolfox" (cool_fox's Play-VIctory.cmd
     # settings, the default on this branch) or "none".
-    [string]$Preset = "coolfox"
+    [string]$Preset = "coolfox",
+    # Saves to run on (a copy is used as is); default the opening's.
+    [string]$Data = ""
 )
 $root = Split-Path $PSScriptRoot -Parent
 if (-not $Exe) { $Exe = Join-Path $root "target\diag\victory.exe" }
@@ -49,7 +51,7 @@ try {
     $env:VICTORY_SHADER_LOOP_LIMIT = "128"; $env:VICTORY_PIPELINE_WAIT_MS = "2000"
     $env:VICTORY_REPORT_SECONDS = "1"
     $env:VICTORY_KEYS = $Keys
-    $env:VICTORY_CACHE_DIR = "$base\cache"; $env:VICTORY_DATA_DIR = "$base\data"
+    $env:VICTORY_CACHE_DIR = "$base\cache"; $env:VICTORY_DATA_DIR = $(if ($Data) { $Data } else { "$base\data" })
     if ($Preset -eq "coolfox") {
         $fast = @{ VICTORY_AMBIENT_AIR='1.5'; VICTORY_TEXTURE_NO_WAIT='1'; VICTORY_RELAY='2'; VICTORY_WIDE_BACK='1'
             VICTORY_CARD_REHASH_RUNS='1'; VICTORY_JOIN_COPIES='1'; VICTORY_INDIRECT_WINDOW='1'; VICTORY_RELAY_COPY='1'

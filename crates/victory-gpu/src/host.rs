@@ -1209,6 +1209,56 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// With `VICTORY_PIPELINE_STATS`: a pipeline statistics query around
+    /// each recording of a direct list, its read-back (mapped), and whether
+    /// one was begun / is waiting to be read.
+    #[cfg(feature = "diagnostics")]
+    pstats: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource, usize)>>,
+    #[cfg(feature = "diagnostics")]
+    pstats_state: std::sync::atomic::AtomicU8,
+}
+
+/// `VICTORY_PIPELINE_STATS=1` (diagnostics builds): pipeline statistics of
+/// every direct list are summed and logged every two seconds per frame
+/// (mesh and amplification invocations, mesh primitives, rasterizer input).
+#[cfg(feature = "diagnostics")]
+fn pipeline_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_STATS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+static PSTATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+#[cfg(feature = "diagnostics")]
+fn pipeline_stats_add(q: &D3D12_QUERY_DATA_PIPELINE_STATISTICS1) {
+    static SINCE: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    let values = [q.ASInvocations, q.MSInvocations, q.MSPrimitives, q.CInvocations, q.CPrimitives, q.PSInvocations, q.CSInvocations, q.VSInvocations];
+    for (sum, v) in PSTATS.iter().zip(values) {
+        sum.fetch_add(v, Ordering::Relaxed);
+    }
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = crate::frame::current();
+    let (began, first) = *since.get_or_insert((std::time::Instant::now(), frame));
+    if began.elapsed() < std::time::Duration::from_secs(2) || frame <= first {
+        return;
+    }
+    *since = Some((std::time::Instant::now(), frame));
+    drop(since);
+    let frames = (frame - first) as f64;
+    let [a, m, mp, c, cp, ps, cs, vs] = PSTATS.each_ref().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "pipeline statistics per frame (VICTORY_PIPELINE_STATS): AS invocations {a:.0}, MS invocations {m:.0}, MS primitives {:.2} M, \
+         rasterizer input (CInvocations) {:.2} M, rasterizer output (CPrimitives) {:.2} M, PS invocations {:.1} M, CS invocations {:.1} M, \
+         VS invocations {:.2} M; MS primitives per rasterized primitive {:.2}",
+        mp / 1e6,
+        c / 1e6,
+        cp / 1e6,
+        ps / 1e6,
+        cs / 1e6,
+        vs / 1e6,
+        if cp > 0.0 { mp / cp } else { 0.0 }
+    );
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -4124,6 +4174,10 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                pstats: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                pstats_state: std::sync::atomic::AtomicU8::new(0),
             })
         }
     }
@@ -6273,6 +6327,93 @@ impl HostList {
         times
     }
 
+    /// The list's pipeline statistics query and read-back, made on first use
+    /// (`VICTORY_PIPELINE_STATS`, direct lists only).
+    #[cfg(feature = "diagnostics")]
+    fn pstats(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource, usize)> {
+        if !pipeline_stats() {
+            return None;
+        }
+        self.pstats
+            .get_or_init(|| {
+                // SAFETY: a plain query of our list.
+                if unsafe { self.list.GetType() } != D3D12_COMMAND_LIST_TYPE_DIRECT {
+                    return None;
+                }
+                let device = &host()?.device;
+                let mut heap: Option<ID3D12QueryHeap> = None;
+                let mut back: Option<ID3D12Resource> = None;
+                let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS1>() as u64,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let mut data = std::ptr::null_mut();
+                // SAFETY: plain object creation; the read-back stays mapped.
+                unsafe {
+                    let made = device.CreateQueryHeap(
+                        &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, Count: 1, NodeMask: 0 },
+                        &mut heap,
+                    );
+                    if let Err(e) = made {
+                        tracing::warn!(error = %e, "no pipeline statistics query heap on this device");
+                        return None;
+                    }
+                    device
+                        .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+                        .ok()?;
+                    back.as_ref()?.Map(0, None, Some(&mut data)).ok()?;
+                }
+                Some((heap?, back?, data as usize))
+            })
+            .as_ref()
+    }
+
+    /// Begins the statistics query of a new recording.
+    #[cfg(feature = "diagnostics")]
+    fn pstats_begin(&self) {
+        if let Some((heap, _, _)) = self.pstats() {
+            // SAFETY: an open list and our heap.
+            unsafe { self.list.BeginQuery(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0) };
+            self.pstats_state.store(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Ends it and resolves it into the read-back, before the list closes.
+    #[cfg(feature = "diagnostics")]
+    fn pstats_end(&self) {
+        if self.pstats_state.load(Ordering::Relaxed) != 1 {
+            return;
+        }
+        if let Some((heap, back, _)) = self.pstats() {
+            // SAFETY: an open list, our heap and read-back buffer.
+            unsafe {
+                self.list.EndQuery(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0);
+                self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0, 1, back, 0);
+            }
+            self.pstats_state.store(2, Ordering::Relaxed);
+        }
+    }
+
+    /// Adds the last run's statistics (the list ran: it is being reset).
+    #[cfg(feature = "diagnostics")]
+    fn pstats_take(&self) {
+        if self.pstats_state.swap(0, Ordering::Relaxed) != 2 {
+            return;
+        }
+        if let Some((_, _, data)) = self.pstats() {
+            // SAFETY: the mapped read-back the finished list resolved into.
+            let q = unsafe { (*data as *const D3D12_QUERY_DATA_PIPELINE_STATISTICS1).read_volatile() };
+            pipeline_stats_add(&q);
+        }
+    }
+
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
         self.twins_to_depth();
@@ -6293,6 +6434,8 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        self.pstats_end();
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -6349,6 +6492,8 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        #[cfg(feature = "diagnostics")]
+        self.pstats_take();
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -6358,6 +6503,8 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        #[cfg(feature = "diagnostics")]
+        self.pstats_begin();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
