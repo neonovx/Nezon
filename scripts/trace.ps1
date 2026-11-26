@@ -21,8 +21,9 @@ try {
     Write-Output "tracing $cap into $Out (about 2 minutes)"
     & "$bin\ngfx.exe" --no-timeout --activity "GPU Trace Profiler" --output-dir $Out --replay $cap `
         --start-on-replay-begin --stop-on-replay-end --auto-export *> (Join-Path $Out "trace.log")
-    $failed = Select-String -Path (Join-Path $Out "trace.log") -Pattern "Counters unavailable" -Quiet
-    if ($failed) { Write-Output "FAILED: GPU performance counters unavailable (run as administrator)" }
-    else { Write-Output "done: $Out" }
+    $log = Join-Path $Out "trace.log"
+    if (Select-String -Path $log -Pattern "Counters unavailable" -Quiet) { Write-Output "FAILED: GPU performance counters unavailable (run as administrator)" }
+    elseif (Select-String -Path $log -Pattern "Succeeded to export" -Quiet) { Write-Output "done: $Out" }
+    else { Write-Output "FAILED: see $log" }
 }
 finally { Remove-Item $lock -ErrorAction SilentlyContinue }
