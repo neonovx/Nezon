@@ -1,8 +1,0 @@
-# label         environment (what the runtime's own log suggests, and other speed switches)
-join_copies     VICTORY_JOIN_COPIES=1
-rehash_runs     VICTORY_CARD_REHASH_RUNS=1
-card_min1       VICTORY_CARD_BUFFERS_MIN_MB=1
-indirect_window VICTORY_INDIRECT_WINDOW=1
-late_wait1      VICTORY_LATE_WAIT=1
-relay0          VICTORY_RELAY=0
-fill8           VICTORY_FILL_WORKERS=8

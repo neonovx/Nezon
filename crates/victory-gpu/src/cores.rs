@@ -63,25 +63,8 @@ pub(crate) fn keep_helper_on_fast_cores(what: &str) {
     ask(what, 2);
 }
 
-/// Nezon: the title's thread that calls a queue's execute, which prepares
-/// the submission itself here (no line of submissions yet), asked once per
-/// thread (`VICTORY_FAST_SUBMITTER=0`: not). Stage 1 and up, as the threads
-/// a frame waits for.
-pub(crate) fn keep_submitter_on_fast_cores() {
-    thread_local!(static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_FAST_SUBMITTER").is_none_or(|v| v != "0")) {
-        return;
-    }
-    if ASKED.with(|a| a.replace(true)) {
-        return;
-    }
-    ask("title-submitter", 1);
-}
-
 /// [`keep_on_fast_cores`] for one of many threads whose work is ahead of what
 /// a frame waits for.
-#[allow(dead_code)]
 pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
