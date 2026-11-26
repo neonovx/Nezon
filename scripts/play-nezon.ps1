@@ -1,8 +1,7 @@
 # Nezon-on-cool_fox launcher: runs the game for normal play (no scripted presses, no capture).
 param(
     [Parameter(Mandatory = $true)][string]$Game,
-    [string]$Cache = "$env:LOCALAPPDATA
-ezon-coolfox\cache",
+    [string]$Cache = "$env:LOCALAPPDATA\nezon-coolfox\cache",
     [string]$Data = "$env:LOCALAPPDATA\ztrx\data",
     [string]$Exe = "$PSScriptRoot\..\target\release\victory.exe",
     # e.g. series-s
