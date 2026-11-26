@@ -5,6 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
+pub(crate) mod aside;
 use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -839,6 +840,9 @@ mod tests {
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
+    /// The heap pass begun on a thread of ours ([`aside`]): where among the
+    /// steps its refreshes go, and what it finds.
+    coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
@@ -3582,6 +3586,7 @@ impl Host {
                 allocator,
                 list,
                 deferred: Mutex::default(),
+                coming: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -5274,7 +5279,35 @@ impl HostList {
         times
     }
 
+    /// `work` finds, on a thread of ours, refreshes that belong at this
+    /// place among the list's steps; they are there when the list is closed.
+    pub(crate) fn refreshes_coming(&self, work: impl FnOnce() -> Vec<aside::Refresh> + Send + 'static) {
+        self.take_coming();
+        let at = self.deferred().copies.len();
+        let coming = aside::begin(work);
+        *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
+    }
+
+    /// The refreshes that were still to come are put among the steps.
+    fn take_coming(&self) {
+        let Some((at, coming)) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let found = coming.wait();
+        let mut deferred = self.deferred();
+        let at = at.min(deferred.copies.len());
+        let Deferred { copies, refreshed, .. } = &mut *deferred;
+        copies
+            .splice(at..at, found.into_iter().filter_map(|(shadow, from, to)| {
+                let (from, len) = (from as usize, (to - from) as usize);
+                // Once per list, as `defer_refresh` has it.
+                let key = (std::sync::Arc::as_ptr(&shadow) as usize, from, len);
+                refreshed.insert(key).then(|| Step::Refresh(shadow, from, len))
+            }).collect::<Vec<_>>());
+    }
+
     pub(crate) fn close(&self) {
+        self.take_coming();
         self.twins_to_depth();
         self.textures_back();
         #[cfg(feature = "diagnostics")]
@@ -5368,6 +5401,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
+        *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.dispatches.store(0, Ordering::Relaxed);
         self.early.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // Releasing the last title resource can call the title's allocator.
