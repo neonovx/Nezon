@@ -2952,6 +2952,15 @@ fn copy_blocked(written: &[(usize, usize)], dst: usize, src: usize, len: usize) 
 /// [`late_blocked`] against `written`, the title memory flights' shaders
 /// may write (in order, joined); `count` whether the kind of read is
 /// counted for the frame line.
+/// Optimistic title copies (from Nezon 2216856; opt-in here with
+/// `VICTORY_OPTIMISTIC_COPIES=1`, as cool_fox's card steps may already take
+/// the wait away): a copy whose destination no flight writes runs without
+/// settling, reading its source as it is now.
+fn optimistic_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPTIMISTIC_COPIES").is_some_and(|v| v == "1"))
+}
+
 fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Option<usize> {
     if written.is_empty() {
         return None;
@@ -2962,6 +2971,9 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
         for step in &list.deferred().copies {
             match step {
                 &Step::Copy(dst, src, len) => {
+                    if optimistic_copies() && !touches(written, dst, dst + len) {
+                        continue;
+                    }
                     if let Some(_read) = copy_blocked(written, dst, src, len) {
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
