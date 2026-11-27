@@ -1189,6 +1189,9 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// A draw or dispatch was recorded since the list's last full wait for
+    /// shader writes ([`HostList::wait_needed`]).
+    worked: std::sync::atomic::AtomicBool,
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
@@ -1263,6 +1266,10 @@ fn pipeline_stats_add(q: &D3D12_QUERY_DATA_PIPELINE_STATISTICS1) {
         if cp > 0.0 { mp / cp } else { 0.0 }
     );
 }
+
+/// Full waits for shader writes the title asked for that were left out
+/// ([`HostList::wait_needed`]), since the start.
+pub(crate) static BARRIERS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
@@ -4206,6 +4213,7 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                worked: std::sync::atomic::AtomicBool::new(true),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
@@ -6527,6 +6535,7 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.worked.store(true, Ordering::Relaxed);
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6566,6 +6575,27 @@ impl HostList {
     /// Something changed in this list that bringing a draw's textures and
     /// buffers up to date depends on: a texture's state, a twin, what was
     /// refreshed.
+    /// A draw or dispatch of the title was recorded.
+    pub(crate) fn note_work(&self) {
+        self.worked.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a full wait for earlier shader writes the title asks for
+    /// here does anything: not if no draw or dispatch was recorded since the
+    /// last one in this list (`VICTORY_BARRIER_SKIP=0`: always recorded).
+    /// Our own passes record their own waits. Taken: the next call is false
+    /// until more work is recorded.
+    pub(crate) fn wait_needed(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var_os("VICTORY_BARRIER_SKIP").is_none_or(|v| v != "0"));
+        let worked = self.worked.swap(false, Ordering::Relaxed);
+        if !on || worked {
+            return true;
+        }
+        BARRIERS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
     pub(crate) fn changed_something(&self) {
         self.epoch.store(next_epoch(), Ordering::Relaxed);
     }

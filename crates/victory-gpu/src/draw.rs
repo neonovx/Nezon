@@ -3188,6 +3188,7 @@ impl State {
         // (`HostShader::group_split`) runs that many times the groups in x.
         unsafe { list.list.Dispatch(x.saturating_mul(group_split(p)).min(65_535), y, z) };
         self.buffers_written();
+        list.note_work();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
@@ -3536,6 +3537,7 @@ impl State {
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
+                    list.note_work();
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
@@ -4014,6 +4016,7 @@ impl State {
                     .DrawInstanced(count, instances, from, first_instance)
             };
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            list.note_work();
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -4119,6 +4122,7 @@ impl State {
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            list.note_work();
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -4422,8 +4426,10 @@ impl State {
         // the window reads it with no barrier, and the next clamp moves it
         // back (`crate::indirect`).
         if kind == DISPATCH {
+            list.note_work();
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
+            list.note_work();
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         true

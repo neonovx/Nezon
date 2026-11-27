@@ -1352,6 +1352,15 @@ pub(crate) fn log(frames: f64) {
         c[C::IndirectBounded as usize],
         barrier_test()
     );
+    {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = crate::host::BARRIERS_SKIPPED.load(std::sync::atomic::Ordering::Relaxed);
+        let was = LAST.swap(now, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(
+            "  full waits the title asked for with no draw or dispatch since the last, left out (VICTORY_BARRIER_SKIP): {:.0} per frame",
+            (now - was) as f64 / frames
+        );
+    }
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
     let compared = COMPARED.lock().unwrap_or_else(|e| e.into_inner()).take();
