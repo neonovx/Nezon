@@ -24,7 +24,11 @@
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+/// From VIctory-Belobug-AMD (its `Patched` and site writer).
+pub mod frame_rate;
 pub mod prepare;
+/// From VIctory-Belobug-AMD: the title's output size and render scale.
+pub mod resolution;
 pub(crate) mod publish;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]

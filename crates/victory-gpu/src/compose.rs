@@ -1,4 +1,4 @@
-﻿//! Two presented planes as one image: the console's display puts the second
+//! Two presented planes as one image: the console's display puts the second
 //! (the interface) over the first (the scene), each scaled to the screen.
 //! Grand Theft Auto VI presents so on Series S.
 
@@ -23,11 +23,30 @@ V vs(uint id : SV_VertexID) {
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
+// Contrast-adaptive sharpening of the scene plane (Nezon, `VICTORY_SHARPEN`,
+// after AMD's CAS idea): the cross of texels around each one, weighted
+// down where contrast is already high. SHARP 0 leaves it as it was.
+float3 sharpened(float2 uv) {
+    float3 e = scene.SampleLevel(smooth_, uv, 0).rgb;
+    if (SHARP <= 0.0) return e;
+    float w_, h_;
+    scene.GetDimensions(w_, h_);
+    float2 px = float2(1.0 / w_, 1.0 / h_);
+    float3 b = scene.SampleLevel(smooth_, uv + float2(0, -px.y), 0).rgb;
+    float3 d = scene.SampleLevel(smooth_, uv + float2(-px.x, 0), 0).rgb;
+    float3 f = scene.SampleLevel(smooth_, uv + float2(px.x, 0), 0).rgb;
+    float3 h = scene.SampleLevel(smooth_, uv + float2(0, px.y), 0).rgb;
+    float3 mn = min(e, min(min(b, d), min(f, h)));
+    float3 mx = max(e, max(max(b, d), max(f, h)));
+    float3 amp = sqrt(saturate(min(mn, 2.0 - mx) / max(mx, 1e-5)));
+    float3 w = -amp / lerp(8.0, 5.0, saturate(SHARP));
+    return saturate((b * w + d * w + f * w + h * w + e) / (1.0 + 4.0 * w));
+}
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
-    float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    float3 s = sharpened(v.uv);
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
-    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+    return float4(saturate(o.rgb + s * (1 - saturate(o.a))), 1);
 }
 "#;
 
@@ -42,14 +61,24 @@ unsafe impl Send for Composer {}
 // SAFETY: as above.
 unsafe impl Sync for Composer {}
 
+/// How strongly the scene plane is sharpened when composed
+/// (`VICTORY_SHARPEN=<0..1>`, 0.4 unless set; 0: not).
+fn sharpen() -> f32 {
+    static SET: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_SHARPEN").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.4).clamp(0.0, 1.0)
+    })
+}
+
 fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
+    let source = format!("#define SHARP {:.3}\n{SOURCE}", sharpen());
     let mut code: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; the out pointer is
     // ours.
     unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("compose"),
             None,
             None,
