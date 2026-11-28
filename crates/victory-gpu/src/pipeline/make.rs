@@ -76,7 +76,10 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         if builder {
             return std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0");
         }
-        std::env::var_os("VICTORY_ACTIVATE_RAYS").is_none_or(|v| v == "0")
+        // On by default (2026-11-28, Gone Fishing shots vis-rays): left out,
+        // the screen probes go stale and foliage and lamps take a magenta
+        // cast. `VICTORY_ACTIVATE_RAYS=0` leaves it out, as before.
+        std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0")
     });
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
