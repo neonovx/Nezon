@@ -479,20 +479,32 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
-/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
-/// default, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
+/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 8192, the
+/// default since 2026-11-28; 0 none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
 /// copy to send and no list of changes, unlike [`window_card_most`]. The CPU
 /// only writes them, as no shader is declared to write a window; if one were,
 /// its snapshot and compare would read through the bus, right but slow. In a
 /// captured frame the lists take 26 ms of the card instead of 29, the frame 32
 /// instead of 36; filling them costs the CPU what it did.
 ///
-/// Windows go there while a fifth of the card's budget is free, as with
-/// [`window_room_for`], which this comes before.
+/// Windows go there while a tenth of the card's budget is free
+/// ([`window_mapped_share`]; [`window_room_for`], which this comes before,
+/// keeps a fifth). Boat/intro save, 4 interleaved rounds each: off 54.6 ms a
+/// frame (p90 118), at 80 % of the budget 51.1 (p90 100), at 90 % 47.6 (p90
+/// 91); the card's memory peaked at 19.6 of 21.4 GB.
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(8192) << 20
+    })
+}
+
+/// The share of the card's budget, in percent, under which windows still go
+/// to card memory the CPU maps (`VICTORY_WINDOWS_BAR_SHARE`, 90).
+fn window_mapped_share() -> u64 {
+    static SHARE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| {
+        std::env::var("VICTORY_WINDOWS_BAR_SHARE").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(90).clamp(10, 98)
     })
 }
 
@@ -508,7 +520,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * window_mapped_share()
     {
         return None;
     }
