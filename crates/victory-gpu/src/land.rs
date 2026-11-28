@@ -115,7 +115,9 @@ pub(crate) mod stat {
     pub(crate) const HAD_BYTES: usize = 24;
     /// Jobs.
     pub(crate) const JOBS: usize = 25;
-    pub(crate) const COUNT: usize = 26;
+    /// Pieces left out by the experiment `VICTORY_LAND_LEAVE_MB`.
+    pub(crate) const LEFT_OUT: usize = 26;
+    pub(crate) const COUNT: usize = 27;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -176,7 +178,7 @@ pub(crate) fn log(frames: f64) {
         "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB), \
          {:.1} MB in blocks of 32 bytes with one, {:.2} MB put as dwords; {:.0} pieces through a view of ours \
          (VICTORY_LAND_BESIDE={}), {:.0} through the title's; {:.0} pages not there; asked for twice in a landing {:.1} MB; \
-         held already by an earlier fetch {:.0} pieces {:.1} MB (VICTORY_LAND_SKIP={})",
+         held already by an earlier fetch {:.0} pieces {:.1} MB (VICTORY_LAND_SKIP={}); left out by experiment {:.0} pieces",
         s[stat::PIECES],
         s[stat::NEW_PIECES],
         s[stat::PAGES],
@@ -192,6 +194,7 @@ pub(crate) fn log(frames: f64) {
         s[stat::HAD],
         mb(s[stat::HAD_BYTES]),
         u8::from(skip_on()),
+        s[stat::LEFT_OUT],
     );
 }
 

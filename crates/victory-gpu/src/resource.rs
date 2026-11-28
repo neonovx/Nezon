@@ -2702,6 +2702,31 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
         },
     });
+    // Big buffers are named with what the title asked of their memory: the
+    // heap type and CPU page property (upload and write-combined memory
+    // is memory the CPU writes and does not read), the heap and resource
+    // flags, and where the memory came from.
+    if desc.dimension == BUFFER && desc.width >= 32 << 20 {
+        let (from, offset) = match &resource.backing {
+            Backing::Committed(_) => ("committed", 0),
+            Backing::Placed { offset, .. } => ("placed in a heap", *offset),
+            Backing::Address(_) => ("at an address the title mapped", 0),
+        };
+        tracing::info!(
+            at = format_args!("{:#x}", resource.data() as usize),
+            mb = desc.width >> 20,
+            bytes = desc.width,
+            heap_type = heap.kind,
+            cpu_pages = heap.cpu_pages,
+            pool = heap.pool,
+            heap_flags = format_args!("{heap_flags:#x}"),
+            resource_flags = format_args!("{:#x}", desc.flags),
+            state = format_args!("{state:#x}"),
+            from,
+            offset,
+            "a big buffer"
+        );
+    }
     // The host copy waits for the texture's first use ([`Hosted`]).
     #[cfg(windows)]
     if desc.dimension != BUFFER {

@@ -1271,6 +1271,26 @@ fn pipeline_stats_add(q: &D3D12_QUERY_DATA_PIPELINE_STATISTICS1) {
 /// ([`HostList::wait_needed`]), since the start.
 pub(crate) static BARRIERS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Experiment, for timing only (`VICTORY_LAND_LEAVE_MB=<n>`; off unless
+/// given): what shaders wrote into host copies of `n` MB or more in the
+/// card's memory is not fetched back into title memory. The title's 174 MB
+/// buffer of constants and skinning output is the one: if the title never
+/// reads that output on the CPU, its copy-back (most of the relay's 16-20
+/// ms a frame) buys nothing. What can go wrong: the title, or a step of
+/// ours on the CPU, reads stale bytes there; and a refresh of a page the
+/// title wrote sends stale shader-written bytes of that page up again.
+fn leaves_out(len: u64) -> bool {
+    static MB: OnceLock<Option<u64>> = OnceLock::new();
+    MB.get_or_init(|| {
+        let mb = std::env::var("VICTORY_LAND_LEAVE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        if let Some(mb) = mb {
+            tracing::warn!(mb, "experiment: shader writes into host copies this big are not copied back");
+        }
+        mb
+    })
+    .is_some_and(|mb| len >= mb << 20)
+}
+
 /// Whether the host GPU takes enhanced barriers (`EnhancedBarriersSupported`).
 pub(crate) fn enhanced_barriers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -4780,8 +4800,13 @@ impl Host {
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
                     }
+                    let left_out = leaves_out(r.shadow.span().1);
                     for p in 0..r.span.pieces {
                         if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
+                            continue;
+                        }
+                        if left_out {
+                            land::count(land::stat::LEFT_OUT, 1);
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
