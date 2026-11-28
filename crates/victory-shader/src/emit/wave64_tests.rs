@@ -738,3 +738,7 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
         }
     }
 }
+
+// The paired Wave64 form (bitcode::paired), from VIctory-Hydra.
+#[path = "paired_tests.rs"]
+mod paired;

@@ -55,7 +55,7 @@
 //!   require SM 6.6 atomic support on typed and descriptor-heap resources.
 //!
 //! Entry points: [`translate`] (container bytes as the title passes them
-//! at pipeline creation → [`HostShader`]), [`emit`] (the same with the
+//! at pipeline creation â†’ [`HostShader`]), [`emit`] (the same with the
 //! earlier stages already run). The root constants of each stage must
 //! cover [`HostShader::user_data_dwords`]. Stability: these types and the
 //! binding scheme are what pipeline creation builds on; changes are
@@ -524,6 +524,94 @@ fn wide_by_name(c: &Container) -> bool {
         .any(|part| NAMES.iter().any(|n| part.data.windows(n.len()).any(|w| w == *n)))
 }
 
+thread_local! {
+    /// Whether this thread's current translation tries the paired Wave64
+    /// form first ([`wave_pairs_only`], [`with_wave_pairs`]).
+    static PAIRS_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Compute programs that take the paired Wave64 form on hosts of 32-lane
+/// waves (two console lanes in each host lane, `bitcode::paired`), unless
+/// `VICTORY_WAVE_PAIRS_ONLY` names others (`0` or `none`: none). From
+/// VIctory-Hydra, which took the list from TaynanGT/Vice-Tay:
+/// - 18 `CS_ShadowRenderTiled*` shadow-mask programs (16x16 blocky shadows)
+/// - 4 water transmission volumetrics programs (dark blocks on and under water)
+/// - 7 atmospheric diffusion and sky probe programs (dark halos around the sky)
+const DEFAULT_WAVE_PAIRS_HASHES: [&str; 29] = [
+    // shadow mask (CS_ShadowRenderTiled*)
+    "191ecaed66eea3b1", "1d44a723bdebbf27", "20b78ee12ecdb57d", "240cb516c1af0bc3",
+    "31d703207b51549a", "466ec41d3f9d24c0", "56f3bf2d9388e5a7", "65de113e23fa4fdd",
+    "804b342cb4b9d1e9", "922e1d0ee1e19a85", "ab5455fc6abb804f", "abd7a22106898c66",
+    "b4b0427232707598", "be6ce5d849d51127", "ce79e9eba7ae0348", "d7db57731ada919b",
+    "f133e35efed2a48a", "fa0bd10a35bfef3c",
+    // water transmission volumetrics
+    "5dc3b25986622949", "6f225b641c5b0708", "926c46bab3b86bd6", "1aa247ed3653b616",
+    // diffusion / sky probe
+    "ce2378e5e8711aad", "b7953a05b189dfc1", "71883e40620a567a",
+    "3c196d81eca7ff15", "acf14a70f37fb012", "f79824724d8e2daf", "f0aa2b1e79275592",
+];
+
+/// Whether the container with hash `hash` (16 hex digits) tries the paired
+/// Wave64 form first ([`DEFAULT_WAVE_PAIRS_HASHES`]).
+pub fn wave_pairs_only(hash: &str) -> bool {
+    static LIST: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| match std::env::var("VICTORY_WAVE_PAIRS_ONLY") {
+        Ok(v) if v.trim() == "0" || v.trim().eq_ignore_ascii_case("none") => None,
+        Ok(v) if !v.trim().is_empty() => Some(
+            v.split(',')
+                .map(str::trim)
+                .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_owned)
+                .collect(),
+        ),
+        _ => Some(DEFAULT_WAVE_PAIRS_HASHES.iter().map(|s| (*s).to_owned()).collect()),
+    });
+    list.as_ref().is_some_and(|l| l.iter().any(|c| c.eq_ignore_ascii_case(hash)))
+}
+
+/// Runs one translation with its own paired-Wave64 choice on this thread.
+pub fn with_wave_pairs<T>(on: bool, translate: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PAIRS_HERE.set(self.0);
+        }
+    }
+    let _restore = Restore(PAIRS_HERE.replace(on));
+    translate()
+}
+
+/// The paired Wave64 form of `p` (a console wave64 compute program on a host
+/// of 32-lane waves): the branches that decide per lane whether cross-lane
+/// code runs are taken wave-wide, the program is lowered for 64 lanes and
+/// each host lane then carries two of them (`bitcode::paired`).
+fn emit_paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let mut wide: std::collections::HashSet<usize> =
+        st.wave_any.iter().enumerate().filter_map(|(b, kind)| kind.map(|_| b)).collect();
+    let st = loop {
+        let st = structure::structure_wide(p, &wide)?;
+        let lanes: Vec<usize> = (0..st.exits.len())
+            .filter(|b| !wide.contains(b))
+            .filter(|&b| {
+                matches!(st.exits[b], structure::LaneExit::Branch { when, .. }
+                    if st.bools.support(when).iter().any(|a| !matches!(a, structure::Atom::Uniform(_))))
+            })
+            .collect();
+        if lanes.is_empty() {
+            break st;
+        }
+        wide.extend(lanes);
+    };
+    let io = io::raise(p, native)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    lower::with_paired(|| emit_program(c, native, p, &st, &io, &res))
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -535,6 +623,16 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    if PAIRS_HERE.get() && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
+        match emit_paired(c, native, p, st) {
+            Ok((shader, Some(32))) => return Ok(shader),
+            Err(e) if std::env::var_os("VICTORY_WAVE_WHY").is_some() => {
+                eprintln!("WAVE64-PAIRS refused: {e}; falling back");
+            }
+            _ => {}
+        }
+        lower::take_needs();
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
