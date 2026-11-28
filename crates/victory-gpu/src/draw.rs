@@ -763,6 +763,25 @@ pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), 
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 
+/// Uploads of textures picked by index put off a frame because a file read
+/// into their memory was under way, since the start.
+pub(crate) static HEAP_TEXTURES_READING: AtomicU64 = AtomicU64::new(0);
+
+/// Whether such a texture is uploaded while the read is under way
+/// (`VICTORY_UPLOAD_WHILE_READ=1`; put off a frame by default).
+fn upload_while_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_WHILE_READ").is_some_and(|v| v == "1"))
+}
+
+/// Whether an uploaded texture whose pages the title shows at other
+/// addresses too keeps being looked at after the last of
+/// [`RECHECK_FRAMES`] (`VICTORY_RECHECK_ALIASED=0`: no, as before).
+fn recheck_aliased() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_ALIASED").is_none_or(|v| v != "0"))
+}
+
 /// Whether a pass over the textures picked by index on a full card holds
 /// back the slots that need a new host copy (`VICTORY_FULL_CARD_PASS=0`:
 /// no, as before: they stay due, each pass looks at the same ones again
@@ -2729,6 +2748,19 @@ impl State {
                         Some(wait) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
                         }
+                        // Pages the title shows at other addresses too: a
+                        // write there is told of there alone (every slot
+                        // found changed so far was one of these, some after
+                        // 2,400 frames), so such a slot keeps being looked
+                        // at, every last wait (`VICTORY_RECHECK_ALIASED=0`:
+                        // done, as before).
+                        None if recheck_aliased()
+                            && !crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize)
+                                .is_empty() =>
+                        {
+                            let wait = RECHECK_FRAMES[RECHECK_FRAMES.len() - 1];
+                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, uploaded)
+                        }
                         None => host.texture_slot_done(index, write, None),
                     }
                     continue;
@@ -2773,6 +2805,16 @@ impl State {
                     continue;
                 }
                 host.texture_slot_here(index);
+                // A file read into its memory is under way: uploaded now,
+                // it would take blocks of the texture before and of the one
+                // arriving (coloured block speckle until a recheck found it).
+                // Looked at again next frame (`VICTORY_UPLOAD_WHILE_READ=1`:
+                // uploaded now, as before).
+                if !upload_while_read() && crate::watch::kernel_writing_over(address as usize, len as usize) {
+                    HEAP_TEXTURES_READING.fetch_add(1, Ordering::Relaxed);
+                    host.texture_slot_later(index, write, frame, 1);
+                    continue;
+                }
                 there = Some(mapped);
                 if mapped < len {
                     if mapped <= host.texture_slot_mapped(index) {

@@ -9230,6 +9230,13 @@ impl Meter {
                     if mode & 4 != 0 { "told as well" } else { "counted only" },
                     if mode & 2 != 0 { "made due again" } else { "left as they were" }
                 );
+                tracing::info!(
+                    "textures picked by index, since the start: {} looks after an upload found them as they were, \
+                     {} found them changed (uploaded again); {} uploads put off while a file read into them",
+                    crate::draw::HEAP_TEXTURES_RECHECKED[0].load(Ordering::Relaxed),
+                    crate::draw::HEAP_TEXTURES_RECHECKED[1].load(Ordering::Relaxed),
+                    crate::draw::HEAP_TEXTURES_READING.load(Ordering::Relaxed)
+                );
             }
             #[cfg(feature = "diagnostics")]
             tracing::info!(
