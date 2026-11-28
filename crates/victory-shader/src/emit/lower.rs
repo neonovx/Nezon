@@ -1221,8 +1221,14 @@ fn own_bits_on() -> bool {
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        u32::from(super::shader::view_rebase()),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -6557,18 +6563,20 @@ impl<'a> Lower<'a> {
         if let Some(stride) = picked {
             let zero = self.s.m.i32(0);
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+            // (The bias of a rebased view: 0 for anything else.)
+            let raw_addr = self.rebased(&src, addr)?;
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             let mut raw = Vec::new();
             let wide = Self::wide_loads();
             if wide {
-                let dwords = self.raw_dwords(h, addr, count);
+                let dwords = self.raw_dwords(h, raw_addr, count);
                 raw.extend(dwords.into_iter().map(|x| (x, zero)));
             }
             for k in 0..if wide { 0 } else { count } {
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
+                let a = self.s.m.bin(b, Bin::Add, raw_addr, off);
                 let mask = self.s.m.i8(1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
@@ -6616,7 +6624,10 @@ impl<'a> Lower<'a> {
                     root = true;
                     h
                 }
-                None => self.handle(site, src, false, (11, 0))?,
+                None => {
+                    addr = self.rebased(&src, addr)?;
+                    self.handle(site, src, false, (11, 0))?
+                }
             };
             if Self::wide_loads() {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
@@ -7882,6 +7893,27 @@ impl<'a> Lower<'a> {
             self.s.m.cmp(c, pred::NE, x, zero)
         });
         Ok(Some((int, signed)))
+    }
+
+    /// `addr` (a byte offset into the buffer view `src` names) moved by the
+    /// bias of a rebased view ([`super::shader::view_rebase`]): the bytes the
+    /// host's view begins before the title's, from the slot's word in the
+    /// host's table. As it was when rebasing is off, or the view is not one
+    /// picked from the heap or a table (root views have their own bias,
+    /// [`super::shader::USER_VIEW_BIAS`]).
+    fn rebased(&mut self, src: &Source, addr: V) -> Result<V, Why> {
+        if !super::shader::view_rebase() {
+            return Ok(addr);
+        }
+        let Some(word) = self.slot_word(src, true)? else {
+            return Ok(addr);
+        };
+        let c = self.cur;
+        let shift = self.s.m.i32(super::shader::VIEW_BIAS_SHIFT);
+        let fifteen = self.s.m.i32(15);
+        let high = self.s.m.bin(c, Bin::LShr, word, shift);
+        let bias = self.s.m.bin(c, Bin::And, high, fifteen);
+        Ok(self.s.m.bin(c, Bin::Add, addr, bias))
     }
 
     /// The host's word for the buffer view `src` names: its stride and
@@ -12066,6 +12098,13 @@ impl<'a> Lower<'a> {
             off = self.s.m.bin(c, Bin::Add, at, off);
             index = None;
         }
+        // A view the host begins on the 16 bytes below the title's: the
+        // bytes it begins early, from the slot's word (untyped accesses:
+        // only raw and structured views are rebased).
+        if !typed && !used.is_some_and(|u| u.kind == ResourceType::Cbv) && self.root_address(src).is_none() {
+            off = self.rebased(&src, off)?;
+        }
+        let c = self.cur;
         if used.is_some_and(|u| u.kind == ResourceType::Cbv) && !typed {
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte

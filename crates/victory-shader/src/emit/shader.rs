@@ -29,8 +29,16 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
-/// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// The bits of a [`SLOT_STRIDES`] dword that hold the stride (strides the
+/// title uses are at most a few KiB).
+pub const VIEW_STRIDE_BITS: u32 = (1 << 24) - 1;
+/// In a [`SLOT_STRIDES`] dword: where the byte bias of a rebased view lies
+/// ([`view_rebase`]): bits 24..=27, 0, 4, 8 or 12.
+pub const VIEW_BIAS_SHIFT: u32 = 24;
+/// In a [`SLOT_STRIDES`] dword: the host view starts `bias` bytes before the
+/// title's (on 16 bytes, as a raw view must); for counts and checks, the
+/// shaders add the bias whatever this says.
+pub const VIEW_REBASED: u32 = 1 << 28;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)
@@ -183,6 +191,36 @@ static RAW_VIEWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 thread_local! {
     /// For a test's thread alone.
     pub(crate) static RAW_VIEWS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Rebased buffer views (`VICTORY_VIEW_REBASE` on the host side): a raw or
+/// structured view the title begins on a dword that is no multiple of 16
+/// (where the host has no raw view) is made from the 16 bytes at or below
+/// its start, on its buffer's own host copy, instead of on a copy of its
+/// own bytes; the bytes it starts early go in its slot's [`SLOT_STRIDES`]
+/// dword ([`VIEW_BIAS_SHIFT`]), and shaders translated while this is set add
+/// them to every untyped access through a view picked from the heap or a
+/// table. Off: views of their own bytes, as before.
+static VIEW_REBASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone.
+    pub(crate) static VIEW_REBASE_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`VIEW_REBASE`].
+pub fn set_view_rebase(on: bool) {
+    VIEW_REBASE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`VIEW_REBASE`].
+pub fn view_rebase() -> bool {
+    #[cfg(test)]
+    if let Some(on) = VIEW_REBASE_HERE.get() {
+        return on;
+    }
+    VIEW_REBASE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// See [`RAW_VIEWS`].

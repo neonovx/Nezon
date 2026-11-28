@@ -208,6 +208,10 @@ fn main() -> Result<()> {
             if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
                 victory_shader::emit::set_host_max_wave(n);
             }
+            // `VICTORY_VIEW_REBASE=1`: as a run with rebased buffer views translates.
+            if std::env::var_os("VICTORY_VIEW_REBASE").is_some_and(|v| v == "1") {
+                victory_shader::emit::set_view_rebase(true);
+            }
             if let Some(file) = warm {
                 return translate::warm(paths, &file, jobs);
             }
