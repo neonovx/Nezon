@@ -537,7 +537,7 @@ thread_local! {
 /// - 18 `CS_ShadowRenderTiled*` shadow-mask programs (16x16 blocky shadows)
 /// - 4 water transmission volumetrics programs (dark blocks on and under water)
 /// - 7 atmospheric diffusion and sky probe programs (dark halos around the sky)
-const DEFAULT_WAVE_PAIRS_HASHES: [&str; 31] = [
+const DEFAULT_WAVE_PAIRS_HASHES: [&str; 30] = [
     // shadow mask (CS_ShadowRenderTiled*)
     "191ecaed66eea3b1", "1d44a723bdebbf27", "20b78ee12ecdb57d", "240cb516c1af0bc3",
     "31d703207b51549a", "466ec41d3f9d24c0", "56f3bf2d9388e5a7", "65de113e23fa4fdd",
@@ -549,9 +549,11 @@ const DEFAULT_WAVE_PAIRS_HASHES: [&str; 31] = [
     // diffusion / sky probe
     "ce2378e5e8711aad", "b7953a05b189dfc1", "71883e40620a567a",
     "3c196d81eca7ff15", "acf14a70f37fb012", "f79824724d8e2daf", "f0aa2b1e79275592",
-    // geometry: CS_DefragHeap_ComputeRelocations (the title's relocations of
-    // what its heaps hold) and CS_CollectTriangles_Meshlets
-    "02384a60fda6f2d0", "6b82bc7d22016cb5",
+    // geometry: CS_CollectTriangles_Meshlets. (CS_DefragHeap_ComputeRelocations,
+    // 02384a60fda6f2d0, translates in this form too but put coloured blocks
+    // over faces in close-ups on Neon's boat save, shots sp-defrag-only vs
+    // sp-collect-only: left out; name it in VICTORY_WAVE_PAIRS_ONLY to try it.)
+    "6b82bc7d22016cb5",
 ];
 
 /// Whether the container with hash `hash` (16 hex digits) tries the paired
