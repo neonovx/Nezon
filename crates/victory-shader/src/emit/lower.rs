@@ -1241,7 +1241,7 @@ pub fn host_settings() -> [u32; 6] {
         super::shader::raw_views(),
         host_rdna(),
         u32::from(super::shader::view_rebase()),
-        u32::from(super::shader::write_marks()),
+        u32::from(super::shader::write_marks()) | u32::from(super::shader::write_marks_wave()) << 1,
     ]
 }
 
@@ -7997,7 +7997,7 @@ impl<'a> Lower<'a> {
         let marks = self.s.root_uav_handle(SLOT_MARKS);
         let bits = self.s.m.i32(MARK_BITS - 1);
         let (k5, k31, one) = (self.s.m.i32(5), self.s.m.i32(31), self.s.m.i32(1));
-        let (k2, zero) = (self.s.m.i32(2), self.s.m.i32(0));
+        let k2 = self.s.m.i32(2);
         let ends = [from, to];
         let at = self.begin_guarded(guard);
         for end in ends {
@@ -8008,19 +8008,46 @@ impl<'a> Lower<'a> {
             let word = self.s.m.bin(b, Bin::LShr, i, k5);
             let word = self.s.m.bin(b, Bin::Shl, word, k2);
             let lane = self.s.m.bin(b, Bin::And, i, k31);
-            let bit = self.s.m.bin(b, Bin::Shl, one, lane);
-            // Looked at first: one atomic per piece and wave or so, not per
-            // lane and store.
+            let mut bit = self.s.m.bin(b, Bin::Shl, one, lane);
+            // Per wave ([`super::shader::write_marks_wave`]): where every
+            // lane's bit lies in the same word, the wave's bits together, set
+            // by its first lane alone; the others, each lane its own.
+            let mut each = None;
+            // (Not in a console wave64 program on a host of 32-lane waves: its
+            // cross-lane code is lowered with care for the wave's halves, and
+            // one with ours did not translate any more.)
+            if super::shader::write_marks_wave() && !(self.x.native.wave64 && host_max_wave() == 32) {
+                self.s.flags |= flags::WAVE_OPS;
+                let i1t = self.s.t.i1;
+                let first = self.s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[word]);
+                let mine = self.s.m.cmp(b, pred::EQ, word, first);
+                let same = self.s.op(b, "waveAllTrue", Attr::NoUnwind, i1t, 114, &[mine]);
+                let or_kind = self.s.m.i8(1);
+                let all = self.s.op(b, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[bit, or_kind]);
+                let index = self.s.op(b, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                let lead = self.s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index]);
+                let leads = self.s.m.cmp(b, pred::EQ, index, lead);
+                let t = self.s.m.bool(true);
+                let apart = self.s.m.bin(b, Bin::Xor, same, t);
+                // The first lane with the wave's bits, or every lane with its own.
+                let by_wave = self.s.m.bin(b, Bin::And, same, leads);
+                bit = self.s.m.select(b, same, all, bit);
+                each = Some(self.s.m.bin(b, Bin::Or, by_wave, apart));
+            }
+            let doing = self.begin_guarded(each);
+            let b = self.cur;
+            // Looked at first: an atomic only for a bit not set yet.
             let mask = self.s.m.i8(1);
             let now = self.s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[marks, word, iu, mask, align]);
             let now = self.s.m.extract(b, now, 0);
             let now = self.as_int(now);
             let has = self.s.m.bin(b, Bin::And, now, bit);
-            let missing = self.s.m.cmp(b, pred::EQ, has, zero);
+            let missing = self.s.m.cmp(b, pred::NE, has, bit);
             let set = self.begin_guarded(Some(missing));
             let or = self.s.m.i32(2);
             self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[marks, or, word, iu, iu, bit]);
             self.end_guarded(set, &[]);
+            self.end_guarded(doing, &[]);
         }
         self.end_guarded(at, &[]);
         self.s.flags |= flags::RAW_BUFFERS;

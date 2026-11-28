@@ -124,7 +124,7 @@ pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     MARK_BITS, PIECES_AT, SLOT_MARKS, VIEW_BIAS_SHIFT, VIEW_REBASED, raw_views, set_raw_views, set_view_heap_limit,
-    set_view_rebase, set_write_marks, view_heap_limit, view_rebase, write_marks,
+    set_view_rebase, set_write_marks, set_write_marks_wave, view_heap_limit, view_rebase, write_marks, write_marks_wave,
 };
 
 /// The loop limit without an override: 2^20.
