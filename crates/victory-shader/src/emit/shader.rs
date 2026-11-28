@@ -297,14 +297,21 @@ impl Shader {
         }
     }
 
+    /// Whether the shared memory has room for the spare dword past the end
+    /// (D3D12 allows 32 KiB a group).
+    pub fn lds_spare(&self) -> bool {
+        self.lds_dwords < 8192
+    }
+
     /// The thread-group shared memory: `[lds_dwords x i32]` in address
     /// space 3.
     pub fn lds(&mut self) -> V {
         if let Some(g) = self.lds {
             return g;
         }
-        // One dword past the end: where the title's out-of-range accesses go.
-        let arr = self.m.array(self.lds_dwords + 1, self.t.i32);
+        // One dword past the end: where the title's out-of-range accesses go
+        // (unless that would pass D3D12's 32 KiB: `lds_spare`).
+        let arr = self.m.array(self.lds_dwords + u32::from(self.lds_spare()), self.t.i32);
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
         g

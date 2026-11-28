@@ -5308,7 +5308,10 @@ impl<'a> Lower<'a> {
             let index = l.s.m.bin(c, Bin::LShr, at, two);
             let title = l.s.m.i32(l.s.lds_title);
             let inside = l.s.m.cmp(c, pred::IULT, index, title);
-            let spare = l.s.m.i32(l.s.lds_dwords);
+            // (No room for the spare dword when the program fills D3D12's
+            // 32 KiB: the access goes to dword 0 instead, in bounds; CS_
+            // CollectTriangles_Meshlets 6b82bc7d22016cb5 in its paired form.)
+            let spare = l.s.m.i32(if l.s.lds_spare() { l.s.lds_dwords } else { 0 });
             let index = l.s.m.select(c, inside, index, spare);
             let lds = l.s.lds();
             l.s.m.element(c, lds, index)
