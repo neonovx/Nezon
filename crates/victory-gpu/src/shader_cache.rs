@@ -78,6 +78,8 @@ fn build() -> [u8; 32] {
             "VICTORY_EXPORT_CLAMP",
             "VICTORY_EARLY_DEPTH",
             "VICTORY_WAVE_PAIRS_ONLY",
+            "VICTORY_LOOPS_WAVE",
+            "VICTORY_LDS_FIRST_INIT",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
