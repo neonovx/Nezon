@@ -363,7 +363,12 @@ fn dump_on() -> bool {
 
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
-    if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
+    // Recording runs up to a few frames ahead of the presents (submissions
+    // in a line of ours, `VICTORY_ASYNC_SUBMIT`): a target bound for frame n
+    // is noted while any of the next four presents is a listed one, else a
+    // frame late in a run kept only a fifth of its targets.
+    let next = crate::queue::presented() + 1;
+    if resource.is_null() || !dump_on() || !(next..next + 4).any(listed) {
         return;
     }
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());

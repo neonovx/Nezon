@@ -4603,7 +4603,10 @@ impl State {
             // Stand-in for reflections after CS_RayMiss, which the title
             // dispatches indirectly (VIctory-Hydra, after VIctory-NVIDIA
             // 2db59d4).
-            if let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            // (Every role: CS_UpdateHistory, whose reflections `Role::Reflect`
+            // holds to the light around, is dispatched this way too, and
+            // never got the stand-in while only `Role::Miss` was looked at.)
+            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
                 && crate::ambient::on()
                 && self.ambient(list, p, role)
             {
