@@ -1624,12 +1624,16 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
 }
 
 /// Whether the title's syncs and barrier groups are recorded as the
-/// narrower waits they ask for (`VICTORY_SYNC_DECODE=0`: every one is a full
-/// wait, as before).
+/// narrower waits they ask for (`VICTORY_SYNC_DECODE=1`; off by default).
+/// Off: every one is a full wait, as before. On, Gone Fishing's interior
+/// came out washed out white (shots vis-base vs vis-decode0, 2026-11-28):
+/// a narrowed or left-out wait lets a pass read what another has not
+/// finished writing (exposure, most likely), and no frame-time gain was
+/// measured.
 #[cfg(windows)]
 fn decode() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_DECODE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_DECODE").is_some_and(|v| v == "1"))
 }
 
 /// What a pipeline sync waits for ([`sync`]).

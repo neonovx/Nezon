@@ -346,6 +346,68 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
+/// Diagnostics (`VICTORY_DUMP_DESERIALIZE=<folder>`): the first 256 calls of
+/// each of [`unknown_pipeline`]'s methods are written to the folder, one
+/// file each (`<slot>_<call>.bin`), for working out their formats. The
+/// methods are the console's pipeline deserialization (0x1c8 graphics, 0x218
+/// compute): a description of a root signature, then (pointer, size) of a
+/// register packet and of metadata, then per stage (PS VS GS ES HS LS FS
+/// for graphics, CS for compute) (pointer, size) of GPU instructions and of
+/// their metadata. Each file holds, in that order, `name[4], u64 size,
+/// bytes` records: `DESC` (the description's words), `PACK`, `META`, then
+/// `<stage>I` / `<stage>M` per stage present.
+#[cfg(windows)]
+fn dump_deserialize(slot: usize, call: u32, desc: *const u8) {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| {
+        let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_DUMP_DESERIALIZE")?);
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    }) else {
+        return;
+    };
+    if call > 256 || desc.is_null() {
+        return;
+    }
+    let read = |at: u64, len: u64| -> Option<Vec<u8>> {
+        if at == 0 || len == 0 || len > 64 << 20 {
+            return None;
+        }
+        let mut bytes = vec![0u8; len as usize];
+        crate::host::read_into(at as *const u8, &mut bytes).then_some(bytes)
+    };
+    let stages: &[&str] = if slot == 0x218 { &["CS"] } else { &["PS", "VS", "GS", "ES", "HS", "LS", "FS"] };
+    let words = 5 + 4 * stages.len();
+    let Some(raw) = read(desc as u64, (words * 8) as u64) else {
+        return;
+    };
+    let w: Vec<u64> = raw.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
+    let mut file = Vec::new();
+    let mut put = |name: &str, bytes: &[u8]| {
+        file.extend_from_slice(&name.as_bytes()[..4.min(name.len())]);
+        file.resize(file.len() + 4 - name.len().min(4), b' ');
+        file.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        file.extend_from_slice(bytes);
+    };
+    put("DESC", &raw);
+    if let Some(b) = read(w[1], w[2]) {
+        put("PACK", &b);
+    }
+    if let Some(b) = read(w[3], w[4]) {
+        put("META", &b);
+    }
+    for (i, stage) in stages.iter().enumerate() {
+        let s = 5 + 4 * i;
+        if let Some(b) = read(w[s], w[s + 1]) {
+            put(&format!("{stage}I"), &b);
+        }
+        if let Some(b) = read(w[s + 2], w[s + 3]) {
+            put(&format!("{stage}M"), &b);
+        }
+    }
+    let _ = std::fs::write(dir.join(format!("{slot:x}_{call:05}.bin")), file);
+}
+
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
@@ -365,6 +427,8 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     use std::sync::atomic::{AtomicU32, Ordering};
     static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
     let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    dump_deserialize(SLOT, calls, desc);
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
