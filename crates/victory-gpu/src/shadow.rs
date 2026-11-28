@@ -522,6 +522,18 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * window_mapped_share()
     {
+        // Diagnostics: windows left in the PC's memory for want of room.
+        static LEFT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let n = LEFT[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = LEFT[1].fetch_add(size, Ordering::Relaxed) + size;
+        if n.is_power_of_two() {
+            tracing::info!(
+                windows = n,
+                mb = bytes >> 20,
+                in_card_memory_mb = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) >> 20,
+                "windows left in the PC's memory: the card's memory past VICTORY_WINDOWS_BAR_SHARE of its budget"
+            );
+        }
         return None;
     }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
