@@ -1556,6 +1556,18 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// no other wait between its stages).
 /// (Arguments may be what earlier shaders wrote from here on:
 /// `State::synced`.)
+///
+/// The flags (`D3D12XBOX_SYNC_FLAGS`) say what to wait for: the partial
+/// flushes of the compute, vertex and pixel stages, or the whole pipe
+/// (idle); the rest are cache invalidations and write-backs, which need no
+/// wait of the host's (what earlier shaders wrote is seen after the wait
+/// that followed them, or at the end of the submission). The title sends
+/// five shapes: compute alone (0x100000), all three stages (0x700000), and
+/// three of cache work alone (0xc380, 0xc280, 0xc3c0). So: any stage but
+/// compute, or idle, is a full wait as before; compute alone, a wait for
+/// compute work before everything after it (an enhanced barrier, so that
+/// pixel work in flight goes on); cache work alone, nothing.
+/// `VICTORY_SYNC_DECODE=0`: every sync is a full wait, as before.
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
     {
@@ -1578,15 +1590,214 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                         "a pipeline sync"
                     );
                 }
-                crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
-            // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            let need = if decode() { sync_need(flags) } else { SyncNeed::All };
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(
+                match need {
+                    SyncNeed::All => crate::copystat::C::SyncsFull,
+                    SyncNeed::Compute => crate::copystat::C::SyncsCompute,
+                    SyncNeed::Nothing => crate::copystat::C::SyncsSkipped,
+                },
+                1,
+            );
+            let full = match need {
+                SyncNeed::Nothing => false,
+                // Narrower: not taken as a full wait (`wait_needed` stays).
+                SyncNeed::Compute => {
+                    list.worked_since_wait()
+                        && !list.global_barrier(SYNC_COMPUTE_SHADING, SYNC_ALL, ACCESS_UNORDERED_ACCESS, ACCESS_COMMON)
+                }
+                // As before, unless nothing ran since the last full wait (and
+                // not even that check without decoding, as before).
+                SyncNeed::All => !decode() || list.wait_needed(),
+            };
+            if full {
+                // SAFETY: the same layout; no resource named.
+                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                // SAFETY: an open list.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+            }
         }
     }
     let _ = (this, flags, control, address, size);
+}
+
+/// Whether the title's syncs and barrier groups are recorded as the
+/// narrower waits they ask for (`VICTORY_SYNC_DECODE=0`: every one is a full
+/// wait, as before).
+#[cfg(windows)]
+fn decode() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_DECODE").is_none_or(|v| v != "0"))
+}
+
+/// What a pipeline sync waits for ([`sync`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum SyncNeed {
+    Nothing,
+    Compute,
+    All,
+}
+
+/// The wait the console's sync flags ask for: the partial flushes of the
+/// vertex and pixel stages, stream-out and idle wait for the pipe; the
+/// compute stage's alone for compute work; everything else is cache work.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sync_need(flags: u32) -> SyncNeed {
+    const CS_PARTIAL: u32 = 0x0010_0000;
+    const VS_PARTIAL: u32 = 0x0020_0000;
+    const PS_PARTIAL: u32 = 0x0040_0000;
+    const STREAMOUT: u32 = 0x0080_0000;
+    const IDLE: u32 = 0x8000_0000;
+    if flags & (VS_PARTIAL | PS_PARTIAL | STREAMOUT | IDLE) != 0 {
+        SyncNeed::All
+    } else if flags & CS_PARTIAL != 0 {
+        SyncNeed::Compute
+    } else {
+        SyncNeed::Nothing
+    }
+}
+
+// The host's enhanced barrier values, which the console's are too.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SYNC_ALL: u32 = 0x1;
+#[cfg_attr(not(windows), allow(dead_code))]
+const SYNC_DRAW: u32 = 0x2;
+#[cfg_attr(not(windows), allow(dead_code))]
+const SYNC_COMPUTE_SHADING: u32 = 0x80;
+#[cfg_attr(not(windows), allow(dead_code))]
+const SYNC_ALL_SHADING: u32 = 0x1000;
+#[cfg_attr(not(windows), allow(dead_code))]
+const SYNC_SPLIT: u32 = 0x8000_0000;
+#[cfg_attr(not(windows), allow(dead_code))]
+const ACCESS_COMMON: u32 = 0;
+#[cfg_attr(not(windows), allow(dead_code))]
+const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
+#[cfg_attr(not(windows), allow(dead_code))]
+const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+/// The accesses that write: render target, unordered access, depth write,
+/// stream output, copy and resolve destinations, ray-tracing structure
+/// writes, video writes.
+#[cfg_attr(not(windows), allow(dead_code))]
+const ACCESS_WRITES: u32 = 0x8 | 0x10 | 0x20 | 0x100 | 0x400 | 0x1000 | 0x8000 | 0x40000 | 0x10_0000 | 0x40_0000;
+
+/// What a call's barrier groups ask for, over all their barriers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct Groups {
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    /// A barrier's earlier access is "common": any, writes too.
+    common_before: bool,
+    common_after: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Groups {
+    /// Reads `count` groups `(type, barrier count, barriers)`: global (16
+    /// bytes each), texture (64) and buffer (40) barriers, each starting
+    /// with its syncs and accesses before and after. `None` if a group is
+    /// not one of these (then the call is a full wait). The first half of a
+    /// split barrier waits for nothing; its second half waits for all.
+    pub(crate) fn read(count: u32, groups: *const u8) -> Option<Groups> {
+        if groups.is_null() {
+            return None;
+        }
+        let mut sum = Groups::default();
+        for g in 0..count as usize {
+            // SAFETY: the title passes `count` groups of 16 bytes.
+            let (kind, n, at) = unsafe {
+                let group = groups.add(g * 16);
+                (
+                    group.cast::<u32>().read_unaligned(),
+                    group.add(4).cast::<u32>().read_unaligned(),
+                    group.add(8).cast::<*const u8>().read_unaligned(),
+                )
+            };
+            let stride = match kind {
+                0 => 16,
+                1 => 64,
+                2 => 40,
+                _ => return None,
+            };
+            if n > 0 && at.is_null() {
+                return None;
+            }
+            for b in 0..n as usize {
+                // SAFETY: the group holds `n` barriers of that type.
+                let [mut before, after, access_before, access_after] =
+                    unsafe { at.add(b * stride).cast::<[u32; 4]>().read_unaligned() };
+                if after & SYNC_SPLIT != 0 {
+                    continue;
+                }
+                if before & SYNC_SPLIT != 0 {
+                    before = SYNC_ALL;
+                }
+                sum.sync_before |= before;
+                sum.sync_after |= after;
+                match access_before {
+                    ACCESS_NO_ACCESS => {}
+                    ACCESS_COMMON => sum.common_before |= before != 0,
+                    a => sum.access_before |= a & !ACCESS_NO_ACCESS,
+                }
+                match access_after {
+                    ACCESS_NO_ACCESS => {}
+                    ACCESS_COMMON => sum.common_after = true,
+                    a => sum.access_after |= a & !ACCESS_NO_ACCESS,
+                }
+            }
+        }
+        Some(sum)
+    }
+
+    /// Whether anything before the barriers wrote.
+    fn writes(&self) -> bool {
+        self.sync_before != 0 && (self.common_before || self.access_before & ACCESS_WRITES != 0)
+    }
+
+    /// Whether the barriers wait for every stage (taken as a full wait).
+    fn full(&self) -> bool {
+        self.sync_before & (SYNC_ALL | SYNC_DRAW | SYNC_ALL_SHADING) != 0
+    }
+
+    /// The one global barrier that does what they ask for: their syncs and
+    /// accesses (any after them where none is named).
+    fn global(&self) -> [u32; 4] {
+        let after = if self.sync_after == 0 { SYNC_ALL } else { self.sync_after };
+        let access_before = if self.common_before { ACCESS_COMMON } else { self.access_before };
+        let access_after = if self.common_after || self.access_after == 0 {
+            ACCESS_COMMON
+        } else {
+            self.access_after
+        };
+        [self.sync_before, after, access_before, access_after]
+    }
+
+    /// Two words for a recording of the list ([`thin`]); [`Groups::unpack`].
+    #[cfg(windows)]
+    pub(crate) fn pack(&self) -> [u64; 3] {
+        [
+            u64::from(self.sync_before) | u64::from(self.sync_after) << 32,
+            u64::from(self.access_before) | u64::from(self.access_after) << 32,
+            u64::from(self.common_before) | u64::from(self.common_after) << 1,
+        ]
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn unpack(w: [u64; 3]) -> Groups {
+        Groups {
+            sync_before: w[0] as u32,
+            sync_after: (w[0] >> 32) as u32,
+            access_before: w[1] as u32,
+            access_after: (w[1] >> 32) as u32,
+            common_before: w[2] & 1 != 0,
+            common_after: w[2] & 2 != 0,
+        }
+    }
 }
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
@@ -2138,30 +2349,78 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+///
+/// Their syncs and accesses are the host's own (`D3D12_BARRIER_SYNC`,
+/// `D3D12_BARRIER_ACCESS`): groups with no write before them wait for
+/// nothing; those that wait for every stage are a full wait as before; the
+/// rest become one global enhanced barrier with the syncs and accesses they
+/// name ([`Groups`]), so that a wait for compute work does not also wait for
+/// pixel work in flight. `VICTORY_SYNC_DECODE=0`: every call is a full wait.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    #[cfg(windows)]
+    let read = if count > 0 && decode() { Groups::read(count, groups) } else { None };
+    #[cfg(windows)]
+    record_groups(this, count, read);
+    #[cfg(not(windows))]
+    let _ = (this, count, groups);
+}
+
+/// [`barrier_groups`], with what the groups ask for read already (`None`:
+/// not read, a full wait).
+#[cfg(windows)]
+pub(crate) fn record_groups(this: This, count: u32, read: Option<Groups>) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(feature = "diagnostics")]
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
-    }
-    #[cfg(windows)]
-    if count > 0
-        && let Some(list) = host_list(this)
-    {
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        with_state(this, |_, state| state.synced());
-        if list.wait_needed() {
-            // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        if let Some(g) = read {
+            // The shapes of the title's calls, each once.
+            static SEEN: std::sync::Mutex<Vec<Groups>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 64 && !seen.contains(&g) {
+                seen.push(g);
+                tracing::info!(groups = ?g, writes = g.writes(), full = g.full(), "a barrier call's groups");
+            }
         }
     }
-    #[cfg(not(windows))]
-    let _ = (this, count);
+    if count == 0 {
+        return;
+    }
+    let Some(list) = host_list(this) else {
+        return;
+    };
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    with_state(this, |_, state| state.synced());
+    let full = match read {
+        None => list.wait_needed(),
+        Some(g) if !g.writes() => {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::GroupsSkipped, 1);
+            false
+        }
+        Some(g) if g.full() => list.wait_needed(),
+        Some(g) => {
+            let [sync_before, sync_after, access_before, access_after] = g.global();
+            if !list.worked_since_wait() {
+                false
+            } else if list.global_barrier(sync_before, sync_after, access_before, access_after) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::GroupsNarrow, 1);
+                false
+            } else {
+                list.wait_needed()
+            }
+        }
+    };
+    if full {
+        // SAFETY: the same layout; no resource named.
+        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        // SAFETY: an open list.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    }
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -2384,6 +2643,85 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn the_titles_sync_shapes_ask_for_what_their_flags_say() {
+        assert_eq!(sync_need(0x0010_0000), SyncNeed::Compute);
+        assert_eq!(sync_need(0x0070_0000), SyncNeed::All);
+        assert_eq!(sync_need(0x0000_c380), SyncNeed::Nothing);
+        assert_eq!(sync_need(0x0000_c280), SyncNeed::Nothing);
+        assert_eq!(sync_need(0x0000_c3c0), SyncNeed::Nothing);
+        assert_eq!(sync_need(0x8000_0000), SyncNeed::All);
+    }
+
+    /// A group of `(type, count, barriers)` as the title passes it.
+    fn group(kind: u32, barriers: &[u8], count: u32) -> [u8; 16] {
+        let mut g = [0u8; 16];
+        g[..4].copy_from_slice(&kind.to_le_bytes());
+        g[4..8].copy_from_slice(&count.to_le_bytes());
+        g[8..].copy_from_slice(&(barriers.as_ptr() as u64).to_le_bytes());
+        g
+    }
+
+    /// A barrier of `size` bytes starting with its syncs and accesses.
+    fn barrier(size: usize, words: [u32; 4]) -> Vec<u8> {
+        let mut b = vec![0u8; size];
+        for (i, w) in words.iter().enumerate() {
+            b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn barrier_groups_are_summed_up() {
+        // Two buffer barriers: compute writes, then compute and pixel reads.
+        let mut buffers = barrier(40, [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS, 0x80]);
+        buffers.extend(barrier(40, [SYNC_COMPUTE_SHADING, 0x10, ACCESS_UNORDERED_ACCESS, 0x80]));
+        let groups = group(2, &buffers, 2);
+        let g = Groups::read(1, groups.as_ptr()).unwrap();
+        assert!(g.writes() && !g.full());
+        assert_eq!(
+            g.global(),
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | 0x10, ACCESS_UNORDERED_ACCESS, 0x80]
+        );
+        // Reads before: no wait. A texture barrier is 64 bytes.
+        let reads = barrier(64, [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, 0x80, ACCESS_UNORDERED_ACCESS]);
+        let groups = group(1, &reads, 1);
+        assert!(!Groups::read(1, groups.as_ptr()).unwrap().writes());
+        // "Common" before may have written; all stages are a full wait.
+        let common = barrier(16, [SYNC_ALL, SYNC_ALL, ACCESS_COMMON, ACCESS_COMMON]);
+        let groups = group(0, &common, 1);
+        let g = Groups::read(1, groups.as_ptr()).unwrap();
+        assert!(g.writes() && g.full());
+        // An unknown group type is not read.
+        let groups = group(7, &common, 1);
+        assert_eq!(Groups::read(1, groups.as_ptr()), None);
+    }
+
+    #[test]
+    fn a_split_barrier_waits_at_its_second_half() {
+        let begin = barrier(40, [SYNC_COMPUTE_SHADING, SYNC_SPLIT, ACCESS_UNORDERED_ACCESS, 0x80]);
+        let groups = group(2, &begin, 1);
+        assert!(!Groups::read(1, groups.as_ptr()).unwrap().writes());
+        let end = barrier(40, [SYNC_SPLIT, SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS, 0x80]);
+        let groups = group(2, &end, 1);
+        let g = Groups::read(1, groups.as_ptr()).unwrap();
+        assert!(g.writes() && g.full());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn groups_survive_a_recording() {
+        let g = Groups {
+            sync_before: SYNC_COMPUTE_SHADING,
+            sync_after: SYNC_ALL,
+            access_before: ACCESS_UNORDERED_ACCESS,
+            access_after: 0x80,
+            common_before: false,
+            common_after: true,
+        };
+        assert_eq!(Groups::unpack(g.pack()), g);
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

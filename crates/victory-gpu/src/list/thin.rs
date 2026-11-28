@@ -547,8 +547,17 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+/// What the groups ask for is read now (their memory is the title's to
+/// reuse), and recorded with the count: `[count, flag, summary..]`.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    let read = if count > 0 && super::decode() { super::Groups::read(count, groups) } else { None };
+    match read {
+        Some(g) => {
+            let [a, b, c] = g.pack();
+            front(this).put(BARRIER_GROUPS, &[u64::from(count), 1, a, b, c]);
+        }
+        None => front(this).put(BARRIER_GROUPS, &[u64::from(count), 0]),
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -719,7 +728,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                let read = (w.len() >= 5 && w[1] == 1).then(|| super::Groups::unpack([w[2], w[3], w[4]]));
+                super::record_groups(list, n as u32, read);
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),

@@ -129,8 +129,21 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// The title's barrier groups (calls): recorded as the narrower
+    /// enhanced barrier they ask for, and left out (no write before them).
+    GroupsNarrow,
+    GroupsSkipped,
+    /// The title's pipeline syncs (`SyncTop/BottomOfPipeX`): that wait for
+    /// every shader stage (a full wait), for compute alone (a narrower one),
+    /// and that only flush caches (nothing recorded).
+    SyncsFull,
+    SyncsCompute,
+    SyncsSkipped,
+    /// (The number of counters; not one.)
+    End,
 }
 const COUNTERS: usize = 80;
+const _: () = assert!(C::End as usize <= COUNTERS);
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1351,6 +1364,16 @@ pub(crate) fn log(frames: f64) {
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
         barrier_test()
+    );
+    tracing::info!(
+        "  of them narrowed (VICTORY_SYNC_DECODE=0: none), per frame: barrier groups {:.0} recorded as the \
+         narrower barrier they ask for, {:.0} left out (no write before them); pipeline syncs {:.0} full \
+         waits, {:.0} waits for compute alone, {:.0} cache flushes left out",
+        c[C::GroupsNarrow as usize],
+        c[C::GroupsSkipped as usize],
+        c[C::SyncsFull as usize],
+        c[C::SyncsCompute as usize],
+        c[C::SyncsSkipped as usize],
     );
     {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

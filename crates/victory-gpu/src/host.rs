@@ -1271,6 +1271,28 @@ fn pipeline_stats_add(q: &D3D12_QUERY_DATA_PIPELINE_STATISTICS1) {
 /// ([`HostList::wait_needed`]), since the start.
 pub(crate) static BARRIERS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether the host GPU takes enhanced barriers (`EnhancedBarriersSupported`).
+pub(crate) fn enhanced_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let Some(host) = host() else {
+            return false;
+        };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let known = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        };
+        let on = known.is_ok() && o.EnhancedBarriersSupported.as_bool();
+        tracing::info!(on, "the host takes enhanced barriers");
+        on
+    })
+}
+
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
@@ -6594,6 +6616,47 @@ impl HostList {
         }
         BARRIERS_SKIPPED.fetch_add(1, Ordering::Relaxed);
         false
+    }
+
+    /// Whether a draw or dispatch was recorded since the list's last full
+    /// wait, without taking it ([`HostList::wait_needed`] takes it): for
+    /// the narrower waits, which do not count as full ones.
+    pub(crate) fn worked_since_wait(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var_os("VICTORY_BARRIER_SKIP").is_none_or(|v| v != "0"));
+        !on || self.worked.load(Ordering::Relaxed)
+    }
+
+    /// One global enhanced barrier (`ID3D12GraphicsCommandList7::Barrier`):
+    /// work of the stages `sync_before`, with the accesses `access_before`,
+    /// finishes and is seen before work of `sync_after` stages. The values
+    /// are the host's `D3D12_BARRIER_SYNC` / `D3D12_BARRIER_ACCESS` bits (the
+    /// console's are the same). False, with nothing recorded, where the host
+    /// has no enhanced barriers.
+    pub(crate) fn global_barrier(&self, sync_before: u32, sync_after: u32, access_before: u32, access_after: u32) -> bool {
+        if !enhanced_barriers() {
+            return false;
+        }
+        let Ok(list) = self.list.cast::<ID3D12GraphicsCommandList7>() else {
+            return false;
+        };
+        let barrier = [D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(sync_before as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(sync_after as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(access_before as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(access_after as i32),
+        }];
+        // SAFETY: an open list; the barrier outlives the call.
+        unsafe {
+            list.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: barrier.as_ptr(),
+                },
+            }]);
+        }
+        true
     }
 
     pub(crate) fn changed_something(&self) {
