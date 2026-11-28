@@ -71,7 +71,7 @@ static ROOT_WRITTEN: std::sync::RwLock<Option<std::collections::HashSet<u64>>> =
 /// A root view by address may write copy `id`, from the list being recorded
 /// on.
 pub(crate) fn root_writes(id: u64) {
-    if skip().is_none() {
+    if skip().is_none() && !check_on() {
         return;
     }
     if root_written(id) {
@@ -158,10 +158,19 @@ static CANDIDATES: Mutex<Option<HashMap<u32, (u64, (u64, u64), u64)>>> = Mutex::
 /// next read-back, never marked.
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Landings with new bytes in copies root views by address write ([`root_written`]),
+/// which the checker leaves out.
+static ROOT_LANDED: AtomicU64 = AtomicU64::new(0);
+
 /// The landing found new bytes in title memory `[from, to)` of `copy`'s
 /// host copy: its pieces should be marked.
 pub(crate) fn landed(copy: &crate::shadow::Shadow, from: u64, to: u64) {
     if to <= from {
+        return;
+    }
+    // Root views by address write these, and the skip leaves them out.
+    if root_written(copy.id()) {
+        ROOT_LANDED.fetch_add(1, Ordering::Relaxed);
         return;
     }
     let (first, last) = (copy.gpu(from) >> 16, copy.gpu(to - 1) >> 16);
@@ -228,7 +237,7 @@ pub(crate) fn report() {
     tracing::info!(
         "written pieces, since the start: {looked} pieces landed with new bytes, {at_once} marked by then, \
          {later} marked by the next read-back, {never} never marked (writes no mark told of: root views by \
-         address, or a path the translator does not mark); {marked} of {MARK_BITS} bits set"
+         address, or a path the translator does not mark); {marked} of {MARK_BITS} bits set; {} landings in copies root views write left out", ROOT_LANDED.load(Ordering::Relaxed)
     );
     static SAID: AtomicU64 = AtomicU64::new(0);
     for ((start, len), gpu) in unmarked {
