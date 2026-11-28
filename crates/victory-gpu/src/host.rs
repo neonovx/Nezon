@@ -2459,6 +2459,14 @@ unsafe fn card_pass(
     }
 }
 
+/// Whether buffers in card memory the CPU maps are made at high residency
+/// priority (`VICTORY_MAPPED_PRIORITY=1`; off by default), so that under
+/// memory pressure the system moves textures out before them.
+fn mapped_card_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAPPED_PRIORITY").is_some_and(|v| v == "1"))
+}
+
 /// Whether the pieces hashed again after ranges were sent up to a copy in
 /// the card's memory are hashed in runs of pieces that touch, each piece
 /// once (`VICTORY_CARD_REHASH_RUNS=1`; off by default), and not in a pass
@@ -10139,7 +10147,8 @@ impl Host {
     }
 
     /// A buffer in the card's own memory that the CPU maps, shaders read and
-    /// (with `written`) may write. The CPU should only write it: a read of the
+    /// (with `written`) may write, at high residency priority with
+    /// [`mapped_card_priority`]. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
         if !self.mapped_card_memory() {
@@ -10186,6 +10195,13 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
                     mapped(&self.device)?;
+                    if mapped_card_priority() {
+                        // Under pressure the system moves these last: the
+                        // card reads them every frame (textures can drop a level).
+                        let device: ID3D12Device1 = self.device.cast()?;
+                        let pageable: Option<ID3D12Pageable> = Some(b.cast()?);
+                        device.SetResidencyPriority(1, &pageable, &D3D12_RESIDENCY_PRIORITY_HIGH)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
