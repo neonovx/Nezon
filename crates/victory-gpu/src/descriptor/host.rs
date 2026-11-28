@@ -1589,6 +1589,9 @@ pub(crate) fn probe_view_limit() {
         // first is translated, as the limit below.
         victory_shader::emit::set_view_rebase(view_rebase());
         victory_shader::emit::set_write_marks(write_marks());
+        victory_shader::emit::set_write_marks_wave(
+            write_marks() && std::env::var_os("VICTORY_WRITE_MARKS_WAVE").is_some_and(|v| v == "1"),
+        );
         if write_marks() {
             tracing::info!("shaders mark the 64 KiB pieces they write through buffer views (VICTORY_WRITE_MARKS=1)");
         }

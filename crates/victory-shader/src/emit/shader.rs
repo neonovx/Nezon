@@ -234,6 +234,23 @@ thread_local! {
     pub(crate) static WRITE_MARKS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// With [`WRITE_MARKS`]: marks set per wave (`VICTORY_WRITE_MARKS_WAVE=1` on
+/// the host side): where every active lane's bit lies in the same dword of
+/// the table, the first lane sets the wave's bits together (one atomic, not
+/// 32 or 64); lanes of a wave that spans dwords each set their own. Off:
+/// each lane its own, as at first.
+static WRITE_MARKS_WAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`WRITE_MARKS_WAVE`].
+pub fn set_write_marks_wave(on: bool) {
+    WRITE_MARKS_WAVE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`WRITE_MARKS_WAVE`].
+pub fn write_marks_wave() -> bool {
+    WRITE_MARKS_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// See [`WRITE_MARKS`].
 pub fn set_write_marks(on: bool) {
     WRITE_MARKS.store(on, std::sync::atomic::Ordering::Relaxed);
