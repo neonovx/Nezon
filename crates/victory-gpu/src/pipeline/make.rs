@@ -59,14 +59,15 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
 /// The water's tiled volume light (`water_shading:CS_TransmissionVolumetrics_Tiled` and
 /// `_Tiled_LocalLights`): console wave64 programs that on hosts of 32-lane waves gave dark
 /// blocks on open water and cost 15-25 ms of the card's time a frame (VIctory-Hydra's
-/// measure). Left out on such hosts unless `VICTORY_WATER_LIGHT=1`. (They translate in the
-/// paired form now, with the first thread's LDS set-up and loop branches per host wave:
-/// `VICTORY_WATER_LIGHT=1` is the switch to see whether that fixed them.)
+/// measure). They translate in the paired form now, with the first thread's LDS set-up and
+/// loop branches per host wave, and the water came out clean on Neon's boat save (shots
+/// boat-wl1, 2026-11-28): run by default; `VICTORY_WATER_LIGHT=0` leaves them out on such
+/// hosts.
 const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
 
 fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    !*ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "1"))
+    *ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "0"))
         && victory_shader::emit::host_settings()[0] == 32
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
@@ -74,7 +75,7 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if water_light_left_out(shaders) {
         return Some(
-            "the water's tiled light on a host of 32-lane waves (dark blocks; VICTORY_WATER_LIGHT=1 runs it), left out",
+            "the water's tiled light on a host of 32-lane waves (VICTORY_WATER_LIGHT=0), left out",
         );
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
