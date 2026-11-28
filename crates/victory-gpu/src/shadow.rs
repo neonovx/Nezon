@@ -511,6 +511,45 @@ fn window_mapped_share() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Windows left in the PC's memory for want of room on the card, since the
+/// start, and their bytes ([`window_mapped_for`]).
+static WINDOW_LEFT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The most bytes of the card's memory the texture queue leaves free for
+/// windows in card memory the CPU maps that are not made yet
+/// (`VICTORY_CARD_ROOM_FOR_WINDOWS_MB`; 0, the default, none, as before).
+///
+/// Windows and textures go to the card up to the same line (nine tenths of
+/// its budget), and whichever comes first takes the room: once the texture
+/// queue has filled the card, later windows stay in the PC's memory and the
+/// card reads their vertices, indices and constants over the bus every
+/// frame, while a texture let go only costs a lower level for a while.
+/// With this set, the queue counts the part no window has taken yet as used
+/// (as it does for card copies of title buffers, [`card_room_kept`]), lets
+/// textures go to keep it, and windows may go up to 97 hundredths of the
+/// budget, since their room was kept. Windows turned down give their room
+/// up, so it is never kept for ones that will not come.
+fn window_room_kept_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_CARD_ROOM_FOR_WINDOWS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |mb| mb.min(8192) << 20)
+    })
+}
+
+/// The bytes of the card's memory the texture queue leaves free for windows
+/// in card memory the CPU maps that are not made yet
+/// ([`window_room_kept_most`]): 0 with it unset or with such windows off.
+pub(crate) fn window_room_kept() -> u64 {
+    let most = window_room_kept_most().min(window_mapped_most());
+    if most == 0 {
+        return 0;
+    }
+    most.saturating_sub(WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) + WINDOW_LEFT[1].load(Ordering::Relaxed))
+}
+
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -519,13 +558,14 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
+    // With room kept for them the texture queue stops short of this line.
+    let share = if window_room_kept_most() > 0 { window_mapped_share().max(97) } else { window_mapped_share() };
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * window_mapped_share()
+        && used + size > budget / 100 * share
     {
         // Diagnostics: windows left in the PC's memory for want of room.
-        static LEFT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-        let n = LEFT[0].fetch_add(1, Ordering::Relaxed) + 1;
-        let bytes = LEFT[1].fetch_add(size, Ordering::Relaxed) + size;
+        let n = WINDOW_LEFT[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = WINDOW_LEFT[1].fetch_add(size, Ordering::Relaxed) + size;
         if n.is_power_of_two() {
             tracing::info!(
                 windows = n,

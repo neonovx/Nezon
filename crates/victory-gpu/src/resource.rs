@@ -1730,6 +1730,7 @@ fn weighed(budget: u64, used: u64) -> u64 {
     let by_use = used
         .saturating_sub(free)
         .saturating_add(crate::shadow::card_room_kept())
+        .saturating_add(crate::shadow::window_room_kept())
         .saturating_add(targets_room_kept());
     if crate::pool::gate() && !block_room(Some([budget, used, 0, 0])) {
         let line = budget / 100 * room_percent();
@@ -1749,7 +1750,9 @@ pub(crate) fn block_room(memory: Option<[u64; 4]>) -> bool {
         return true;
     };
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    let kept = crate::shadow::card_room_kept().saturating_add(targets_room_kept());
+    let kept = crate::shadow::card_room_kept()
+        .saturating_add(crate::shadow::window_room_kept())
+        .saturating_add(targets_room_kept());
     let line = budget / 100 * room_percent();
     filled < texture_floor_bytes(Some(budget)) || used.saturating_add(kept).saturating_add(POOL_BLOCK) <= line
 }
