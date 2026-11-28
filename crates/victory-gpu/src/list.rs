@@ -1682,6 +1682,10 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 /// writes, video writes.
 #[cfg_attr(not(windows), allow(dead_code))]
 const ACCESS_WRITES: u32 = 0x8 | 0x10 | 0x20 | 0x100 | 0x400 | 0x1000 | 0x8000 | 0x40000 | 0x10_0000 | 0x40_0000;
+/// The accesses only textures have: render target, depth write and read,
+/// resolve destination and source, shading rate source.
+#[cfg_attr(not(windows), allow(dead_code))]
+const ACCESS_TEXTURES_ONLY: u32 = 0x8 | 0x20 | 0x40 | 0x1000 | 0x2000 | 0x1_0000;
 
 /// What a call's barrier groups ask for, over all their barriers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1762,6 +1766,15 @@ impl Groups {
     /// Whether the barriers wait for every stage (taken as a full wait).
     fn full(&self) -> bool {
         self.sync_before & (SYNC_ALL | SYNC_DRAW | SYNC_ALL_SHADING) != 0
+    }
+
+    /// Whether they name accesses only textures have (render target,
+    /// depth, resolve, shading rate): a global barrier cannot carry those
+    /// (the host refuses the list: "would require a layout transition"),
+    /// so such calls stay a full wait, as before; the host's own state
+    /// tracking moves its textures.
+    fn of_textures(&self) -> bool {
+        (self.access_before | self.access_after) & ACCESS_TEXTURES_ONLY != 0
     }
 
     /// The one global barrier that does what they ask for: their syncs and
@@ -2401,7 +2414,7 @@ pub(crate) fn record_groups(this: This, count: u32, read: Option<Groups>) {
             crate::copystat::add(crate::copystat::C::GroupsSkipped, 1);
             false
         }
-        Some(g) if g.full() => list.wait_needed(),
+        Some(g) if g.full() || g.of_textures() => list.wait_needed(),
         Some(g) => {
             let [sync_before, sync_after, access_before, access_after] = g.global();
             if !list.worked_since_wait() {
@@ -2693,6 +2706,12 @@ mod tests {
         let groups = group(0, &common, 1);
         let g = Groups::read(1, groups.as_ptr()).unwrap();
         assert!(g.writes() && g.full());
+        // Render target and depth accesses cannot go into a global barrier
+        // (the host refused the list in play, debug layer id 1331).
+        let targets = barrier(64, [0x60, 0x90, 0x8 | 0x20, 0x8 | 0x80]);
+        let groups = group(1, &targets, 1);
+        let g = Groups::read(1, groups.as_ptr()).unwrap();
+        assert!(g.writes() && !g.full() && g.of_textures());
         // An unknown group type is not read.
         let groups = group(7, &common, 1);
         assert_eq!(Groups::read(1, groups.as_ptr()), None);
