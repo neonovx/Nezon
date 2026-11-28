@@ -620,6 +620,9 @@ unsafe fn piece_at(
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
     let mut span: Option<(usize, usize)> = None;
+    // What came back new, for the written pieces' checker (`crate::marks`).
+    let check = crate::marks::check_on() && !copy.is_null();
+    let mut written: Option<(usize, usize)> = None;
     for_pages(title, parts, |from, n| {
         pages += 1;
         if !differing[(title + from) / PAGE - base] {
@@ -652,6 +655,10 @@ unsafe fn piece_at(
         missing += u64::from(!done.there);
         if done.new > 0 {
             new_pages += 1;
+            if check {
+                let w = written.get_or_insert((title + from, title + from + n));
+                w.1 = title + from + n;
+            }
             if beside.is_some() {
                 let page = (title + from) / PAGE;
                 // (Two parts in one page.)
@@ -669,6 +676,10 @@ unsafe fn piece_at(
         // block then has two.
         let through = if missing == 0 { copy } else { std::ptr::null() };
         notes.landed.push((title / BLOCK, through));
+    }
+    if let Some((from, to)) = written {
+        // SAFETY: the caller's copy, alive while it lands.
+        crate::marks::landed(unsafe { &*copy }, from as u64, to as u64);
     }
     count(stat::NEW_PIECES, u64::from(new_pages > 0));
     count(stat::PAGES, pages);

@@ -209,6 +209,45 @@ thread_local! {
     pub(crate) static VIEW_REBASE_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Written pieces (`VICTORY_WRITE_MARKS` on the host side): every untyped
+/// store and atomic through a buffer view picked from the heap or a table
+/// sets the bit of each 64 KiB piece of host memory it writes, in the root
+/// UAV `u<SLOT_MARKS>` (bit `piece % MARK_BITS`: two pieces may share one,
+/// which only marks more), so that what shaders wrote can be fetched back
+/// by the pieces marked instead of every piece a list may write. A view's
+/// piece and its byte in it are two dwords per heap slot in the strides
+/// table, from byte [`PIECES_AT`] on. Off: nothing marked, as before.
+static WRITE_MARKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The root UAV of the written pieces' bits ([`WRITE_MARKS`]).
+pub const SLOT_MARKS: u8 = 250;
+/// Bits of the [`SLOT_MARKS`] table (512 KiB).
+pub const MARK_BITS: u32 = 1 << 22;
+/// Where in the strides table ([`SLOT_STRIDES`]) the slots' pieces start:
+/// slot `i`'s host address >> 16 at `PIECES_AT + 8 i`, its low 16 bits
+/// after it.
+pub const PIECES_AT: u32 = SLOT_STRIDES_COUNT * 4;
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone.
+    pub(crate) static WRITE_MARKS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`WRITE_MARKS`].
+pub fn set_write_marks(on: bool) {
+    WRITE_MARKS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`WRITE_MARKS`].
+pub fn write_marks() -> bool {
+    #[cfg(test)]
+    if let Some(on) = WRITE_MARKS_HERE.get() {
+        return on;
+    }
+    WRITE_MARKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// See [`VIEW_REBASE`].
 pub fn set_view_rebase(on: bool) {
     VIEW_REBASE.store(on, std::sync::atomic::Ordering::Relaxed);

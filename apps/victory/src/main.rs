@@ -212,6 +212,10 @@ fn main() -> Result<()> {
             if std::env::var_os("VICTORY_VIEW_REBASE").is_some_and(|v| v == "1") {
                 victory_shader::emit::set_view_rebase(true);
             }
+            // `VICTORY_WRITE_MARKS=1`: with the written pieces marked.
+            if std::env::var_os("VICTORY_WRITE_MARKS").is_some_and(|v| v == "1") {
+                victory_shader::emit::set_write_marks(true);
+            }
             if let Some(file) = warm {
                 return translate::warm(paths, &file, jobs);
             }

@@ -9358,6 +9358,8 @@ impl Meter {
                     crate::draw::HEAP_TEXTURES_RECHECKED[1].load(Ordering::Relaxed),
                     crate::draw::HEAP_TEXTURES_READING.load(Ordering::Relaxed)
                 );
+                // The written pieces' checker (`VICTORY_WRITE_MARKS_CHECK=1`).
+                crate::marks::report();
             }
             #[cfg(feature = "diagnostics")]
             tracing::info!(

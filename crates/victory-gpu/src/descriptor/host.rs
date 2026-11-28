@@ -1310,6 +1310,27 @@ thread_local! {
     /// The bias of the buffer view this thread made last ([`rebased_window`]):
     /// taken by the slot's maker for its strides word ([`take_bias`]).
     static BIAS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Where the buffer view this thread made last begins in host memory
+    /// (GPU address; 0: not a buffer view), for its slot's pieces
+    /// ([`write_marks`], [`HostHeap::write_pieces`]).
+    static VIEW_GPU: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether shaders mark the 64 KiB pieces of host memory they write
+/// through buffer views (`VICTORY_WRITE_MARKS=1`; off by default):
+/// `victory_shader::emit::write_marks`, the slots' pieces
+/// ([`HostHeap::write_pieces`]) and the table of marks
+/// (`crate::marks`). Nothing reads the marks yet but the checker
+/// (`VICTORY_WRITE_MARKS_CHECK=1`).
+pub(crate) fn write_marks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_MARKS").is_some_and(|v| v == "1"))
+}
+
+/// Where the buffer view this thread made last begins in host memory (0:
+/// none), and forgets it.
+fn take_view_gpu() -> u64 {
+    VIEW_GPU.replace(0)
 }
 
 /// Since the start: buffer views rebased ([`view_rebase`]).
@@ -1567,6 +1588,10 @@ pub(crate) fn probe_view_limit() {
         // Shaders add a rebased view's bias ([`view_rebase`]); told before the
         // first is translated, as the limit below.
         victory_shader::emit::set_view_rebase(view_rebase());
+        victory_shader::emit::set_write_marks(write_marks());
+        if write_marks() {
+            tracing::info!("shaders mark the 64 KiB pieces they write through buffer views (VICTORY_WRITE_MARKS=1)");
+        }
         if view_rebase() {
             tracing::info!("buffer views off 16 bytes are rebased, not copied (VICTORY_VIEW_REBASE=1)");
         }
@@ -1697,7 +1722,10 @@ impl HostHeap {
         ));
         let strides = (!sampler)
             .then(|| {
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                // (And two dwords a slot for where its view lies in host
+                // memory, with written pieces marked: [`write_marks`].)
+                let per_slot = if write_marks() { 12 } else { 4 };
+                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * per_slot;
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
@@ -2936,6 +2964,8 @@ impl HostHeap {
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
         self.write_stride(index, stride.unwrap_or(0) | kind);
+        // (Where its view lies is known once it is made: none till then.)
+        self.write_pieces(index, 0);
         let was = if stride.is_some() {
             self.buffers.put(index);
             true
@@ -2962,6 +2992,26 @@ impl HostHeap {
         }
     }
 
+    /// Writes where slot `index`'s buffer view begins in host memory (GPU
+    /// address; 0: none) into its two dwords past the strides
+    /// ([`victory_shader::emit::PIECES_AT`]), with written pieces marked.
+    fn write_pieces(&self, index: u32, gpu: u64) {
+        if !write_marks() {
+            return;
+        }
+        if let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            let at = victory_shader::emit::PIECES_AT as usize / 4 + 2 * index as usize;
+            // SAFETY: inside the mapping (12 bytes a slot when marking).
+            unsafe {
+                let words = (*data as *mut u32).add(at);
+                words.write_volatile((gpu >> 16) as u32);
+                words.add(1).write_volatile((gpu & 0xFFFF) as u32);
+            }
+        }
+    }
+
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
     /// returned).
     ///
@@ -2985,12 +3035,14 @@ impl HostHeap {
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
         let bias = take_bias();
+        let gpu = take_view_gpu();
         if kept.is_none() {
             null_for(view, self.at(index));
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) | bias } else { 0 });
+        self.write_pieces(index, if kept.is_some() { gpu } else { 0 });
         self.keep(index, kept.flatten());
     }
 
@@ -3024,6 +3076,7 @@ impl HostHeap {
                 let twin = twinned(&view);
                 let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)));
                 let bias = take_bias();
+                let gpu = take_view_gpu();
                 let kept = kept?;
                 let stride_word = view_stride_word(&view) | bias;
                 let listed = Listed {
@@ -3032,7 +3085,7 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
+                views.made.insert(words, ListView { view, at, twin, stride_word, gpu, kept, listed });
             }
             let made = &views.made[&words];
             self.copy_from(index, views.slot(made.at));
@@ -3043,6 +3096,7 @@ impl HostHeap {
                 self.clear_twin(index);
             }
             self.write_stride(index, made.stride_word);
+            self.write_pieces(index, made.gpu);
             self.keep(index, made.kept.clone());
             Some(made.listed)
         })
@@ -3516,8 +3570,12 @@ impl HostHeap {
             // the word as the view gives it whenever rebasing is on, as a view
             // made anew may no longer be rebased.
             let bias = take_bias();
+            let gpu = take_view_gpu();
             if view_rebase() && !later && !self.sampler && view_elements(&view).is_some() {
                 self.write_stride(index, if kept.is_some() { view_stride_word(&view) | bias } else { 0 });
+            }
+            if !later && !self.sampler {
+                self.write_pieces(index, if kept.is_some() { gpu } else { 0 });
             }
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
@@ -4062,6 +4120,11 @@ fn buffer_srv(
         host.device
             .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
     };
+    if write_marks() {
+        let unit = if raw { 4 } else if stride > 0 { u64::from(stride) } else { element };
+        // SAFETY: a live buffer.
+        VIEW_GPU.set(unsafe { shadow.buffer.GetGPUVirtualAddress() } + first * unit);
+    }
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -4198,6 +4261,11 @@ fn buffer_uav(
         host.device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
+    if write_marks() {
+        let unit = if raw { 4 } else if stride > 0 { u64::from(stride) } else { element };
+        // SAFETY: a live buffer.
+        VIEW_GPU.set(unsafe { shadow.buffer.GetGPUVirtualAddress() } + first * unit);
+    }
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -4380,8 +4448,10 @@ fn make_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    // (Set again by a buffer view rebased below: [`take_bias`].)
+    // (Set again by a buffer view rebased below: [`take_bias`]; and where a
+    // buffer view begins: [`take_view_gpu`].)
     BIAS.set(0);
+    VIEW_GPU.set(0);
     let host = host()?;
     let device = &host.device;
     match view {
@@ -6078,6 +6148,8 @@ struct ListView {
     at: u32,
     twin: bool,
     stride_word: u32,
+    /// Where its view begins in host memory ([`HostHeap::write_pieces`]).
+    gpu: u64,
     kept: Kept,
     listed: Listed,
 }

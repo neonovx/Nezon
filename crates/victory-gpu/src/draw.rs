@@ -1860,6 +1860,22 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_MARKS {
+                    // Ours: where shaders mark the pieces they write
+                    // (`crate::marks`).
+                    if let Some((_, gpu)) = crate::marks::buffer() {
+                        // SAFETY: an open list; the table lives as long as
+                        // the process.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, *gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, *gpu);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
