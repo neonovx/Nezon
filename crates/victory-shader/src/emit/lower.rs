@@ -5316,6 +5316,24 @@ impl<'a> Lower<'a> {
             let lds = l.s.lds();
             l.s.m.element(c, lds, index)
         };
+        // Without the spare dword (`Shader::lds_spare`), as the console does
+        // out of range: a read gives 0 and a write is dropped. Dword 0 alone
+        // took them, and an out-of-range write there corrupted what the
+        // group kept in it: CS_CollectTriangles_Meshlets (6b82bc7d22016cb5)
+        // put coloured blocks over faces in close-ups (Neon's boat save,
+        // shots pairs-collect vs boat-wl1). `None`: there is a spare dword.
+        let inside_of = |l: &mut Self, bytes: u32| -> Option<V> {
+            if l.s.lds_spare() {
+                return None;
+            }
+            let c = l.cur;
+            let o = l.s.m.i32(bytes);
+            let at = l.s.m.bin(c, Bin::Add, a, o);
+            let two = l.s.m.i32(2);
+            let index = l.s.m.bin(c, Bin::LShr, at, two);
+            let title = l.s.m.i32(l.s.lds_title);
+            Some(l.s.m.cmp(c, pred::IULT, index, title))
+        };
         let width = |n: &str| match n.rsplit('_').next() {
             Some("b64") => 2,
             Some("b96") => 3,
@@ -5421,6 +5439,13 @@ impl<'a> Lower<'a> {
                 for k in 0..w {
                     let p = dword(self, off + 4 * k);
                     let x = self.s.m.load(self.cur, p);
+                    let x = match inside_of(self, off + 4 * k) {
+                        Some(inside) => {
+                            let z = self.s.m.i32(0);
+                            self.s.m.select(self.cur, inside, x, z)
+                        }
+                        None => x,
+                    };
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }
@@ -5457,7 +5482,10 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(guard);
             for (off, x) in stores {
                 let p = dword(self, off);
+                let inside = inside_of(self, off);
+                let within = self.begin_guarded(inside);
                 self.s.m.store(self.cur, p, x);
+                self.end_guarded(within, &[]);
             }
             self.end_guarded(at, &[]);
             return Ok(());
