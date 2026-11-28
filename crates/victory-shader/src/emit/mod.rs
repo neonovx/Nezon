@@ -430,7 +430,46 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    let r = emit(&c, &native, &p, &st, &io, &res);
+    // A program that failed, or that permutes lanes outside the single-block
+    // whole-wave sections, is tried again with its sections a jump splits
+    // made whole (`ir::whole_sections`; the title's
+    // `CS_WaterTransmittanceOpticalDepthProcessing`). Neptune, by way of
+    // VIctory-Hydra.
+    if r.is_ok() && !permutes_outside_sections(&p) {
+        return r;
+    }
+    let mut q = None;
+    for _ in 0..4 {
+        match ir::whole_sections(q.as_ref().unwrap_or(&p)) {
+            Some(next) => q = Some(next),
+            None => break,
+        }
+    }
+    let Some(q) = q else { return r };
+    let again = (|| {
+        let st = structure::structure(&q)?;
+        let res = resource::track(&q, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&q, &native)?;
+        emit(&c, &native, &q, &st, &io, &res)
+    })();
+    match again {
+        Ok(shader) => Ok(shader),
+        Err(_) => r,
+    }
+}
+
+/// Whether `p` has a `v_permlane16_b32` or `v_permlanex16_b32` outside the
+/// single-block whole-wave sections that `wave::sections` simulates.
+fn permutes_outside_sections(p: &ir::Program) -> bool {
+    let permute = |inst: &ir::Inst| matches!(inst.name(), "v_permlane16_b32" | "v_permlanex16_b32");
+    p.blocks.iter().enumerate().any(|(b, block)| {
+        if !block.insts.iter().any(permute) {
+            return false;
+        }
+        let sections = wave::sections(p, b);
+        block.insts.iter().enumerate().any(|(i, inst)| permute(inst) && !sections.iter().any(|(&start, s)| i >= start && i < s.end))
+    })
 }
 
 /// Whether [`widen`] cuts thread groups of several console waves that

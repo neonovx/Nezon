@@ -115,6 +115,36 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     out
 }
 
+/// One interpolation mode per signature register (Neptune, by way of
+/// VIctory-Hydra). The console's compiler packs only elements of one mode
+/// into a register, and the validator refuses two, but modes here are partly
+/// defaults (a float is linear unless a pixel program's reads say
+/// otherwise). Where a register's modes differ, the elements whose mode is
+/// fixed (an integer, the front face, and with `read` an element the program
+/// reads) give it to the others, if they agree on one.
+pub(crate) fn one_mode_per_register(elements: &mut [SigElement], read: bool) {
+    let fixed = |e: &SigElement| e.comp != 9 || e.kind == 13 || (read && e.usage != 0);
+    let mut rows: Vec<u32> = elements.iter().filter_map(|e| e.row).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    for row in rows {
+        let of = |e: &SigElement| e.row == Some(row) && e.interp != 0;
+        let mut modes: Vec<u8> = elements.iter().filter(|e| of(e)).map(|e| e.interp).collect();
+        modes.sort_unstable();
+        modes.dedup();
+        if modes.len() < 2 {
+            continue;
+        }
+        let mut given: Vec<u8> = elements.iter().filter(|e| of(e) && fixed(e)).map(|e| e.interp).collect();
+        given.sort_unstable();
+        given.dedup();
+        let [mode] = given[..] else { continue };
+        for e in elements.iter_mut().filter(|e| of(e) && !fixed(e)) {
+            e.interp = mode;
+        }
+    }
+}
+
 /// The most a mesh shader's outputs may take, in bytes (D3D12).
 pub(crate) const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
 
