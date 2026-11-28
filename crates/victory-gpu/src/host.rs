@@ -2029,6 +2029,13 @@ impl<T> Spare<T> {
     }
 }
 
+/// Whether lists' scratch chunks lie in card memory the CPU maps
+/// (`VICTORY_SCRATCH_BAR=1`; off by default).
+fn scratch_bar() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_BAR").is_some_and(|v| v == "1"))
+}
+
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
@@ -2042,7 +2049,13 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
+    // In the card's memory the CPU writes through the bus (`VICTORY_SCRATCH_BAR=1`):
+    // what shaders read of it then crosses no bus at every read.
+    let mapped = if scratch_bar() { host.mapped_card_buffer(size, false) } else { None };
+    let (buffer, data) = match mapped {
+        Some(made) => made,
+        None => host.upload_buffer(size)?,
+    };
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
