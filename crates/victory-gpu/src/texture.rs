@@ -1558,6 +1558,13 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     Some((at as u64, len as u64))
 }
 
+/// Whether [`fingerprint`] also takes a piece of every 64 KiB block of a
+/// big texture (`VICTORY_PRINT_BLOCKS`, on unless `0`).
+fn print_blocks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRINT_BLOCKS").is_none_or(|v| v != "0"))
+}
+
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
 /// (a texture streams in whole mips; the small ones lie first). Read
@@ -1583,6 +1590,22 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
             take(0, WINDOW);
             take((len / 2) & !0xfff, WINDOW);
             take(len - WINDOW, WINDOW);
+            // And a piece of every 64 KiB block between: the title fills a
+            // big texture's memory block by block, and a block written after
+            // the upload changed none of the three windows (a face's
+            // 4 MiB level showed blocks of other textures' bytes for the
+            // rest of the run: shots tex-alias2, tex-off).
+            // `VICTORY_PRINT_BLOCKS=0`: the three windows alone, as before.
+            if print_blocks() {
+                const BLOCK: usize = 64 << 10;
+                const PIECE: usize = 1 << 10;
+                const MOST: usize = 512;
+                let blocks = len / BLOCK;
+                let step = blocks.div_ceil(MOST).max(1);
+                for k in (0..blocks).step_by(step) {
+                    take(k * BLOCK + BLOCK / 2, PIECE);
+                }
+            }
         }
     });
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();

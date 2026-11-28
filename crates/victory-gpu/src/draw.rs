@@ -763,6 +763,25 @@ pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), 
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 
+/// Uploads of textures picked by index put off a frame because a file read
+/// into their memory was under way, since the start.
+pub(crate) static HEAP_TEXTURES_READING: AtomicU64 = AtomicU64::new(0);
+
+/// Whether such a texture is uploaded while the read is under way
+/// (`VICTORY_UPLOAD_WHILE_READ=1`; put off a frame by default).
+fn upload_while_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_WHILE_READ").is_some_and(|v| v == "1"))
+}
+
+/// Whether an uploaded texture whose pages the title shows at other
+/// addresses too keeps being looked at after the last of
+/// [`RECHECK_FRAMES`] (`VICTORY_RECHECK_ALIASED=0`: no, as before).
+fn recheck_aliased() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_ALIASED").is_none_or(|v| v != "0"))
+}
+
 /// Whether a pass over the textures picked by index on a full card holds
 /// back the slots that need a new host copy (`VICTORY_FULL_CARD_PASS=0`:
 /// no, as before: they stay due, each pass looks at the same ones again
@@ -1841,6 +1860,22 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_MARKS {
+                    // Ours: where shaders mark the pieces they write
+                    // (`crate::marks`).
+                    if let Some((_, gpu)) = crate::marks::buffer() {
+                        // SAFETY: an open list; the table lives as long as
+                        // the process.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, *gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, *gpu);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -2407,6 +2442,24 @@ impl State {
                 if run_pass && served && exact {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
                 }
+                #[cfg(feature = "diagnostics")]
+                {
+                    let [slots, due, ..] = HEAP_TEXTURES_QUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
+                    let target = self.targets.first().copied().unwrap_or(0);
+                    tracing::info!(
+                        frame,
+                        target = format_args!("{target:#x}"),
+                        size = ?crate::resource::texture_kind(target as This).map(|(w, h, _)| (w, h)),
+                        targets = self.targets.len(),
+                        pixel = p.stages.last().map_or("", |s| s.shader.hash.as_str()),
+                        run_pass,
+                        served,
+                        queued = slots,
+                        due,
+                        ms_left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed)),
+                        "bake draw"
+                    );
+                }
                 BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
                 return;
             }
@@ -2729,6 +2782,19 @@ impl State {
                         Some(wait) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
                         }
+                        // Pages the title shows at other addresses too: a
+                        // write there is told of there alone (every slot
+                        // found changed so far was one of these, some after
+                        // 2,400 frames), so such a slot keeps being looked
+                        // at, every last wait (`VICTORY_RECHECK_ALIASED=0`:
+                        // done, as before).
+                        None if recheck_aliased()
+                            && !crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize)
+                                .is_empty() =>
+                        {
+                            let wait = RECHECK_FRAMES[RECHECK_FRAMES.len() - 1];
+                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, uploaded)
+                        }
                         None => host.texture_slot_done(index, write, None),
                     }
                     continue;
@@ -2773,6 +2839,16 @@ impl State {
                     continue;
                 }
                 host.texture_slot_here(index);
+                // A file read into its memory is under way: uploaded now,
+                // it would take blocks of the texture before and of the one
+                // arriving (coloured block speckle until a recheck found it).
+                // Looked at again next frame (`VICTORY_UPLOAD_WHILE_READ=1`:
+                // uploaded now, as before).
+                if !upload_while_read() && crate::watch::kernel_writing_over(address as usize, len as usize) {
+                    HEAP_TEXTURES_READING.fetch_add(1, Ordering::Relaxed);
+                    host.texture_slot_later(index, write, frame, 1);
+                    continue;
+                }
                 there = Some(mapped);
                 if mapped < len {
                     if mapped <= host.texture_slot_mapped(index) {
@@ -4603,7 +4679,10 @@ impl State {
             // Stand-in for reflections after CS_RayMiss, which the title
             // dispatches indirectly (VIctory-Hydra, after VIctory-NVIDIA
             // 2db59d4).
-            if let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            // (Every role: CS_UpdateHistory, whose reflections `Role::Reflect`
+            // holds to the light around, is dispatched this way too, and
+            // never got the stand-in while only `Role::Miss` was looked at.)
+            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
                 && crate::ambient::on()
                 && self.ambient(list, p, role)
             {

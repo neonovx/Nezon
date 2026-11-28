@@ -1120,7 +1120,34 @@ extern "system" fn copy_texture_region(
         });
         if over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
             // One a list uploaded, or a draw sampled, holds the title's.
-            if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
+            // Zeros also for one a list uploaded or a draw sampled before
+            // (`VICTORY_COPY_OVER_USED=0`: what title memory holds, as
+            // before): that upload took title memory too, and a character's
+            // baked skin kept other textures' blocks, a normal map's blue or
+            // pink wherever its bake wrote nothing, in about half the runs:
+            // those where a draw had sampled the texture before the bake's
+            // first copy (office scene, shots tex-alias2, bakestale2, grown).
+            static OVER_USED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let over_used = *OVER_USED
+                .get_or_init(|| std::env::var_os("VICTORY_COPY_OVER_USED").is_none_or(|v| v != "0"));
+            if over == 2
+                && (over_used || (!list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource)))
+            {
+                #[cfg(feature = "diagnostics")]
+                if list.used(dst.resource as usize) || crate::texture::is_staged(dst.resource) {
+                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 40 {
+                        // SAFETY: a live texture.
+                        let d = unsafe { to.GetDesc() };
+                        tracing::info!(
+                            texture = ?dst.resource,
+                            size = ?(d.Width, d.Height, d.MipLevels, d.Format.0),
+                            frame = crate::frame::current(),
+                            "the first copy into a texture a list had uploaded from title memory: zeros first"
+                        );
+                    }
+                }
                 if let Some(host) = crate::host::host() {
                     ensure_state(list, dst.resource, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);

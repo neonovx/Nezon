@@ -2734,12 +2734,26 @@ pub(crate) fn landing(at: usize, len: usize) {
             let here = first.max(block)..=last.min(block + BLOCK / KERNEL_PAGE - 1);
             for other in others {
                 here.clone().for_each(|page| LANDED.note(page - block + other / KERNEL_PAGE, frame));
+                // A placed texture viewed at the other address changes too,
+                // as [`landed_beside`] tells: told of at `at` alone, its
+                // host copy kept the bytes from before until a recheck
+                // happened to look (`VICTORY_LANDING_ALIASES=0`: as before).
+                if landing_aliases() {
+                    crate::descriptor::host::remapped(other, BLOCK);
+                }
             }
         }
     }
     writing(at, len);
 }
 
+
+/// Whether [`landing`] tells the texture pass of the other views of the
+/// pages it writes (`VICTORY_LANDING_ALIASES`, on unless `0`).
+fn landing_aliases() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LANDING_ALIASES").is_none_or(|v| v != "0"))
+}
 
 /// What shaders wrote went into title memory through another view of the
 /// same pages (`crate::inplace::beside`): `pages` (of 4 KiB, by number)
@@ -3429,14 +3443,43 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             g.kernel.push((first, last));
         }
     }
+    if len != 0 {
+        let mut now = KERNEL_NOW.lock().unwrap_or_else(|e| e.into_inner());
+        now.push((first, last));
+        KERNEL_NOW_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     crate::descriptor::host::remapped(at, len);
     KernelWrite(first, if len == 0 { first } else { last })
+}
+
+/// The block ranges the kernel writes now ([`kernel_writing`]), apart from
+/// the guards' lock, for the texture pass to ask ([`kernel_writing_over`]);
+/// and whether there are any, asked without a lock.
+static KERNEL_NOW: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static KERNEL_NOW_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the kernel is writing some of title memory `[at, at + len)` now
+/// (a file read into it under way): a texture there uploaded now takes
+/// half of what arrives. Cheap when no read is under way.
+pub(crate) fn kernel_writing_over(at: usize, len: usize) -> bool {
+    if !KERNEL_NOW_ANY.load(std::sync::atomic::Ordering::Relaxed) || len == 0 {
+        return false;
+    }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    KERNEL_NOW.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < last && first < e)
 }
 
 impl Drop for KernelWrite {
     fn drop(&mut self) {
         if self.0 == self.1 {
             return;
+        }
+        {
+            let mut now = KERNEL_NOW.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = now.iter().position(|&r| r == (self.0, self.1)) {
+                now.swap_remove(i);
+            }
+            KERNEL_NOW_ANY.store(!now.is_empty(), std::sync::atomic::Ordering::Relaxed);
         }
         let mut g = guards();
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {

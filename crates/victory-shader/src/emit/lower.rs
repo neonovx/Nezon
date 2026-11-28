@@ -1221,8 +1221,15 @@ fn own_bits_on() -> bool {
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+pub fn host_settings() -> [u32; 6] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        u32::from(super::shader::view_rebase()),
+        u32::from(super::shader::write_marks()),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -6557,18 +6564,20 @@ impl<'a> Lower<'a> {
         if let Some(stride) = picked {
             let zero = self.s.m.i32(0);
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+            // (The bias of a rebased view: 0 for anything else.)
+            let raw_addr = self.rebased(&src, addr)?;
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             let mut raw = Vec::new();
             let wide = Self::wide_loads();
             if wide {
-                let dwords = self.raw_dwords(h, addr, count);
+                let dwords = self.raw_dwords(h, raw_addr, count);
                 raw.extend(dwords.into_iter().map(|x| (x, zero)));
             }
             for k in 0..if wide { 0 } else { count } {
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
+                let a = self.s.m.bin(b, Bin::Add, raw_addr, off);
                 let mask = self.s.m.i8(1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
@@ -6616,7 +6625,10 @@ impl<'a> Lower<'a> {
                     root = true;
                     h
                 }
-                None => self.handle(site, src, false, (11, 0))?,
+                None => {
+                    addr = self.rebased(&src, addr)?;
+                    self.handle(site, src, false, (11, 0))?
+                }
             };
             if Self::wide_loads() {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
@@ -7882,6 +7894,108 @@ impl<'a> Lower<'a> {
             self.s.m.cmp(c, pred::NE, x, zero)
         });
         Ok(Some((int, signed)))
+    }
+
+    /// `addr` (a byte offset into the buffer view `src` names) moved by the
+    /// bias of a rebased view ([`super::shader::view_rebase`]): the bytes the
+    /// host's view begins before the title's, from the slot's word in the
+    /// host's table. As it was when rebasing is off, or the view is not one
+    /// picked from the heap or a table (root views have their own bias,
+    /// [`super::shader::USER_VIEW_BIAS`]).
+    fn rebased(&mut self, src: &Source, addr: V) -> Result<V, Why> {
+        if !super::shader::view_rebase() {
+            return Ok(addr);
+        }
+        let Some(word) = self.slot_word(src, true)? else {
+            return Ok(addr);
+        };
+        let c = self.cur;
+        let shift = self.s.m.i32(super::shader::VIEW_BIAS_SHIFT);
+        let fifteen = self.s.m.i32(15);
+        let high = self.s.m.bin(c, Bin::LShr, word, shift);
+        let bias = self.s.m.bin(c, Bin::And, high, fifteen);
+        Ok(self.s.m.bin(c, Bin::Add, addr, bias))
+    }
+
+    /// Marks the 64 KiB pieces of host memory that `len` bytes from `byte`
+    /// (an offset into the buffer view `src` names) lie in, in the host's
+    /// table of written pieces ([`super::shader::write_marks`]), under
+    /// `guard`. Where the view begins in host memory comes from the slot's
+    /// two dwords past the strides ([`super::shader::PIECES_AT`]). Nothing
+    /// for views not picked from the heap or a table (root views by address
+    /// are copied back whole, as before).
+    fn mark_written(&mut self, src: &Source, byte: V, len: u32, guard: Option<V>) -> Result<(), Why> {
+        use super::shader::{MARK_BITS, PIECES_AT, SLOT_MARKS};
+        if !super::shader::write_marks() {
+            return Ok(());
+        }
+        let Source::Loaded { load, first } = src else {
+            return Ok(());
+        };
+        let srv_slot = match self
+            .scalar
+            .get(load)
+            .and_then(|a| self.x.native.layout.get(a.param))
+            .map(|p| p.root)
+        {
+            Some(RootType::ResourceHeap) => super::shader::SLOT_STRIDES,
+            Some(RootType::Table) => super::shader::SLOT_TABLE_STRIDES,
+            _ => return Ok(()),
+        };
+        let c = self.cur;
+        let slot = self.heap_index(*load, *first, false)?;
+        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let i32t = self.s.t.i32;
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        self.s.m.tag(slot, Tag::Clamp);
+        // The slot's piece (its host address >> 16) and its byte in it.
+        let k3 = self.s.m.i32(3);
+        let at = self.s.m.bin(c, Bin::Shl, slot, k3);
+        let base = self.s.m.i32(PIECES_AT);
+        let at = self.s.m.bin(c, Bin::Add, at, base);
+        let h = self.s.root_srv_handle(srv_slot);
+        let iu = self.s.m.undef(i32t);
+        let (both, align) = (self.s.m.i8(3), self.s.m.i32(4));
+        let r = self
+            .s
+            .op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, at, iu, both, align]);
+        let (piece, within) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
+        let (piece, within) = (self.as_int(piece), self.as_int(within));
+        let k16 = self.s.m.i32(16);
+        let from = self.s.m.bin(c, Bin::Add, within, byte);
+        let tail = self.s.m.i32(len.max(1) - 1);
+        let to = self.s.m.bin(c, Bin::Add, from, tail);
+        let marks = self.s.root_uav_handle(SLOT_MARKS);
+        let bits = self.s.m.i32(MARK_BITS - 1);
+        let (k5, k31, one) = (self.s.m.i32(5), self.s.m.i32(31), self.s.m.i32(1));
+        let (k2, zero) = (self.s.m.i32(2), self.s.m.i32(0));
+        let ends = [from, to];
+        let at = self.begin_guarded(guard);
+        for end in ends {
+            let b = self.cur;
+            let up = self.s.m.bin(b, Bin::LShr, end, k16);
+            let p = self.s.m.bin(b, Bin::Add, piece, up);
+            let i = self.s.m.bin(b, Bin::And, p, bits);
+            let word = self.s.m.bin(b, Bin::LShr, i, k5);
+            let word = self.s.m.bin(b, Bin::Shl, word, k2);
+            let lane = self.s.m.bin(b, Bin::And, i, k31);
+            let bit = self.s.m.bin(b, Bin::Shl, one, lane);
+            // Looked at first: one atomic per piece and wave or so, not per
+            // lane and store.
+            let mask = self.s.m.i8(1);
+            let now = self.s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[marks, word, iu, mask, align]);
+            let now = self.s.m.extract(b, now, 0);
+            let now = self.as_int(now);
+            let has = self.s.m.bin(b, Bin::And, now, bit);
+            let missing = self.s.m.cmp(b, pred::EQ, has, zero);
+            let set = self.begin_guarded(Some(missing));
+            let or = self.s.m.i32(2);
+            self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[marks, or, word, iu, iu, bit]);
+            self.end_guarded(set, &[]);
+        }
+        self.end_guarded(at, &[]);
+        self.s.flags |= flags::RAW_BUFFERS;
+        Ok(())
     }
 
     /// The host's word for the buffer view `src` names: its stride and
@@ -12066,6 +12180,13 @@ impl<'a> Lower<'a> {
             off = self.s.m.bin(c, Bin::Add, at, off);
             index = None;
         }
+        // A view the host begins on the 16 bytes below the title's: the
+        // bytes it begins early, from the slot's word (untyped accesses:
+        // only raw and structured views are rebased).
+        if !typed && !used.is_some_and(|u| u.kind == ResourceType::Cbv) && self.root_address(src).is_none() {
+            off = self.rebased(&src, off)?;
+        }
+        let c = self.cur;
         if used.is_some_and(|u| u.kind == ResourceType::Cbv) && !typed {
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
@@ -12197,6 +12318,7 @@ impl<'a> Lower<'a> {
                 self.end_guarded(second, &[]);
             }
             self.end_guarded(at, &[]);
+            self.mark_written(&src, byte, bits / 8, guard)?;
             return Ok(());
         }
         if let Some(op) = atomic {
@@ -12251,6 +12373,18 @@ impl<'a> Lower<'a> {
             let r = self.end_guarded(at, &[(r, old)])[0];
             if returns {
                 self.write(inst, Reg::V(reg), r, None);
+            }
+            if super::shader::write_marks() {
+                let byte = match index {
+                    Some(element) if used.is_some_and(|u| u.stride == 1) => self.s.m.bin(self.cur, Bin::Add, element, off),
+                    Some(element) => {
+                        let k = self.s.m.i32(used.map_or(0, |u| u.stride));
+                        let at = self.s.m.bin(self.cur, Bin::Mul, element, k);
+                        self.s.m.bin(self.cur, Bin::Add, at, off)
+                    }
+                    None => off,
+                };
+                self.mark_written(&src, byte, if op == u32::MAX { 8 } else { 4 }, guard)?;
             }
             return Ok(());
         }
@@ -12339,6 +12473,33 @@ impl<'a> Lower<'a> {
             let void = self.s.t.void;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
             self.end_guarded(at, &[]);
+            // The pieces written ([`super::shader::write_marks`]): the byte
+            // in the view, a typed one's element by its stride word.
+            if super::shader::write_marks() {
+                let byte = match (typed, index) {
+                    (true, Some(element)) => match self.slot_word(&src, true)? {
+                        Some(word) => {
+                            let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+                            let stride = self.s.m.bin(self.cur, Bin::And, word, bits);
+                            Some(self.s.m.bin(self.cur, Bin::Mul, element, stride))
+                        }
+                        None => None,
+                    },
+                    (true, None) => Some(self.s.m.i32(0)),
+                    (false, Some(element)) => match used.map_or(0, |u| u.stride) {
+                        1 => Some(self.s.m.bin(self.cur, Bin::Add, element, off)),
+                        stride => {
+                            let k = self.s.m.i32(stride);
+                            let at = self.s.m.bin(self.cur, Bin::Mul, element, k);
+                            Some(self.s.m.bin(self.cur, Bin::Add, at, off))
+                        }
+                    },
+                    (false, None) => Some(off),
+                };
+                if let Some(byte) = byte {
+                    self.mark_written(&src, byte, 4 * count, guard)?;
+                }
+            }
             return Ok(());
         }
         if let Some(f) = *format {

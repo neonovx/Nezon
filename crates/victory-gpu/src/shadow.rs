@@ -91,6 +91,9 @@ pub(crate) struct Shadow {
     card: Option<Card>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
+    /// Bytes of the card's memory [`by_address`] counted for this copy
+    /// against its cap ([`BY_ADDRESS_CARD`]); given back when it goes.
+    by_address_card: u64,
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
@@ -2559,6 +2562,9 @@ impl Drop for Shadow {
         if self.mapped {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
+        if self.by_address_card != 0 {
+            BY_ADDRESS_CARD.fetch_sub(self.by_address_card, Ordering::Relaxed);
+        }
         if let Some(card) = &mut self.card {
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
@@ -3055,6 +3061,7 @@ impl Shadow {
             },
             card: None,
             window: false,
+            by_address_card: 0,
             changes_only: Default::default(),
             mapped: false,
             place: None,
@@ -5258,16 +5265,31 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // At most so much on the card's own memory (4 GiB unless
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
+    // The count goes down again when the copy goes, and when the card's copy
+    // could not be made or the cap was passed: it only went up, so that
+    // after 4 GiB made over a run (arenas and windows come and go) every new
+    // one went to the PC's memory, which every step of every ray reads
+    // across the bus. `VICTORY_BY_ADDRESS_KEEP_COUNT=1`: as before.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
+    static KEEP_COUNT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
+    let keep_count = *KEEP_COUNT
+        .get_or_init(|| std::env::var_os("VICTORY_BY_ADDRESS_KEEP_COUNT").is_some_and(|v| v == "1"));
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+    let mut counted = 0;
+    let on_card = if room {
+        let before = BY_ADDRESS_CARD.fetch_add(len, Ordering::Relaxed);
+        let made = (before + len <= most).then(|| host.uav_buffer(len)).flatten();
+        if made.is_some() || keep_count {
+            counted = len;
+        } else {
+            BY_ADDRESS_CARD.fetch_sub(len, Ordering::Relaxed);
+        }
+        made
     } else {
         None
     };
@@ -5283,6 +5305,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    if !keep_count {
+        shadow.by_address_card = counted;
+    }
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
         staging,
@@ -5296,6 +5321,10 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
     Some(shadow)
 }
+
+/// Bytes of the card's memory [`by_address`] copies hold now, against
+/// `VICTORY_MEMORY_CARD_MB`.
+static BY_ADDRESS_CARD: AtomicU64 = AtomicU64::new(0);
 
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
