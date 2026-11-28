@@ -388,12 +388,45 @@ impl Memory {
         true
     }
 
-    /// Another arena's pages.
+    /// Another arena's pages. After a failure none is tried again before the
+    /// next frame, and a reservation whose copy could not be made is freed
+    /// (it was kept, reserved, for the life of the process). From
+    /// VIctory-Hydra, who took it from VIctory-NVIDIA PR #88 (30b979e).
     fn another(&mut self) -> bool {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static FAILED: AtomicU64 = AtomicU64::new(u64::MAX);
+        static WHY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let frame = crate::frame::current();
+        if FAILED.load(Relaxed) == frame {
+            return false;
+        }
+        let arenas = self.arenas.len();
+        let failed = |why: usize| {
+            FAILED.store(frame, Relaxed);
+            let n = WHY[why].fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    arenas,
+                    times = n,
+                    "title memory by address: no other arena ({}); none tried again this frame",
+                    ["the address range has no room for one", "its copy could not be made"][why]
+                );
+            }
+        };
         let Some(at) = crate::upload::reserve(ARENA as usize) else {
+            failed(0);
             return false;
         };
         let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+            failed(1);
+            // SAFETY: the reservation just made, which nothing else knows of.
+            unsafe {
+                windows_sys::Win32::System::Memory::VirtualFree(
+                    at as *mut _,
+                    0,
+                    windows_sys::Win32::System::Memory::MEM_RELEASE,
+                );
+            }
             return false;
         };
         self.arenas.push((n, at));
@@ -1068,6 +1101,15 @@ pub(crate) fn ready(
         faults: m.faults.2,
         base,
     })
+}
+
+/// Removes a dropped [`crate::descriptor::host::HostHeap`]'s entry from
+/// [`Memory::heaps`], so a new heap made at the same address does not take
+/// its run of slots for its own (from VIctory-Hydra).
+pub(crate) fn release_heap(key: usize) {
+    if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.heaps.remove(&key);
+    }
 }
 
 /// `VICTORY_BVH_TRACE=1`: the sizes the builder is asked for (its program of

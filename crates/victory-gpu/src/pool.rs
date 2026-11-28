@@ -57,7 +57,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         } else if pressure {
             1
         } else {
-            limit
+            // Staging blocks are the PC's memory (upload heaps): never more
+            // than STAGING_KEPT empty ones, even while the card has room for
+            // SPARE_KEPT textures (from VIctory-Hydra b84194a; 2-2.5 GB of
+            // staging blocks stayed held in Gone Fishing runs).
+            limit.min(STAGING_KEPT)
         };
         pool.reclaim(tick, staging_limit, true);
     }
@@ -83,6 +87,24 @@ pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
 }
+
+/// Whether new 64 MiB texture blocks for speculative textures (picked by
+/// index ahead of their use, not baked) are refused while the card has no
+/// room for one more block below the texture line (`VICTORY_POOL_GATE=1` by
+/// default; 0: off, as before). From VIctory-Hydra b84194a (after fxceless
+/// 2eade68). Without it the pool made blocks past the budget whenever no free
+/// piece fitted, and the system moved the card's memory into the PC's.
+pub(crate) fn gate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_GATE").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: texture blocks made, speculative blocks refused by
+/// [`gate`], and blocks made past the gate for textures that must be made.
+pub(crate) static BLOCKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const BLOCK_MADE: usize = 0;
+const BLOCK_NOT_MADE: usize = 1;
+const BLOCK_PAST: usize = 2;
 
 /// How many blocks of textures are made ahead, so that one has been there
 /// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 12;
@@ -494,8 +516,19 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     }
 }
 
-/// A texture of `desc` (no target, depth or unordered access) in a block;
-/// `None`: not pooled, or the host refused.
+/// What [`texture`] gives.
+pub(crate) enum TextureAlloc {
+    /// A texture in a block.
+    Pooled(ID3D12Resource),
+    /// Refused by [`gate`] for a speculative texture while the card has no
+    /// room for another block: the caller makes it later, not committed now.
+    BudgetFull,
+    /// Not pooled (pooling off, too big, the host refused): the caller may
+    /// make a committed texture.
+    Fallback,
+}
+
+/// A texture of `desc` (no target, depth or unordered access) in a block.
 ///
 /// # Safety
 /// `desc` is a valid description.
@@ -503,9 +536,9 @@ pub(crate) unsafe fn texture(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> TextureAlloc {
     if !on() {
-        return None;
+        return TextureAlloc::Fallback;
     }
     // Small textures lie at multiples of 4 KiB where the host allows it
     // (the top mip is 64 KiB at most): 64 KiB each otherwise.
@@ -519,10 +552,20 @@ pub(crate) unsafe fn texture(
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
     if info.SizeInBytes == u64::MAX {
-        return None;
+        return TextureAlloc::Fallback;
     }
+    let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+    let mut budget_full = false;
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let taken = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+        if gate() && !crate::resource::block_room(crate::host::host().and_then(|h| h.video_memory())) {
+            if speculative {
+                budget_full = true;
+                BLOCKS[BLOCK_NOT_MADE].fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            BLOCKS[BLOCK_PAST].fetch_add(1, Ordering::Relaxed);
+        }
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -541,8 +584,15 @@ pub(crate) unsafe fn texture(
             tracing::warn!(error = %e, "a block of texture memory is not resident");
             return None;
         }
+        if heap.is_some() {
+            BLOCKS[BLOCK_MADE].fetch_add(1, Ordering::Relaxed);
+        }
         heap
-    })?;
+    });
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let Some((piece, heap, again)) = taken else {
+        return if budget_full { TextureAlloc::BudgetFull } else { TextureAlloc::Fallback };
+    };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -570,11 +620,11 @@ pub(crate) unsafe fn texture(
                     )
                 });
             }
-            Some(made)
+            TextureAlloc::Pooled(made)
         }
         _ => {
             lock(&TEXTURES).give(piece, now());
-            None
+            TextureAlloc::Fallback
         }
     }
 }
@@ -724,7 +774,9 @@ mod tests {
             ..Default::default()
         };
         // SAFETY: a valid description.
-        let Some(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
+        let TextureAlloc::Pooled(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else {
+            return;
+        };
         assert_eq!(crate::host::references(&t), 1, "what the texture holds is no reference to it");
         let resting = || lock(&TEXTURES).resting.len();
         let before = resting();

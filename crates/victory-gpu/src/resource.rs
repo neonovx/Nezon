@@ -1598,7 +1598,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            // Refused by the pool gate for want of room: made at a later
+            // asking, not refused for good.
+            if !GATE_DEFERRED.replace(false) {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -1704,12 +1708,50 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
-        Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
-        }
+        Some([budget, used, ..]) => weighed(budget, used) < budget / 100 * room_percent(),
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// One texture pool block (`crate::pool::BLOCK`).
+#[cfg(windows)]
+const POOL_BLOCK: u64 = 64 << 20;
+
+/// What [`room`] and [`let_go_idle`] weigh against the texture line: the
+/// card's memory in use less the free pieces of texture blocks, plus what is
+/// kept for buffer copies and targets. While the pool gate refuses new blocks
+/// ([`crate::pool::gate`], [`block_room`]) at least a block's worth over the
+/// line less the free pieces, so that the sweep lets textures go until a
+/// block's worth of pieces is free in the blocks there are, instead of the
+/// queue waiting for a block that is never made (from VIctory-Hydra).
+#[cfg(windows)]
+fn weighed(budget: u64, used: u64) -> u64 {
+    let free = crate::pool::texture_room();
+    let by_use = used
+        .saturating_sub(free)
+        .saturating_add(crate::shadow::card_room_kept())
+        .saturating_add(targets_room_kept());
+    if crate::pool::gate() && !block_room(Some([budget, used, 0, 0])) {
+        let line = budget / 100 * room_percent();
+        by_use.max(line.saturating_add(POOL_BLOCK).saturating_sub(free))
+    } else {
+        by_use
+    }
+}
+
+/// Whether the card has room for one more 64 MiB texture block below the
+/// texture line, with what is kept for buffer copies and targets
+/// ([`crate::pool::gate`]); below the texture floor always.
+#[cfg(windows)]
+pub(crate) fn block_room(memory: Option<[u64; 4]>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some([budget, used, ..]) = memory else {
+        return true;
+    };
+    let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    let kept = crate::shadow::card_room_kept().saturating_add(targets_room_kept());
+    let line = budget / 100 * room_percent();
+    filled < texture_floor_bytes(Some(budget)) || used.saturating_add(kept).saturating_add(POOL_BLOCK) <= line
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -2044,12 +2086,7 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
-            crate::host::vram_keep(budget, used)
-        }
+        Some([budget, used, ..]) if keep => crate::host::vram_keep(budget, weighed(budget, used)),
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
     // For the trail (`crate::host::trail`): how many went, their bytes,
@@ -2413,6 +2450,13 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
+thread_local! {
+    /// Set by [`host_texture_as`] when the pool gate refused the texture
+    /// for want of room (`crate::pool::TextureAlloc::BudgetFull`): nothing
+    /// was made, and nothing committed in its place.
+    static GATE_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags.
 #[cfg(windows)]
@@ -2489,23 +2533,36 @@ fn host_texture_as(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if fills(desc)
+    // A reserved texture is never cut from a block: a placed texture has
+    // every level's memory, the tiles cannot be given to it, and the piece
+    // was taken only to be let go (and rest) again (from VIctory-Hydra).
+    if !reserved
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+    {
         // SAFETY: the description has the host layout, as below.
-        && let Some(t) = unsafe {
+        match unsafe {
             crate::pool::texture(
                 &host.device,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
             )
+        } {
+            crate::pool::TextureAlloc::Pooled(t) => {
+                crate::host::name(&t, || {
+                    format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
+                });
+                return Some(t);
+            }
+            // Not made past the gate as a committed texture either.
+            crate::pool::TextureAlloc::BudgetFull => {
+                GATE_DEFERRED.set(true);
+                return None;
+            }
+            crate::pool::TextureAlloc::Fallback => {}
         }
-    {
-        crate::host::name(&t, || {
-            format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
-        });
-        return Some(t);
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {

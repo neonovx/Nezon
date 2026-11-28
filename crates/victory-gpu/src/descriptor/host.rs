@@ -1394,6 +1394,30 @@ pub(crate) fn near_heaps(va: u64) -> String {
     text
 }
 
+/// A heap let go takes its entries with it (from VIctory-Hydra): the run of
+/// slots title memory by address keeps per heap ([`crate::memory`]) is keyed
+/// by the heap's address, so a new heap made at the same address took the
+/// dead one's run as its own, slots it never filled; and its GPU range and
+/// spans stayed in the lists for good.
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        crate::memory::release_heap(std::ptr::from_ref(self) as usize);
+        // SAFETY: a live shader-visible heap.
+        let gpu = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart().ptr };
+        GPU_RANGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(start, _, _, _)| start != gpu);
+        if !self.sampler {
+            let own = std::sync::Arc::as_ptr(&self.placed);
+            PLACED_SPANS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|w| w.strong_count() > 0 && w.as_ptr() != own);
+        }
+    }
+}
+
 /// The host's limit for shader-visible view heaps on resource binding
 /// tiers 1 and 2; tier 3 hardware may take more.
 const PORTABLE_VIEWS: u32 = 1_000_000;
