@@ -899,11 +899,19 @@ fn create() -> windows::core::Result<Host> {
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
         } else {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            match pick_adapter() {
+                Some(adapter) if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok() => {}
+                Some(_) => {
+                    tracing::warn!("the adapter picked could not make a device: the system's default instead");
+                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+                }
+                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+            }
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        log_capabilities(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -997,6 +1005,119 @@ impl Host {
         let adapter = self.adapter.as_ref();
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
+    }
+}
+
+/// The adapter the host device is made on: the system's most capable
+/// hardware one (`EnumAdapterByGpuPreference`, high performance; software
+/// adapters left out), not the default one, which is the adapter the main
+/// display hangs off and on a laptop or a PC with a processor's graphics
+/// may be the weaker of two. `VICTORY_ADAPTER=<n>`: the n-th in that order;
+/// `=<text>`: the first whose name holds the text (any case); `=default`:
+/// the system's default, as before (None). Each adapter is listed once.
+pub(crate) fn pick_adapter() -> Option<IDXGIAdapter1> {
+    use windows::Win32::Graphics::Dxgi::{DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIFactory6};
+    let asked = std::env::var("VICTORY_ADAPTER").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    if asked.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("default")) {
+        return None;
+    }
+    // SAFETY: plain DXGI queries.
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let mut found: Vec<(IDXGIAdapter1, String, u64, bool)> = Vec::new();
+        for i in 0..16 {
+            let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+            else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
+            let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+            found.push((adapter, name, desc.DedicatedVideoMemory as u64, software));
+        }
+        for (i, (_, name, memory, software)) in found.iter().enumerate() {
+            tracing::info!(
+                order = i,
+                name = name.as_str(),
+                dedicated_mb = memory >> 20,
+                software,
+                "a graphics adapter (high-performance order)"
+            );
+        }
+        let pick = match asked.as_deref() {
+            Some(text) => match text.parse::<usize>() {
+                Ok(n) => found.get(n),
+                Err(_) => {
+                    let text = text.to_ascii_lowercase();
+                    found.iter().find(|a| a.1.to_ascii_lowercase().contains(&text))
+                }
+            },
+            None => found.iter().find(|a| !a.3),
+        };
+        match pick {
+            Some((adapter, name, memory, _)) => {
+                tracing::info!(name = name.as_str(), dedicated_mb = memory >> 20, "host device on this adapter (VICTORY_ADAPTER picks another)");
+                Some(adapter.clone())
+            }
+            None => {
+                tracing::warn!(asked = ?asked, "no adapter matches VICTORY_ADAPTER: the system's default");
+                None
+            }
+        }
+    }
+}
+
+/// One line of what the host device can do that the runtime leans on: the
+/// adapter, its memory, the driver, and the features a missing one of
+/// which changes what works (ray tracing, binding tier, enhanced barriers,
+/// the highest shader model). Asked once, at startup.
+fn log_capabilities(device: &ID3D12Device) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D_SHADER_MODEL_6_7, D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS12,
+        D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS12,
+        D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL,
+    };
+    // SAFETY: plain queries into structs of their own size.
+    unsafe {
+        let ask = |feature, data: *mut std::ffi::c_void, size: usize| {
+            device.CheckFeatureSupport(feature, data, size as u32).is_ok()
+        };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        let o_ok = ask(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o).cast(), size_of_val(&o));
+        let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        let o5_ok = ask(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5));
+        let mut o12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        let o12_ok = ask(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut o12).cast(), size_of_val(&o12));
+        let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_7 };
+        let sm_ok = ask(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm));
+        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+            .ok();
+        let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let driver = adapter.as_ref().and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok()).unwrap_or(0);
+        let name = desc
+            .as_ref()
+            .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned())
+            .unwrap_or_default();
+        tracing::info!(
+            adapter = name.as_str(),
+            vendor = format_args!("{:#06x}", desc.as_ref().map_or(0, |d| d.VendorId)),
+            dedicated_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory as u64 >> 20),
+            shared_mb = desc.as_ref().map_or(0, |d| d.SharedSystemMemory as u64 >> 20),
+            driver = format_args!(
+                "{}.{}.{}.{}",
+                (driver >> 48) & 0xffff,
+                (driver >> 32) & 0xffff,
+                (driver >> 16) & 0xffff,
+                driver & 0xffff
+            ),
+            shader_model = format_args!("{:#x}", if sm_ok { sm.HighestShaderModel.0 } else { 0 }),
+            binding_tier = if o_ok { o.ResourceBindingTier.0 } else { -1 },
+            tiled_tier = if o_ok { o.TiledResourcesTier.0 } else { -1 },
+            raytracing_tier = if o5_ok { o5.RaytracingTier.0 } else { -1 },
+            enhanced_barriers = o12_ok && o12.EnhancedBarriersSupported.as_bool(),
+            "host device capabilities"
+        );
     }
 }
 
