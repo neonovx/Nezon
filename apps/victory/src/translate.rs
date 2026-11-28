@@ -454,7 +454,20 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     Ok(())
 }
 
+/// [`translate_one`] with the container's paired-Wave64 choice
+/// (`emit::wave_pairs_only`), as a run makes it.
 fn translate(
+    source: &Source,
+    path: &Path,
+    seen: &Mutex<HashSet<blake3::Hash>>,
+    t: &mut Tally,
+    checks: &mut Checks,
+) {
+    let pairs = source.bytes().is_some_and(|b| emit::wave_pairs_only(&blake3::hash(&b).to_hex()[..16]));
+    emit::with_wave_pairs(pairs, || translate_one(source, path, seen, t, checks));
+}
+
+fn translate_one(
     source: &Source,
     path: &Path,
     seen: &Mutex<HashSet<blake3::Hash>>,
