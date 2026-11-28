@@ -71,6 +71,7 @@ static ROOT_WRITTEN: std::sync::RwLock<Option<std::collections::HashSet<u64>>> =
 /// A root view by address may write copy `id`, from the list being recorded
 /// on.
 pub(crate) fn root_writes(id: u64) {
+    // (Kept for the checker too, which does not count those copies' pieces.)
     if skip().is_none() && !check_on() {
         return;
     }
@@ -168,7 +169,8 @@ pub(crate) fn landed(copy: &crate::shadow::Shadow, from: u64, to: u64) {
     if to <= from {
         return;
     }
-    // Root views by address write these, and the skip leaves them out.
+    // A copy a root view by address or a copy on the card wrote: hashed
+    // whole whatever the marks say ([`root_writes`]), so not a miss.
     if root_written(copy.id()) {
         ROOT_LANDED.fetch_add(1, Ordering::Relaxed);
         return;

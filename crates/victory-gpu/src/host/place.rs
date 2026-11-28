@@ -248,6 +248,10 @@ impl HostList {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
+        // A copy on the card, not a shader: no mark tells of it, so the copy
+        // it went into is always hashed (`crate::marks`; the checker found
+        // these unmarked, run b197dd6).
+        crate::marks::root_writes(to.id());
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Placed(Placed {
             dst,
