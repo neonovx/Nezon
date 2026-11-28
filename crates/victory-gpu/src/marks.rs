@@ -20,8 +20,70 @@ use std::sync::{Mutex, OnceLock};
 use victory_shader::emit::MARK_BITS;
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-/// Bytes of the table.
-const BYTES: u64 = MARK_BITS as u64 / 8;
+// The compare (`crate::host` `CARD_COMPARE`) masks with 2^22 - 1.
+const _: () = assert!(MARK_BITS == 1 << 22);
+
+/// Bytes of the table (past them, 16 bytes of counters for [`skip`]).
+pub(crate) const BYTES: u64 = MARK_BITS as u64 / 8;
+
+/// Counters past the table, written by the card's compare (`crate::host`
+/// `CARD_COMPARE`): pieces found changed though unmarked (verify only),
+/// unmarked pieces, marked pieces (verify only).
+const COUNTERS: u64 = 16;
+
+/// Whether the card's compare of copies in its memory leaves out the
+/// pieces no shader marked written (`VICTORY_WRITE_MARKS_SKIP=1`, with
+/// `VICTORY_WRITE_MARKS=1`; off by default): the compare hashes every
+/// 64 KiB piece of every range a submission's shaders may write, after the
+/// submission, on the card and on the frame's path; a piece no shader wrote
+/// cannot have changed. The marks start again after each compare.
+///
+/// `VICTORY_WRITE_MARKS_SKIP=verify`: every piece is hashed as before, and
+/// the card counts the pieces it found changed though unmarked; a write
+/// that skipping would lose. Logged with the frame line ([`report`]).
+///
+/// Left out by its own rule: copies a root view by address has written
+/// ([`root_written`]), and what `crate::picked` only looks at. Not with the
+/// checker, whose marks stay set. The mode for the compare: 1 skip, 2 verify.
+pub(crate) fn skip() -> Option<u32> {
+    static MODE: OnceLock<Option<u32>> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if !crate::descriptor::host::write_marks() || check_on() {
+            return None;
+        }
+        let mode = match std::env::var("VICTORY_WRITE_MARKS_SKIP").ok()?.trim() {
+            "1" => 1,
+            "verify" => 2,
+            _ => return None,
+        };
+        tracing::info!(
+            mode = if mode == 1 { "skip" } else { "verify" },
+            "the card's compare looks at the pieces shaders marked written (VICTORY_WRITE_MARKS_SKIP)"
+        );
+        Some(mode)
+    })
+}
+
+/// Copies (`Shadow::id`) a root view by address has written: no mark tells
+/// of those writes, so their pieces are always hashed.
+static ROOT_WRITTEN: std::sync::RwLock<Option<std::collections::HashSet<u64>>> = std::sync::RwLock::new(None);
+
+/// A root view by address may write copy `id`, from the list being recorded
+/// on.
+pub(crate) fn root_writes(id: u64) {
+    if skip().is_none() {
+        return;
+    }
+    if root_written(id) {
+        return;
+    }
+    ROOT_WRITTEN.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(id);
+}
+
+/// Whether a root view by address has written copy `id` ([`root_writes`]).
+pub(crate) fn root_written(id: u64) -> bool {
+    ROOT_WRITTEN.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(&id))
+}
 
 /// Whether the checker runs (and marks are on).
 pub(crate) fn check_on() -> bool {
@@ -39,7 +101,7 @@ pub(crate) fn buffer() -> Option<&'static (ID3D12Resource, u64)> {
     TABLE
         .get_or_init(|| {
             let host = crate::host::host()?;
-            let buffer = host.uav_buffer(BYTES)?;
+            let buffer = host.uav_buffer(BYTES + COUNTERS)?;
             crate::host::name(&buffer, || "written pieces' marks".to_owned());
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -103,6 +165,10 @@ pub(crate) fn landed(copy: &crate::shadow::Shadow, from: u64, to: u64) {
 /// Reads the table back (a list of its own, waited for) and sorts the
 /// candidates out: marked by now, or never marked. One line.
 pub(crate) fn report() {
+    if skip().is_some() {
+        report_skip();
+        return;
+    }
     if !check_on() {
         return;
     }
@@ -154,6 +220,51 @@ pub(crate) fn report() {
             );
         }
     }
+}
+
+/// The compare's counters ([`skip`]) since the last line: one line.
+fn report_skip() {
+    static LAST: Mutex<[u32; 3]> = Mutex::new([0; 3]);
+    let Some(now) = read_counters() else {
+        return;
+    };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let [missed, skipped, marked] = [0, 1, 2].map(|i| now[i].wrapping_sub(last[i]));
+    *last = now;
+    if skip() == Some(2) {
+        tracing::info!(
+            "written pieces, verify: {skipped} pieces hashed though unmarked, {marked} marked; {missed} of the unmarked had changed \
+             (writes skipping would lose; {} since the start)",
+            now[0]
+        );
+        if missed > 0 {
+            tracing::warn!(missed, "pieces shaders wrote with no mark: VICTORY_WRITE_MARKS_SKIP=1 would lose them");
+        }
+    } else {
+        tracing::info!("written pieces, skip: {skipped} unmarked pieces not hashed");
+    }
+}
+
+/// The counters past the table as the card holds them now.
+fn read_counters() -> Option<[u32; 3]> {
+    let host = crate::host::host()?;
+    let (table, _) = buffer()?;
+    static BACK: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+    let back = BACK.get_or_init(|| host.read_back_buffer(COUNTERS)).as_ref()?;
+    let list = host.new_list().ok()?;
+    // SAFETY: an open list; both buffers live.
+    unsafe { list.list.CopyBufferRegion(back, 0, table, BYTES, COUNTERS) };
+    list.close();
+    host.execute_sync_internal(&list);
+    let mut words = [0u32; 3];
+    // SAFETY: a read-back buffer of `COUNTERS` bytes, its copy done.
+    unsafe {
+        let mut data = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut data)).ok()?;
+        std::ptr::copy_nonoverlapping(data as *const u32, words.as_mut_ptr(), 3);
+        back.Unmap(0, None);
+    }
+    Some(words)
 }
 
 /// The table as the card holds it now.

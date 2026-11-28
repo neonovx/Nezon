@@ -1953,6 +1953,8 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, self.pipeline);
                 s.gpu_writes(list, a, len);
+                // No mark tells of these writes (`crate::marks::skip`).
+                crate::marks::root_writes(s.id());
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {

@@ -2299,30 +2299,56 @@ static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 /// 82 on the card (capture replay1, 405 of them), most of it waiting for
 /// those steps.
 pub(crate) const CARD_COMPARE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=9, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)"
 cbuffer Span : register(b0) {
     uint first;    // the first piece
     uint skew;     // where the copy starts in its piece 0
     uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
     uint pieces;
     uint out_at;   // the first piece's dword in `differs`, in bytes
-    uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
+    uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored); 3: the marks are cleared
+    uint marks_mode; // written pieces (`crate::marks`): 0 not looked at; 1 an unmarked piece is not hashed; 2 hashed, and counted
+    uint va_piece;   // the copy's buffer's GPU address >> 16
+    uint va_within;  // and & 0xFFFF
 };
 ByteAddressBuffer now : register(t0);
 // 16 bytes per piece of the copy: the hash of its bytes when they were
 // last sent up (or hashed whole, the first time).
 RWByteAddressBuffer hashes : register(u0);
 RWByteAddressBuffer differs : register(u1);
+// The written pieces' marks (`crate::marks`, a bit per 64 KiB piece of GPU
+// address, 2^22 of them), then counters: missed, skipped, marked.
+RWByteAddressBuffer marks : register(u2);
+#define MARKS_BYTES 0x80000u
+uint marked_at(uint b) {
+    uint p = (va_piece + ((va_within + b) >> 16u)) & 0x3FFFFFu;
+    return (marks.Load((p >> 5u) * 4u) >> (p & 31u)) & 1u;
+}
 groupshared uint4 parts[64];
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    if (compare == 3u) {
+        uint at = (id.x * 64u + thread) * 16u;
+        if (at < size) marks.Store4(at, uint4(0u, 0u, 0u, 0u));
+        return;
+    }
     uint piece = first + id.x;
     uint lo = piece * 65536u;
     lo = lo > skew ? lo - skew : 0u;
     uint hi = min((piece + 1u) * 65536u - skew, size);
     lo = lo & ~15u;
     hi = (hi + 15u) & ~15u;
+    // Whether a shader marked this piece written (the same for every thread
+    // of the group). A piece of the copy may lie across three of GPU address.
+    // (Not hashed: its walk below is empty; the group still meets at the
+    // barrier, which no return may come before.)
+    bool marked = true;
+    if (marks_mode != 0u && hi > lo) {
+        marked = marked_at(lo) != 0u || marked_at(hi - 1u) != 0u || (lo + 65536u < hi && marked_at(lo + 65536u) != 0u);
+    }
+    bool skipped = !marked && marks_mode == 1u;
+    if (skipped) hi = lo;
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
     uint at = lo + thread * 16u;
     // Eight loads at once: one after the other, each waits for memory.
@@ -2361,6 +2387,14 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
     if (thread != 0u) return;
+    if (skipped) {
+        uint was;
+        marks.InterlockedAdd(MARKS_BYTES + 4u, 1u, was);
+        // Not written since its hash was stored: the same hash.
+        uint4 s = hashes.Load4(piece * 16u);
+        differs.Store(out_at + id.x * 4u, (s.x ^ (s.y * 3u) ^ (s.z * 5u) ^ (s.w * 7u)) << 1u);
+        return;
+    }
     h = parts[0];
     [loop]
     for (uint i = 1u; i < 64u; ++i) {
@@ -2370,7 +2404,14 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     if (compare != 0u) {
         // The flag, and above it 31 bits of the hash (`torn`).
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
-        differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
+        bool changed = any(h != hashes.Load4(piece * 16u));
+        differs.Store(out_at + id.x * 4u, (folded << 1u) | (changed ? 1u : 0u));
+        if (marks_mode == 2u) {
+            uint was;
+            if (!marked) marks.InterlockedAdd(MARKS_BYTES + 4u, 1u, was);
+            if (!marked && changed) marks.InterlockedAdd(MARKS_BYTES, 1u, was);
+            if (marked) marks.InterlockedAdd(MARKS_BYTES + 8u, 1u, was);
+        }
         // With the copy-back on its own thread: the next compare of the
         // piece finds what is written from here on.
         if (compare == 2u) hashes.Store4(piece * 16u, h);
@@ -2393,15 +2434,25 @@ pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
 /// # Safety
 /// The list is open with the compare's root signature, pipeline and buffers
 /// set, and the pieces lie in the buffer.
-unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
+unsafe fn card_pass(
+    list: &ID3D12GraphicsCommandList,
+    span: &crate::shadow::CardSpan,
+    size: u32,
+    at: u32,
+    mode: u32,
+    marks: Option<(u32, u64)>,
+) {
+    // (The written pieces' marks: the mode and the copy's buffer's address.)
+    let (marks_mode, gpu) = marks.unwrap_or((0, 0));
     const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     let mut done = 0;
     while done < span.pieces {
         let n = (span.pieces - done).min(MOST);
-        let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode];
+        let constants =
+            [span.first + done, span.skew, size, n, (at + done) * 4, mode, marks_mode, (gpu >> 16) as u32, (gpu & 0xFFFF) as u32];
         // SAFETY: the caller's.
         unsafe {
-            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
             list.Dispatch(n, 1, 1);
         }
         done += n;
@@ -4659,6 +4710,8 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    // (Not looked at here: anything that takes unordered access.)
+                    list.SetComputeRootUnorderedAccessView(4, work.differs.0.GetGPUVirtualAddress());
                     for (shadow, ranges) in &dirty {
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                             continue;
@@ -4691,7 +4744,7 @@ impl Host {
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
-                            card_pass(list, &run, size as u32, 0, 0);
+                            card_pass(list, &run, size as u32, 0, 0, None);
                         }
                     }
                     if gpu_markers() {
@@ -4792,6 +4845,10 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    // The written pieces' marks, by which unmarked pieces are
+                    // not hashed (`crate::marks::skip`).
+                    let marks = crate::marks::skip().and_then(|mode| Some((mode, crate::marks::buffer()?.1)));
+                    list.SetComputeRootUnorderedAccessView(4, marks.map_or(work.differs.0.GetGPUVirtualAddress(), |m| m.1));
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             continue;
@@ -4800,8 +4857,31 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.)
-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
+                        // Not for what is only looked at, nor for copies a root
+                        // view by address has written (no mark tells of those).
+                        let by_marks = marks
+                            .filter(|_| !r.picked && !crate::marks::root_written(r.shadow.id()))
+                            .map(|(mode, _)| (mode, r.shadow.buffer.GetGPUVirtualAddress()));
+                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 }, by_marks);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some((_, table)) = marks {
+                        // The marks start again for the next submission, once
+                        // every compare here has read them.
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(None),
+                                }),
+                            },
+                        }]);
+                        let bytes = crate::marks::BYTES as u32;
+                        let constants = [0u32, 0, bytes, 0, 0, 3, 0, 0, 0];
+                        list.SetComputeRootUnorderedAccessView(4, table);
+                        list.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
+                        list.Dispatch(bytes / 1024, 1, 1);
                     }
                     list.Close()?;
                     list.cast()
