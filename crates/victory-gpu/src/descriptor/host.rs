@@ -212,6 +212,13 @@ pub(crate) struct HostHeap {
     /// other memory there makes stale, and which to look at again when the
     /// runtime maps, unmaps or writes memory ([`remapped`]).
     placed: std::sync::Arc<Mutex<Spans>>,
+    /// Per title slot: the tenth of a second (+1; 0: not kept) when its
+    /// stale texture view was left showing until its replacement is made
+    /// ([`HostHeap::stale_kept`], Neptune 61f2206 by way of VIctory-Hydra).
+    stale_at: Vec<std::sync::atomic::AtomicU32>,
+    /// Slots kept so, oldest first: (slot, tenth, key), let go at
+    /// `VICTORY_STALE_KEEP_MAX_MS` if nothing replaced them.
+    stale_line: Mutex<std::collections::VecDeque<(u32, u32, u64)>>,
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -823,6 +830,30 @@ static SPANNED: [std::sync::atomic::AtomicU64; 2] = [
 /// ranges; and made slots whose memory was found unmapped (made null).
 pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Since the start: stale texture slots left showing until replaced, and
+/// those made null at `VICTORY_STALE_KEEP_MAX_MS` with nothing replacing them.
+pub(crate) static STALE_KEPT: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a texture slot a newer view made stale keeps showing its old
+/// image until its replacement is made, instead of going null (black sky
+/// frames, flicker while the world streams): `VICTORY_STALE_KEEP_MS`, 10,000
+/// by default; 0: made null at once, as before. (Neptune 61f2206, by way of
+/// VIctory-Hydra.)
+fn stale_keep_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_STALE_KEEP_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000))
+}
+
+/// The longest a kept stale slot shows before it is made null when nothing
+/// replaced it (`VICTORY_STALE_KEEP_MAX_MS`, 120,000).
+fn stale_expire_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_STALE_KEEP_MAX_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(120_000)
+    })
+}
 
 /// When a view the title writes makes older views of other memory stale
 /// ([`Rule`]): where it starts in the block of their smallest levels, by
@@ -1655,6 +1686,8 @@ impl HostHeap {
                 }
                 spans
             },
+            stale_at: (0..if sampler { 0 } else { count }).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
+            stale_line: Mutex::default(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -1820,6 +1853,7 @@ impl HostHeap {
     /// ([`TextureQueue::due`]), and the queue's counts
     /// ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
+        self.stale_expire();
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
     }
@@ -2556,9 +2590,77 @@ impl HostHeap {
         }
     }
 
+    /// Keeps stale texture slot `index` showing its old image until its
+    /// replacement is made (black sky frames while the world streams): the
+    /// slot counts as not made, so the texture pass makes it again, but its
+    /// descriptor and held host texture stay. Under its lock ([`Made`]).
+    fn stale_kept(&self, index: u32, key: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if stale_keep_ms() == 0 || key == 0 {
+            return false;
+        }
+        let Some(at) = self.stale_at.get(index as usize) else {
+            return false;
+        };
+        if !view_at(key as u32, (key >> 32) as u32).as_ref().is_some_and(is_texture_view) {
+            return false;
+        }
+        if self.kept.get(index as usize).is_none_or(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_none()) {
+            return false;
+        }
+        self.quick_is(index, 0);
+        self.made.set(index, 0);
+        let tick = (crate::host::now_ms() / 100) as u32 + 1;
+        at.store(tick, Relaxed);
+        self.stale_line.lock().unwrap_or_else(|e| e.into_inner()).push_back((index, tick, key));
+        STALE_KEPT[0].fetch_add(1, Relaxed);
+        true
+    }
+
+    /// Kept stale slots nothing replaced within `VICTORY_STALE_KEEP_MAX_MS`
+    /// are made null and let go of their host texture.
+    fn stale_expire(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = (crate::host::now_ms() / 100) as u32 + 1;
+        let keep = (stale_expire_ms() / 100) as u32;
+        let due: Vec<(u32, u32, u64)> = {
+            let mut line = self.stale_line.lock().unwrap_or_else(|e| e.into_inner());
+            if line.is_empty() {
+                return;
+            }
+            let n = line.iter().take_while(|&&(_, tick, _)| now.saturating_sub(tick) >= keep).count();
+            line.drain(..n).collect()
+        };
+        for (index, tick, key) in due {
+            let Some(at) = self.stale_at.get(index as usize) else {
+                continue;
+            };
+            let _made = self.made.lock(index);
+            if at.load(Relaxed) != tick {
+                continue;
+            }
+            at.store(0, Relaxed);
+            if self.made.get(index) != Some(0) {
+                continue;
+            }
+            match view_at(key as u32, (key >> 32) as u32) {
+                Some(view) => null_for(&view, self.at(index)),
+                None => null_view(self.at(index)),
+            }
+            self.put(index);
+            self.clear_twin(index);
+            self.write_stride(index, 0);
+            self.keep(index, None);
+            STALE_KEPT[1].fetch_add(1, Relaxed);
+        }
+    }
+
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held. Under its lock ([`Made`]).
     fn unmake(&self, index: u32) {
+        if let Some(at) = self.stale_at.get(index as usize) {
+            at.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
             return;
@@ -2586,7 +2688,7 @@ impl HostHeap {
                 continue;
             }
             let _made = self.made.lock(slot);
-            if self.made.get(slot) == Some(key) {
+            if self.made.get(slot) == Some(key) && !self.stale_kept(slot, key) {
                 self.unmake(slot);
             }
         }
