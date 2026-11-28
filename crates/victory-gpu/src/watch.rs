@@ -709,6 +709,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             written?
         }
     };
+    #[cfg(feature = "diagnostics")]
+    note_streamed(first, last, &pages);
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
         let j = journal();
@@ -1205,6 +1207,49 @@ pub(crate) fn asks() -> [u64; 13] {
     std::array::from_fn(|i| ASKS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Diagnostics: blocks last written by a file read of the title's (the
+/// kernel's, DirectStorage's: [`writing`], [`kernel_writing`]) and not by
+/// a store of the title's since (a write fault on the guard clears it).
+/// Write-watched memory that is not guarded is not told apart: a store
+/// there after a read is not seen, so these are an upper bound.
+#[cfg(feature = "diagnostics")]
+static STREAMED: Bits = Bits::new();
+
+#[cfg(feature = "diagnostics")]
+fn streamed(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    for block in at / BLOCK..at.saturating_add(len).div_ceil(BLOCK) {
+        STREAMED.set(block);
+    }
+}
+
+/// Diagnostics: an asking of submissions over pages `[first, last)` that
+/// found `written` written ([`STREAMED`] says which were streamed data).
+#[cfg(feature = "diagnostics")]
+fn note_streamed(first: usize, last: usize, written: &[(usize, u16)]) {
+    use crate::copystat::{C, add};
+    let per_block = BLOCK / PAGE;
+    let mut streamed_pages = 0u64;
+    let mut page = first;
+    while page < last {
+        let block = page / per_block;
+        let next = ((block + 1) * per_block).min(last);
+        if STREAMED.any(block, block + 1) {
+            streamed_pages += (next - page) as u64;
+        }
+        page = next;
+    }
+    add(C::AskedKb, ((last - first) * (PAGE >> 10)) as u64);
+    add(C::AskedStreamedKb, streamed_pages * (PAGE >> 10) as u64);
+    add(C::FoundPages, written.len() as u64);
+    add(
+        C::FoundStreamedPages,
+        written.iter().filter(|&&(p, _)| STREAMED.any(p / per_block, p / per_block + 1)).count() as u64,
+    );
+}
+
 /// The guards' lock, the wait for it counted.
 fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
     #[cfg(feature = "diagnostics")]
@@ -1410,6 +1455,8 @@ impl Guards {
         }
         put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         self.opened.insert(block, std::time::Instant::now());
+        #[cfg(feature = "diagnostics")]
+        STREAMED.clear(block);
     }
 }
 
@@ -2038,6 +2085,8 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    streamed(at, len.min(1 << 30));
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -2065,6 +2114,8 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    #[cfg(feature = "diagnostics")]
+    streamed(at, len.min(1 << 30));
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -2148,6 +2199,8 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    streamed(at, len.min(1 << 30));
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {

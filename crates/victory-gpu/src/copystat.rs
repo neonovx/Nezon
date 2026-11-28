@@ -139,6 +139,14 @@ pub(crate) enum C {
     SyncsFull,
     SyncsCompute,
     SyncsSkipped,
+    /// What submissions asked about title memory (KiB of ranges answered by
+    /// the kernel or the guards) and the pages found written; of each, what
+    /// lay in blocks last written by a file read (the kernel, DirectStorage)
+    /// and not by a store of the title's since (`crate::watch::streamed`).
+    AskedKb,
+    AskedStreamedKb,
+    FoundPages,
+    FoundStreamedPages,
     /// (The number of counters; not one.)
     End,
 }
@@ -1374,6 +1382,14 @@ pub(crate) fn log(frames: f64) {
         c[C::SyncsFull as usize],
         c[C::SyncsCompute as usize],
         c[C::SyncsSkipped as usize],
+    );
+    tracing::info!(
+        "  title memory asked about by submissions, per frame: {:.0} MB, {:.0} MB of it in blocks only file reads \
+         wrote (streamed data); pages found written {:.0}, {:.0} of them in such blocks",
+        c[C::AskedKb as usize] / 1024.0,
+        c[C::AskedStreamedKb as usize] / 1024.0,
+        c[C::FoundPages as usize],
+        c[C::FoundStreamedPages as usize],
     );
     {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
