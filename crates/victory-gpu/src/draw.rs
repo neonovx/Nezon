@@ -2426,6 +2426,24 @@ impl State {
                 if run_pass && served && exact {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
                 }
+                #[cfg(feature = "diagnostics")]
+                {
+                    let [slots, due, ..] = HEAP_TEXTURES_QUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
+                    let target = self.targets.first().copied().unwrap_or(0);
+                    tracing::info!(
+                        frame,
+                        target = format_args!("{target:#x}"),
+                        size = ?crate::resource::texture_kind(target as This).map(|(w, h, _)| (w, h)),
+                        targets = self.targets.len(),
+                        pixel = p.stages.last().map_or("", |s| s.shader.hash.as_str()),
+                        run_pass,
+                        served,
+                        queued = slots,
+                        due,
+                        ms_left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed)),
+                        "bake draw"
+                    );
+                }
                 BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
                 return;
             }
