@@ -1706,6 +1706,12 @@ impl State {
             // copied back into title memory afterwards.
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
+            // One that writes memory no mark tells of (by address, or a view
+            // the marks do not reach): the copy-back stops leaving unmarked
+            // pieces out (`crate::marks::unmarked_writes`).
+            if t.host.unmarked_writes {
+                crate::marks::unmarked_writes();
+            }
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
                 // Only through a store by address: what it stores through

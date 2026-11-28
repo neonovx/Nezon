@@ -1148,6 +1148,19 @@ pub(super) fn with_split_groups<R>(n: u32, threads: [u32; 3], f: impl FnOnce() -
     r
 }
 
+thread_local! {
+    /// The lowering on this thread wrote memory no mark tells of
+    /// ([`super::shader::write_marks`]): by address, or through a view the
+    /// marks do not reach.
+    static UNMARKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the lowering on this thread since the last call wrote memory no
+/// mark tells of (`HostShader::unmarked_writes`), which it forgets.
+pub(super) fn take_unmarked() -> bool {
+    UNMARKED.replace(false)
+}
+
 /// The split [`with_split_groups`] sets: its `n` (1 without).
 pub(super) fn split_groups() -> u32 {
     SPLIT.get().map_or(1, |s| s.0)
@@ -3322,6 +3335,10 @@ impl<'a> Lower<'a> {
         self.end_guarded(noting, &[]);
         let c = self.cur;
         self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
+        // A store by address (the structure builder's): no mark tells of it.
+        if store && super::shader::write_marks() {
+            UNMARKED.set(true);
+        }
         let copy = if store {
             let closed = self.s.m.cmp(c, pred::SLT, number, zero);
             self.s.m.select(c, closed, zero, copy)
@@ -7929,7 +7946,16 @@ impl<'a> Lower<'a> {
         if !super::shader::write_marks() {
             return Ok(());
         }
+        // A write no mark tells of ([`take_unmarked`]); not one through a
+        // root view by address, whose copies the host fetches whole.
+        let by_root = self.root_address(src).is_some();
+        let unmarked = || {
+            if !by_root {
+                UNMARKED.set(true);
+            }
+        };
         let Source::Loaded { load, first } = src else {
+            unmarked();
             return Ok(());
         };
         let srv_slot = match self
@@ -7940,7 +7966,10 @@ impl<'a> Lower<'a> {
         {
             Some(RootType::ResourceHeap) => super::shader::SLOT_STRIDES,
             Some(RootType::Table) => super::shader::SLOT_TABLE_STRIDES,
-            _ => return Ok(()),
+            _ => {
+                unmarked();
+                return Ok(());
+            }
         };
         let c = self.cur;
         let slot = self.heap_index(*load, *first, false)?;
@@ -12496,8 +12525,9 @@ impl<'a> Lower<'a> {
                     },
                     (false, None) => Some(off),
                 };
-                if let Some(byte) = byte {
-                    self.mark_written(&src, byte, 4 * count, guard)?;
+                match byte {
+                    Some(byte) => self.mark_written(&src, byte, 4 * count, guard)?,
+                    None => UNMARKED.set(true),
                 }
             }
             return Ok(());

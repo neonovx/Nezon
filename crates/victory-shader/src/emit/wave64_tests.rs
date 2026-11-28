@@ -143,6 +143,7 @@ fn lowered_counted(
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         group_split: 1,
+        unmarked_writes: false,
     })
 }
 
@@ -274,6 +275,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     assert_eq!(lowered.wave_size, Some(64));
     let shader = HostShader {
         group_split: 1,
+        unmarked_writes: false,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,

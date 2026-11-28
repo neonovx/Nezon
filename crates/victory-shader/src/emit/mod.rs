@@ -389,6 +389,10 @@ pub struct HostShader {
     /// (in x): the host dispatches that many times the groups in x
     /// (`lower::with_split_groups`). 1: as the console's.
     pub group_split: u32,
+    /// Translated with written pieces marked (`write_marks`): the shader
+    /// also writes memory no mark tells of (by address, or through a view
+    /// the marks do not reach), so what it writes is not found by the marks.
+    pub unmarked_writes: bool,
 }
 
 impl HostShader {
@@ -630,6 +634,7 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    lower::take_unmarked();
     if PAIRS_HERE.get() && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
         match emit_paired(c, native, p, st) {
             Ok((shader, Some(32))) => return Ok(shader),
@@ -1188,6 +1193,7 @@ fn emit_program_plain(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         group_split: lower::split_groups(),
+        unmarked_writes: lower::take_unmarked(),
     };
     Ok((shader, wave_size))
 }
@@ -1971,6 +1977,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             group_split: 1,
+            unmarked_writes: false,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1984,6 +1991,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 group_split: 1,
+                unmarked_writes: false,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2585,6 +2593,7 @@ mod tests {
         };
         let cs = super::HostShader {
             group_split: 1,
+            unmarked_writes: false,
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -2748,6 +2757,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 group_split: 1,
+                unmarked_writes: false,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3156,6 +3166,7 @@ mod barycentric_tests {
         s.m.terminate(s.entry, Term::Ret);
         let vs = HostShader {
             group_split: 1,
+            unmarked_writes: false,
             stage: HwStage::Vs,
             dxil: s.finish(),
             user_data: Vec::new(),
