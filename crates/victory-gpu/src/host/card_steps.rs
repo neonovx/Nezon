@@ -806,6 +806,9 @@ impl Host {
         for op in &ops {
             if let To::Copy(to, dst) = &op.to {
                 to.gpu_writes(&own.list, *dst as u64, op.len as u64);
+                // A copy on the card, not a shader: no mark tells of it
+                // (`crate::marks`), so this host copy is always hashed.
+                crate::marks::root_writes(to.id());
                 copied.push((to.clone(), *dst, *dst + op.len));
             }
         }

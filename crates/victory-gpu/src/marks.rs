@@ -71,7 +71,8 @@ static ROOT_WRITTEN: std::sync::RwLock<Option<std::collections::HashSet<u64>>> =
 /// A root view by address may write copy `id`, from the list being recorded
 /// on.
 pub(crate) fn root_writes(id: u64) {
-    if skip().is_none() {
+    // (Kept for the checker too, which does not count those copies' pieces.)
+    if skip().is_none() && !check_on() {
         return;
     }
     if root_written(id) {
@@ -162,6 +163,11 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// host copy: its pieces should be marked.
 pub(crate) fn landed(copy: &crate::shadow::Shadow, from: u64, to: u64) {
     if to <= from {
+        return;
+    }
+    // A copy a root view by address or a copy on the card wrote: hashed
+    // whole whatever the marks say ([`root_writes`]), so not a miss.
+    if root_written(copy.id()) {
         return;
     }
     let (first, last) = (copy.gpu(from) >> 16, copy.gpu(to - 1) >> 16);
