@@ -4847,7 +4847,7 @@ impl Host {
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                     // The written pieces' marks, by which unmarked pieces are
                     // not hashed (`crate::marks::skip`).
-                    let marks = crate::marks::skip().and_then(|mode| Some((mode, crate::marks::buffer()?.1)));
+                    let marks = crate::marks::skipping().and_then(|mode| Some((mode, crate::marks::buffer()?.1)));
                     list.SetComputeRootUnorderedAccessView(4, marks.map_or(work.differs.0.GetGPUVirtualAddress(), |m| m.1));
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {

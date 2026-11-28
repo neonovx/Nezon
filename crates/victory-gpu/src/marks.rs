@@ -80,6 +80,26 @@ pub(crate) fn root_writes(id: u64) {
     ROOT_WRITTEN.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(id);
 }
 
+/// Set once a shader that writes in a way no mark tells of (memory by
+/// address, a structured view of unknown stride) has been bound: from then
+/// on every piece is hashed again ([unmarked_writes]).
+static UNMARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A pipeline whose shaders write in a way no mark tells of is bound in the
+/// list being recorded: [skip] stops for the rest of the run (said once).
+pub(crate) fn unmarked_writes() {
+    if skip().is_some() && !UNMARKED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("a shader writes in a way no mark tells of: every piece is hashed again (VICTORY_WRITE_MARKS_SKIP)");
+    }
+}
+
+/// Whether the compare may leave unmarked pieces out now ([skip],
+/// [unmarked_writes]).
+pub(crate) fn skipping() -> Option<u32> {
+    // (Verifying goes on: it loses nothing.)
+    skip().filter(|&mode| mode == 2 || !UNMARKED.load(Ordering::Relaxed))
+}
+
 /// Whether a root view by address has written copy `id` ([`root_writes`]).
 pub(crate) fn root_written(id: u64) -> bool {
     ROOT_WRITTEN.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(&id))
