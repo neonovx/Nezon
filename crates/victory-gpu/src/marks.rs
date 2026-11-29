@@ -94,6 +94,27 @@ pub(crate) fn unmarked_writes() {
     }
 }
 
+/// [`unmarked_writes`] for a pipeline with the shader `hash`; with the
+/// checker on (skip or not), each such shader is named once and counted in
+/// its line: its writes are misses by design, and while any binds the skip
+/// is off whatever the count says.
+pub(crate) fn unmarked_writer(hash: &str) {
+    unmarked_writes();
+    if !check_on() {
+        return;
+    }
+    FLAGGED_BINDS.fetch_add(1, Ordering::Relaxed);
+    let mut seen = FLAGGED.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.len() < 64 && seen.insert(hash.to_owned()) {
+        tracing::warn!(shader = hash, "a shader whose writes no mark tells of is bound (by address, or a view the marks do not reach)");
+    }
+}
+
+/// Shaders [`unmarked_writer`] named, and binds of such since the start.
+static FLAGGED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+static FLAGGED_BINDS: AtomicU64 = AtomicU64::new(0);
+
 /// Whether the compare may leave unmarked pieces out now ([skip],
 /// [unmarked_writes]).
 pub(crate) fn skipping() -> Option<u32> {
@@ -234,7 +255,10 @@ pub(crate) fn report() {
     tracing::info!(
         "written pieces, since the start: {looked} pieces landed with new bytes, {at_once} marked by then, \
          {later} marked by the next read-back, {never} never marked (writes no mark told of: root views by \
-         address, or a path the translator does not mark); {marked} of {MARK_BITS} bits set"
+         address, or a path the translator does not mark); {marked} of {MARK_BITS} bits set; {} binds of {} \
+         shaders the translator flagged as writing unmarked (their misses are by design; any bind keeps the skip off)",
+        FLAGGED_BINDS.load(Ordering::Relaxed),
+        FLAGGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |s| s.len())
     );
     static SAID: AtomicU64 = AtomicU64::new(0);
     for ((start, len), gpu) in unmarked {

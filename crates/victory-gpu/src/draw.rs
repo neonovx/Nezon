@@ -1710,7 +1710,7 @@ impl State {
             // the marks do not reach): the copy-back stops leaving unmarked
             // pieces out (`crate::marks::unmarked_writes`).
             if t.host.unmarked_writes {
-                crate::marks::unmarked_writes();
+                crate::marks::unmarked_writer(stage.shader.hash.as_str());
             }
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
