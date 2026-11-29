@@ -2503,6 +2503,11 @@ struct Guards {
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
+    /// Blocks in placeholders that are deferred (texture skip, deferred
+    /// aliases): their bytes are there through the section's own view, so
+    /// never absent, never guarded, copied every time; forgotten when the
+    /// runtime changes what the address shows.
+    deferred: Blocks,
     /// Blocks (first, past the last) the kernel writes now
     /// ([`kernel_writing`]), and blocks the runtime has unmapped in a change
     /// not yet done ([`title_memory_unmapping`]). Not in the sets above, and
@@ -2623,6 +2628,7 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     protected: Blocks::new(),
     clean: Blocks::new(),
     absent: Blocks::new(),
+    deferred: Blocks::new(),
     held: Blocks::new(),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
@@ -2989,7 +2995,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             if cover(&g, block, block + 1, None) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+        } else if !g.foreign.contains(&block) && !g.deferred.contains(block) && !g.left_alone(block) && !g.rests(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
             protect(&g, from, to);
@@ -3053,7 +3059,7 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
             if g.protected.contains(block) && !g.clean.contains(block) && cover(&g, block, block + 1, Some(&mut claims)) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+        } else if !g.foreign.contains(&block) && !g.deferred.contains(block) && !g.left_alone(block) && !g.rests(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
             protect_claimed(&g, from, to);
@@ -3327,6 +3333,15 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             uncommitted_until = uncommitted_end(block);
             #[cfg(feature = "diagnostics")]
             tally(9, 1);
+        }
+        // Deferred (texture skip, deferred aliases): a placeholder whose
+        // bytes are there all the same, through the section's own view. Not
+        // absent (copied as zeros and skipped from then on: the deferred
+        // aliases' buffers drew as wild geometry), but copied every time,
+        // through that view.
+        if block < uncommitted_until && crate::scarlett_skip::any_deferred(block * BLOCK, BLOCK) {
+            g.deferred.insert(block);
+            continue;
         }
         if block < uncommitted_until {
             g.absent.insert(block);
@@ -4014,6 +4029,10 @@ pub fn title_memory_freed(at: usize, len: usize) {
     for block in foreign {
         g.foreign.remove(&block);
     }
+    let deferred: Vec<usize> = g.deferred.range(first..end).collect();
+    for block in deferred {
+        g.deferred.remove(block);
+    }
     // (Memory that is still a view is not freed by that call, which fails:
     // it must not stay read-only.)
     open(&g, at, end * BLOCK);
@@ -4072,6 +4091,10 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
     for block in foreign {
         g.foreign.remove(&block);
+    }
+    let deferred: Vec<usize> = g.deferred.range(range.clone()).collect();
+    for block in deferred {
+        g.deferred.remove(block);
     }
     let aliased: Vec<usize> = g.aliased.range(range).collect();
     for block in aliased {
