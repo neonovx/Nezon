@@ -110,8 +110,11 @@ const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads,
 /// may do this way (each place read once, however many fills take it).
 const BETWEEN: u64 = 4 << 20;
 
-/// The most steps of a submission done this way.
-const MOST: usize = 12288;
+/// The most steps of a submission done this way (12,288 before 2026-11-29;
+/// the default since then (Neon's open-world save, 5 warm rounds each:
+/// median 46.9 -> 45.1 ms, mean 54.6 -> 52.0, p95 86 -> 79; the ~9.5 ms a frame
+/// wait for flights gone; `VICTORY_CARD_STEPS_MOST=12288`: as before).
+const MOST_DEFAULT: usize = 65536;
 
 /// [`BETWEEN`], or `VICTORY_CARD_STEPS_MB` (MB, unset: 4, as before).
 fn between_bytes() -> u64 {
@@ -121,7 +124,7 @@ fn between_bytes() -> u64 {
     })
 }
 
-/// [`MOST`], or `VICTORY_CARD_STEPS_MOST` (unset: 12,288, as before). On
+/// [`MOST_DEFAULT`], or `VICTORY_CARD_STEPS_MOST`. On
 /// Neon's open-world save one fill of upload memory (240 bytes a shader writes,
 /// read by the next submission's fills) was refused here every frame, "too many
 /// steps depend on it", and its submission waited ~9.5 ms a frame for the
@@ -129,7 +132,7 @@ fn between_bytes() -> u64 {
 fn most_steps() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("VICTORY_CARD_STEPS_MOST").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(MOST, |n| n.clamp(1, 1 << 20))
+        std::env::var("VICTORY_CARD_STEPS_MOST").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(MOST_DEFAULT, |n| n.clamp(1, 1 << 20))
     })
 }
 
