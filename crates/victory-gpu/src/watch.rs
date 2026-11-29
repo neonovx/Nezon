@@ -471,7 +471,9 @@ pub(crate) fn port_journal() -> bool {
     }
     // Read here: the switch of renderer port #7.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_JOURNAL").is_ok_and(|v| v.trim() == "1"))
+    // On by default since 2026-11-29 (open-world save, 6 order-swapped rounds with VICTORY_PORT_GUARD:
+    // median 49.3 -> 47.0 ms, p95 94 -> 84, won all 6); VICTORY_PORT_JOURNAL=0: off, as before.
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_JOURNAL").map_or(true, |v| v.trim() != "0"))
 }
 
 #[cfg(test)]
@@ -1672,7 +1674,9 @@ pub(crate) fn port_guard() -> bool {
     }
     // Read here: the switch of renderer port #6.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_GUARD").is_ok_and(|v| v.trim() == "1"))
+    // On by default since 2026-11-29: the open world waited ~75 ms a frame (all threads) on the guards' lock;
+    // with VICTORY_PORT_JOURNAL, 6 order-swapped rounds: median 49.3 -> 47.0 ms. VICTORY_PORT_GUARD=0: off.
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_GUARD").map_or(true, |v| v.trim() != "0"))
 }
 
 /// With renderer port #6: whether a submission's look at which refreshes
