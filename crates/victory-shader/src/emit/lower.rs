@@ -1155,6 +1155,16 @@ thread_local! {
     static UNMARKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The lowering on this thread writes memory no mark tells of, for `why`
+/// (said on stderr with `VICTORY_WRITE_MARKS_WHY=1`, for `victory translate`).
+fn note_unmarked(why: &str) {
+    UNMARKED.set(true);
+    static SAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SAY.get_or_init(|| std::env::var_os("VICTORY_WRITE_MARKS_WHY").is_some_and(|v| v == "1")) {
+        eprintln!("WRITE-MARKS unmarked: {why}");
+    }
+}
+
 /// Whether the lowering on this thread since the last call wrote memory no
 /// mark tells of (`HostShader::unmarked_writes`), which it forgets.
 pub(super) fn take_unmarked() -> bool {
@@ -3337,7 +3347,7 @@ impl<'a> Lower<'a> {
         self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
         // A store by address (the structure builder's): no mark tells of it.
         if store && super::shader::write_marks() {
-            UNMARKED.set(true);
+            note_unmarked("a store by address");
         }
         let copy = if store {
             let closed = self.s.m.cmp(c, pred::SLT, number, zero);
@@ -3359,6 +3369,88 @@ impl<'a> Lower<'a> {
 
     /// The title address in the root view `src` is built around, in a program
     /// with a spilled user-data table (`shader.rs` `USER_ROOT_ADDRESS`).
+    /// Where the strides table holds the words of the buffer view `src`
+    /// names: the root SRV it is bound at ([`super::shader::SLOT_STRIDES`]
+    /// for the heap, [`super::shader::SLOT_TABLE_STRIDES`] for a table) and
+    /// the view's heap slot (clamped to the table), computed here: for a
+    /// descriptor loaded from either, or chosen among such by control flow,
+    /// a condition or per lane, all of one kind. None for anything else.
+    fn slot_place(&mut self, src: &Source) -> Result<Option<(u8, V)>, Why> {
+        fn leaves<'s>(src: &'s Source, out: &mut Vec<&'s Source>) {
+            match src {
+                Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+                    args.iter().for_each(|a| leaves(a, out));
+                }
+                Source::LanePhi { args, .. } => args.iter().flatten().for_each(|a| leaves(a, out)),
+                other => out.push(other),
+            }
+        }
+        let mut found = Vec::new();
+        leaves(src, &mut found);
+        let mut kind = None;
+        for leaf in &found {
+            let Source::Loaded { load, .. } = leaf else {
+                return Ok(None);
+            };
+            let root = self.scalar.get(load).and_then(|a| self.x.native.layout.get(a.param)).map(|p| p.root);
+            let here = match root {
+                Some(RootType::ResourceHeap) => super::shader::SLOT_STRIDES,
+                Some(RootType::Table) => super::shader::SLOT_TABLE_STRIDES,
+                _ => return Ok(None),
+            };
+            if kind.is_some_and(|k| k != here) {
+                return Ok(None);
+            }
+            kind = Some(here);
+        }
+        let Some(kind) = kind else { return Ok(None) };
+        let slot = match src {
+            Source::Loaded { load, first } => self.heap_index(*load, *first, false)?,
+            Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
+            Source::Select { scc, args } => {
+                let [Source::Loaded { load: a, first: fa }, Source::Loaded { load: b, first: fb }] = args[..] else {
+                    return Ok(None);
+                };
+                let cond = match self.get(*scc)? {
+                    Val::Bit(x) => x,
+                    _ => return Ok(None),
+                };
+                let set = self.heap_index(a, fa, false)?;
+                let clear = self.heap_index(b, fb, false)?;
+                self.s.m.select(self.cur, cond, set, clear)
+            }
+            _ => self.lane_heap_index(src, false)?,
+        };
+        let c = self.cur;
+        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let i32t = self.s.t.i32;
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        self.s.m.tag(slot, Tag::Clamp);
+        Ok(Some((kind, slot)))
+    }
+
+    /// The strides word of the view at `slot` ([`Lower::slot_place`]).
+    fn place_word(&mut self, (srv_slot, slot): (u8, V)) -> V {
+        let c = self.cur;
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        let h = self.s.root_srv_handle(srv_slot);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let (mask, align) = (self.s.m.i8(1), self.s.m.i32(4));
+        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, byte, iu, mask, align]);
+        let f = self.s.m.extract(c, r, 0);
+        self.as_int(f)
+    }
+
+    /// Whether `src` is a view built from a root descriptor (a root SRV or
+    /// UAV the title sets by address): the host binds it as a root view and
+    /// fetches the copies it writes whole (`crate::marks::root_writes`), so
+    /// no mark is wanted for its writes.
+    fn root_view(&self, src: &Source) -> bool {
+        matches!(src, Source::Built { address, .. }
+            if self.x.native.layout.get(address.param).is_some_and(|p| p.root == RootType::Descriptor))
+    }
+
     fn root_address(&mut self, src: &Source) -> Option<(V, V)> {
         use super::shader::USER_ROOT_ADDRESS;
         let Source::Built { address, .. } = src else {
@@ -7948,35 +8040,18 @@ impl<'a> Lower<'a> {
         }
         // A write no mark tells of ([`take_unmarked`]); not one through a
         // root view by address, whose copies the host fetches whole.
-        let by_root = self.root_address(src).is_some();
-        let unmarked = || {
+        let by_root = self.root_address(src).is_some() || self.root_view(src);
+        let unmarked = |why: &str| {
             if !by_root {
-                UNMARKED.set(true);
+                note_unmarked(&format!("{why}: {src:?}"));
             }
         };
-        let Source::Loaded { load, first } = src else {
-            unmarked();
+        let Some((srv_slot, slot)) = self.slot_place(src)? else {
+            unmarked("a view the marks do not reach");
             return Ok(());
         };
-        let srv_slot = match self
-            .scalar
-            .get(load)
-            .and_then(|a| self.x.native.layout.get(a.param))
-            .map(|p| p.root)
-        {
-            Some(RootType::ResourceHeap) => super::shader::SLOT_STRIDES,
-            Some(RootType::Table) => super::shader::SLOT_TABLE_STRIDES,
-            _ => {
-                unmarked();
-                return Ok(());
-            }
-        };
         let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
-        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
         let i32t = self.s.t.i32;
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
-        self.s.m.tag(slot, Tag::Clamp);
         // The slot's piece (its host address >> 16) and its byte in it.
         let k3 = self.s.m.i32(3);
         let at = self.s.m.bin(c, Bin::Shl, slot, k3);
@@ -12533,7 +12608,7 @@ impl<'a> Lower<'a> {
             // in the view, a typed one's element by its stride word.
             if super::shader::write_marks() {
                 let byte = match (typed, index) {
-                    (true, Some(element)) => match self.slot_word(&src, true)? {
+                    (true, Some(element)) => match self.slot_place(&src)?.map(|place| self.place_word(place)) {
                         Some(word) => {
                             let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
                             let stride = self.s.m.bin(self.cur, Bin::And, word, bits);
@@ -12554,7 +12629,8 @@ impl<'a> Lower<'a> {
                 };
                 match byte {
                     Some(byte) => self.mark_written(&src, byte, 4 * count, guard)?,
-                    None => UNMARKED.set(true),
+                    None if self.root_view(&src) => {}
+                    None => note_unmarked(&format!("a typed store with no strides word: {src:?}")),
                 }
             }
             return Ok(());
