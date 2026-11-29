@@ -665,6 +665,7 @@ dependencies = [
  "memchr",
  "mimalloc",
  "victory-core",
+ "victory-formats",
  "victory-game",
  "victory-hle",
  "victory-loader",
