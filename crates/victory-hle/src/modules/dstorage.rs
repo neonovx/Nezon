@@ -1387,12 +1387,13 @@ mod scarlett_observe {
     static REQUESTS: AtomicU64 = AtomicU64::new(0);
     static BYTES: AtomicU64 = AtomicU64::new(0);
 
-    pub(super) fn note(request: &Request) {
-        if !*ON.get_or_init(|| std::env::var_os("SCARLETT_AOT_TEXTURES").is_some_and(|v| v == "1")) {
-            return;
+    /// The pack path of a `.ttpf` read, when the overlay is on at all.
+    pub(super) fn note(request: &Request) -> Option<String> {
+        if !*ON.get_or_init(|| std::env::var("SCARLETT_AOT_TEXTURES").is_ok_and(|v| matches!(v.trim(), "1" | "2" | "3"))) {
+            return None;
         }
         if request.options & MEMORY_SOURCE != 0 {
-            return;
+            return None;
         }
         let path = WALLS_FILES
             .lock()
@@ -1401,7 +1402,7 @@ mod scarlett_observe {
             .rev()
             .find(|(f, _)| *f == request.source as usize)
             .map(|(_, p)| p.clone());
-        let Some(path) = path.filter(|p| p.to_ascii_lowercase().ends_with(".ttpf")) else { return };
+        let path = path.filter(|p| p.to_ascii_lowercase().ends_with(".ttpf"))?;
         let n = REQUESTS.fetch_add(1, Ordering::Relaxed) + 1;
         let bytes = BYTES.fetch_add(u64::from(request.destination_size), Ordering::Relaxed) + u64::from(request.destination_size);
         tracing::debug!(path, offset = request.offset, source_size = request.source_size, destination_size = request.destination_size,
@@ -1409,11 +1410,29 @@ mod scarlett_observe {
         if n == 1 || n.is_multiple_of(10_000) {
             tracing::info!(requests = n, mib = bytes >> 20, "scarlett aot textures (observe): texture-pack chunk reads so far");
         }
+        Some(path)
+    }
+
+    /// The request's bytes are in place: tell the overlay where the title
+    /// sees them (modes 2 and 3; it ignores the call otherwise).
+    pub(super) fn landed(request: &Request, path: &str) {
+        if victory_gpu::scarlett_tex::mode() < 2 {
+            return;
+        }
+        let len = request.destination_size as usize;
+        let pieces = if request.options & PAGE_DESTINATION == 0 {
+            vec![(0, request.destination as usize, len)]
+        } else {
+            let offset = (request.page_offset & 0xffff) as usize;
+            let pages = read_list(request.destination.cast(), offset, len);
+            super::super::xmem::shown_pieces(&pages, offset, len)
+        };
+        victory_gpu::scarlett_tex::landed(path, request.offset, &pieces);
     }
 }
 
 fn execute(request: &Request) -> Result<(), HRESULT> {
-    scarlett_observe::note(request);
+    let ttpf = scarlett_observe::note(request);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1468,6 +1487,9 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         size,
         "dstorage: request done"
     );
+    if let Some(path) = ttpf {
+        scarlett_observe::landed(request, &path);
+    }
     Ok(())
 }
 

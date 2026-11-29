@@ -906,6 +906,7 @@ extern "system" fn present(
     // GameBuild Step 1 (SCARLETT_MEM_STATS=1): before the early return of the
     // submit-behind path below, which every frame takes when it is on.
     crate::scarlett_mem::frame();
+    crate::scarlett_tex::tick();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     // Submissions sent to the card and not waited for are settled first,

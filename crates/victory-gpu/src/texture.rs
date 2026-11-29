@@ -1517,6 +1517,34 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+        // GameBuild overlay (SCARLETT_AOT_TEXTURES=2 verify, 3 use): the
+        // pack texture that starts at this memory, detiled offline. Mode 3
+        // takes its levels only when the smallest one matches what the
+        // title's memory holds now.
+        let shard = if crate::scarlett_tex::wants_staging() {
+            crate::scarlett_tex::probe(self.memory as usize);
+            if crate::scarlett_tex::mode() >= 2 { crate::scarlett_tex::shard_chain(self.memory as usize, &self.layout.desc) } else { None }
+        } else {
+            None
+        };
+        let desc = self.layout.desc;
+        let mut from_shard = false;
+        if let Some(chain) = &shard
+            && crate::scarlett_tex::mode() >= 3
+        {
+            // The smallest level held, detiled from title memory, against the shard's.
+            let last = desc.mips - 1;
+            let (at, row, rows, len) = crate::scarlett_tex::level_range(&desc, last);
+            let mut probe = vec![0u8; len];
+            let ok = self.layout.detile(tiled, last, 0, &mut probe, row, len).is_ok()
+                && chain.get(at..at + len) == Some(&probe[..]);
+            let _ = rows;
+            from_shard = ok;
+            if !ok {
+                crate::scarlett_tex::verified(false);
+            }
+        }
+        let mut differs = false;
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
@@ -1535,12 +1563,38 @@ impl Staging {
                 linear.fill(0);
                 continue;
             }
+            if from_shard && slice == 0
+                && let Some(chain) = &shard
+            {
+                let (at, row, n, _) = crate::scarlett_tex::level_range(&desc, mip);
+                if row <= pitch && n <= rows as usize && chain.len() >= at + row * n {
+                    for y in 0..n {
+                        linear[y * pitch..y * pitch + row].copy_from_slice(&chain[at + y * row..at + (y + 1) * row]);
+                    }
+                    continue;
+                }
+            }
             if let Err(e) =
                 self.layout
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return;
+            }
+            if !from_shard && slice == 0
+                && let Some(chain) = &shard
+            {
+                let (at, row, n, _) = crate::scarlett_tex::level_range(&desc, mip);
+                if row <= pitch && n <= rows as usize && chain.len() >= at + row * n {
+                    differs |= (0..n).any(|y| linear[y * pitch..y * pitch + row] != chain[at + y * row..at + (y + 1) * row]);
+                }
+            }
+        }
+        if shard.is_some() {
+            if from_shard {
+                crate::scarlett_tex::used();
+            } else if crate::scarlett_tex::mode() == 2 {
+                crate::scarlett_tex::verified(!differs);
             }
         }
     }

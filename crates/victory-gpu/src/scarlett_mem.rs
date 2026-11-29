@@ -177,6 +177,11 @@ pub fn fault(at: usize, pc: usize) {
     }
 }
 
+/// Whether `pc` is in the title's image.
+pub(crate) fn in_title_pc(pc: usize) -> bool {
+    in_title(pc)
+}
+
 #[cfg(windows)]
 fn in_title(pc: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;

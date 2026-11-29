@@ -1010,6 +1010,33 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
     runs
 }
 
+/// GameBuild overlay: like [`shown_at`], but one piece per title view of
+/// each page, with the piece's byte offset in `[offset, offset + len)`, so
+/// bytes of the request can be found at their title addresses.
+pub(crate) fn shown_pieces(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize, usize)> {
+    let Some(end) = offset.checked_add(len) else {
+        return Vec::new();
+    };
+    let first = offset / PAGE;
+    let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
+        return Vec::new();
+    };
+    let slices: Vec<Option<Slice>> = {
+        let table = page_table();
+        touched.iter().map(|page| table.pages.get(page).cloned()).collect()
+    };
+    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for (i, slice) in slices.iter().enumerate() {
+        let Some(slice) = slice else { continue };
+        let lo = if i == 0 { offset % PAGE } else { 0 };
+        let hi = (end - (first + i) * PAGE).min(PAGE);
+        let at = (first + i) * PAGE + lo - offset;
+        out.extend(shown.at(slice).into_iter().map(|(va, _)| (at, va + lo, hi - lo)));
+    }
+    out
+}
+
 /// DirectStorage has put bytes `[offset, offset + len)` of `pages` into
 /// memory, through a view of our own: the GPU side is told where the title
 /// sees them, so that what it copied there before they arrived (a texture
