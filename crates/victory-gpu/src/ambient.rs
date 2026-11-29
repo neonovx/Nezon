@@ -74,6 +74,13 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Gives see-through surfaces (glass, windows, eyes, glasses) the sky
+    /// probe's reflection when rays find nothing
+    /// (`CS_DeferredFallbacksAlpha_SkyProbe`): indoors, the bright sky in every
+    /// window and pair of glasses. Held to a share of the light around as
+    /// [`Role::Reflect`] is (`VICTORY_AMBIENT_REFLECT_GLASS=1`; after
+    /// coastingVI's `Role::ReflectedAlpha`).
+    ReflectGlass,
 }
 
 /// The program's part in this, by its name in the container.
@@ -87,6 +94,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Air)
     } else if has(b"CS_UpdateHistory") {
         Some(Role::Reflect)
+    } else if has(b"CS_DeferredFallbacksAlpha_SkyProbe") && reflect_glass() {
+        Some(Role::ReflectGlass)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -114,6 +123,16 @@ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 pub(crate) const AIR: (u8, u32) = (1, 32);
 /// Where `CS_UpdateHistory` writes glossy reflections (R9G9B9E5 as R32_UINT).
 pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
+/// Where `CS_DeferredFallbacksAlpha_SkyProbe` writes see-through surfaces'
+/// reflections (a float image; coastingVI's slot).
+pub(crate) const REFLECTIONS_GLASS: (u8, u32) = (1, 48);
+
+/// `VICTORY_AMBIENT_REFLECT_GLASS=1` (off by default): [`Role::ReflectGlass`].
+/// Uses the cap of `VICTORY_AMBIENT_REFLECT` (0.5 when that is unset).
+pub(crate) fn reflect_glass() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_REFLECT_GLASS").is_some_and(|v| v == "1"))
+}
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
@@ -564,6 +583,33 @@ void hold_reflections(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef REFLECT_GLASS
+// See-through surfaces' sky-probe reflections (`Role::ReflectGlass`), a float
+// image: held to a share of the local and room ambient light, as
+// `hold_reflections` holds the opaque ones.
+RWTexture2D<float3> glass : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void hold_glass(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    int2 p = int2(at.xy);
+    float3 around;
+    if (constant > 0.0) {
+        around = float3(1.0, 0.98, 0.94) * constant;
+    } else {
+        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(width, height) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+        uint at0 = (q.y * PX + q.x) * 3;
+        float3 local_l = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        around = lerp(local_l, cells[CELLS].rgb, 0.25) * level;
+    }
+    float3 seen_there = glass[p];
+    seen_there = any((asuint(seen_there) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(seen_there, 0.0);
+    float cap = max(dot(around, LUMA) * reflect_cap, 1e-6);
+    float has = dot(seen_there, LUMA);
+    glass[p] = has > cap ? seen_there * (cap / has) : seen_there;
+}
+#endif
+
 #ifdef RAISE
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
@@ -668,6 +714,8 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    /// Only with `VICTORY_AMBIENT_REFLECT_GLASS=1`; one that does not build leaves the rest.
+    reflect_glass: Option<ID3D12PipelineState>,
     specular: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
@@ -701,6 +749,13 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("hold_reflections"))?;
+    let reflect_glass = if reflect_glass() {
+        pipeline("REFLECT_GLASS", s!("hold_glass"))
+            .inspect_err(|e| tracing::warn!(%e, "the glass reflections' hold did not build (VICTORY_AMBIENT_REFLECT_GLASS)"))
+            .ok()
+    } else {
+        None
+    };
     let specular = pipeline("SPECULAR", s!("reflect_light"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
@@ -712,6 +767,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        reflect_glass,
         specular,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
@@ -847,8 +903,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
+    if role == Role::ReflectGlass && pass.reflect_glass.is_none() {
+        return false;
+    }
     // With rays for reflections (`VICTORY_RT_PARTIAL`), what they found stays.
-    if matches!(role, Role::Miss | Role::Reflect) && crate::pipeline::builder_runs() {
+    if matches!(role, Role::Miss | Role::Reflect | Role::ReflectGlass) && crate::pipeline::builder_runs() {
         return false;
     }
     // The share of the estimate, and the constant (for reflections: the
@@ -876,6 +935,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Reflect && reflect_cap == 0.0 {
         return false;
     }
+    // (glass: the same cap, 0.5 when `VICTORY_AMBIENT_REFLECT` leaves it at 0)
+    let reflect_cap = if role == Role::ReflectGlass && reflect_cap == 0.0 { 0.5 } else { reflect_cap };
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -926,6 +987,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Reflect => run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
+            Role::ReflectGlass => match &pass.reflect_glass {
+                Some(pso) => run(pso, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
+                None => {}
+            },
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);

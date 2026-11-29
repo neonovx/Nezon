@@ -3287,7 +3287,7 @@ impl State {
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
         use crate::ambient::{
-            AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, REFLECTIONS, Role, Views,
+            AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, REFLECTIONS, REFLECTIONS_GLASS, Role, Views,
         };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
@@ -3358,6 +3358,7 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Reflect => REFLECTIONS,
+            Role::ReflectGlass => REFLECTIONS_GLASS,
             Role::Miss => MISS_LIGHT,
         };
         // Reject stencil-plane SRVs so Resolve/Miss never read stencil as depth
@@ -3499,12 +3500,14 @@ impl State {
                 }
                 (Some(handle), [seen.Width as u32, seen.Height])
             }
-            Role::Radiance | Role::Air | Role::Reflect => (None, [of.Width as u32, of.Height]),
+            Role::Radiance | Role::Air | Role::Reflect | Role::ReflectGlass => (None, [of.Width as u32, of.Height]),
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if matches!(role, Role::Resolve | Role::Reflect) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || volume != (role == Role::Air) {
+        // (glass: R11G11B10_FLOAT or R16G16B16A16_FLOAT, either a float image)
+        let format_ok = of.Format.0 == format || role == Role::ReflectGlass && of.Format.0 == 10;
+        if !format_ok || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             if role == Role::Miss {
                 crate::ambient::note_miss(MissNote::NotReady);
