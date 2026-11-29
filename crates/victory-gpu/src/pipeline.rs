@@ -206,11 +206,14 @@ impl Shader {
 /// output any of their pixel shaders reads: 66-68 scalars a vertex, 33-34 KiB
 /// at 128 vertices. Offline, each of the 116 pairs of the title's 71 such
 /// shaders validates made this way (GameBuild `scarlett-shaders --mesh-pairs`).
-/// `VICTORY_MESH_TRIM=0`: not made.
+/// Off by default (`VICTORY_MESH_TRIM=1`: made): on the 4090 the made pairs
+/// were refused at pipeline creation (E_INVALIDARG, draws dropped: peds
+/// without skin, the police save 2026-11-29) though each validates and their
+/// signatures link; the oversized shaders as they are draw, as before.
 #[cfg(windows)]
 pub(crate) fn mesh_for(ms: &Shader, ps: Option<&Shader>) -> Option<Arc<(Vec<u8>, Vec<u8>)>> {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_MESH_TRIM").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_MESH_TRIM").is_some_and(|v| v == "1")) {
         return None;
     }
     static OVER: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
