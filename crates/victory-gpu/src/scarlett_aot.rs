@@ -88,7 +88,12 @@ pub(crate) fn lookup(container: &[u8]) -> Option<HostShader> {
             let o = pack.offsets[i] as usize;
             let shader = pack.map.get(o..o + pack.sizes[i] as usize).and_then(crate::shader_cache::decode_entry);
             if shader.is_some() {
-                HITS.fetch_add(1, Ordering::Relaxed);
+                let n = HITS.fetch_add(1, Ordering::Relaxed) + 1;
+                // The caller logs "shader translated" for every shader it
+                // gets, from the pack or not; these lines count the pack's.
+                if n == 1 || n == 100 || n.is_multiple_of(1000) {
+                    tracing::info!(hits = n, misses = MISSES.load(Ordering::Relaxed), "scarlett aot: shaders served from the pack (not translated)");
+                }
             }
             shader
         }
