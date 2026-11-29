@@ -40,12 +40,12 @@ function Get-FramegenState($cfg) {
     $exe = Resolve-RepoPath $fg.exe
     $sl  = Join-Path ([string]$fg.streamline_dir) "sl.interposer.dll"
     if (-not $exe -or -not (Test-Path $exe)) {
-        return @{ ok = $false; why = "Not available yet: the main Nezon build has no DLSS/Streamline code. It exists in VIctory-NVIDIA-main's source and needs porting and building first." }
+        return @{ ok = $false; why = "Not available: no DLSS build at '$($fg.exe)'. DLSS lives on branch dlss-framegen (F:\ProjectModding\Nezon-dlss); build it with cargo build --release -p victory --features mimalloc." }
     }
     if (-not (Test-Path $sl)) {
         return @{ ok = $false; why = "Streamline SDK not found at $($fg.streamline_dir) (needs sl.interposer.dll and the DLSS-G DLLs)." }
     }
-    return @{ ok = $true; why = "DLSS Frame Generation (2x) with DLSS Quality. RTX 40+, HAGS on, SDR only."; exe = $exe }
+    return @{ ok = $true; why = "DLSS Frame Generation (2x) with DLSS Quality, 1440p output. Uses the DLSS build ($exe). New and untested in the game: save the log after."; exe = $exe }
 }
 
 function Test-GameBusy {
