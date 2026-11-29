@@ -11742,6 +11742,14 @@ impl<'a> Lower<'a> {
                     return Err("an image result");
                 };
                 let f32t = self.s.t.f32;
+                // Coordinates past the texture's spatial ones (an array's
+                // slice) are undefined to the query (the validator: "out of
+                // bound coord must be undef").
+                for (k, slot) in cs.iter_mut().enumerate().take(3) {
+                    if k >= spatial {
+                        *slot = fu;
+                    }
+                }
                 for (k, ch) in (0..2u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
                     let clamped = self.s.m.bool(ch == 0);
                     let lod = self.s.op(
