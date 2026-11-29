@@ -50,6 +50,9 @@ try {
     foreach ($v in "VICTORY_CAPTURE", "VICTORY_CAPTURE_FRAMES", "VICTORY_DUMP_TARGETS", "VICTORY_NGFX_HEAVY_MS") { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
     $env:VICTORY_SHADER_LOOP_LIMIT = "128"; $env:VICTORY_PIPELINE_WAIT_MS = "2000"
     $env:VICTORY_REPORT_SECONDS = "1"
+    # The card's own timestamps around each submission (two tiny lists each):
+    # its working time per frame, in the summary. -Env VICTORY_CARD_SPANS=0 leaves them out.
+    $env:VICTORY_CARD_SPANS = "1"
     $env:VICTORY_KEYS = $Keys
     $env:VICTORY_CACHE_DIR = "$base\cache"; $env:VICTORY_DATA_DIR = $(if ($Data) { $Data } else { "$base\data" })
     if ($Preset -eq "coolfox") {

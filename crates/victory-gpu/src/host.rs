@@ -9244,6 +9244,14 @@ struct Meter {
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    /// Per frame, for the frame-times line ([`Meter::frame_time`]): the last
+    /// present, each frame's ms since the line before, and the parts' counters
+    /// as they stood at the last present (preparing, GPU wait, copy-back, µs).
+    presented: Option<std::time::Instant>,
+    times: Vec<f32>,
+    parts_then: [u64; 3],
+    /// The longest frame since the last line, and its parts (ms).
+    longest: (f32, [f32; 3]),
 }
 
 /// How often the frame report is logged: `VICTORY_REPORT_SECONDS`, 5 unless
@@ -9279,7 +9287,56 @@ impl Meter {
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
+            presented: None,
+            times: Vec::new(),
+            parts_then: [0; 3],
+            longest: (0.0, [0.0; 3]),
         }
+    }
+
+    /// One frame's time, from the present before to this one, and what of it
+    /// went to preparing, waiting for the GPU and copying back (as the
+    /// frame-rate line's counters grew meanwhile): for the frame-times line,
+    /// which the per-second averages hide a single long frame in.
+    fn frame_time(&mut self) {
+        let now = std::time::Instant::now();
+        let parts = [
+            SUBMISSION_US[0].load(Ordering::Relaxed),
+            SUBMISSION_US[1].load(Ordering::Relaxed),
+            COPY_BACK[0].load(Ordering::Relaxed),
+        ];
+        let grew = [0, 1, 2].map(|i| parts[i].saturating_sub(self.parts_then[i]) as f32 / 1000.0);
+        self.parts_then = parts;
+        if let Some(then) = self.presented.replace(now) {
+            let ms = (now - then).as_secs_f32() * 1000.0;
+            self.times.push(ms);
+            if ms > self.longest.0 {
+                self.longest = (ms, grew);
+            }
+        }
+    }
+
+    /// The frame-times line: every frame's ms since the last line, the longest
+    /// and its parts, and how many took longer than 33.3 and 50 ms.
+    fn frame_times_line(&mut self) {
+        if self.times.is_empty() {
+            return;
+        }
+        let over = |limit: f32| self.times.iter().filter(|&&t| t > limit).count();
+        let list: Vec<String> = self.times.iter().map(|t| format!("{t:.1}")).collect();
+        let (ms, [prep, gpu, back]) = self.longest;
+        tracing::info!(
+            "frame times: longest {ms:.1} ms (prep {prep:.1}, GPU wait {gpu:.1}, copy-back {back:.1}); {} over 33.3 ms, {} over \
+             50 ms, of {}; ms: {}",
+            over(33.3),
+            over(50.0),
+            self.times.len(),
+            list.join(" ")
+        );
+        self.times.clear();
+        self.longest = (0.0, [0.0; 3]);
+        // The counters are taken by the frame-rate line next.
+        self.parts_then = [0; 3];
     }
 
     /// Whether the next frame counted makes the frame-rate line.
@@ -9300,10 +9357,12 @@ impl Meter {
         {
             self.copy_stats_frames += 1;
         }
+        self.frame_time();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        self.frame_times_line();
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();

@@ -17,6 +17,11 @@ ANSI = re.compile(r'\x1b\[[0-9;]*m')
 TS = re.compile(r'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+)Z')
 FPS = re.compile(r'([0-9.]+) fps, ([0-9.]+) ms/frame \(([0-9.]+) preparing: copies ([0-9.]+) ms ([0-9.]+) MB, '
                  r'textures ([0-9.]+) ms[^;]*; ([0-9.]+) on the GPU; ([0-9.]+) copying back ([0-9.]+) MB\), ([0-9.]+) draws/frame')
+# Every frame's ms (VICTORY_REPORT_SECONDS=1 lines from crate::host Meter::frame_times_line).
+TIMES = re.compile(r'frame times: longest ([0-9.]+) ms \(prep ([0-9.]+), GPU wait ([0-9.]+), copy-back ([0-9.]+)\);.* ms: ([0-9. ]+)')
+# The card's own timestamps around submissions (VICTORY_CARD_SPANS=1, crate::host::spans).
+CARD = re.compile(r"the card's own stamps per frame: ([0-9.]+) submissions, working ([0-9.]+) ms, "
+                  r"idle between them ([0-9.]+) ms, the longest ([0-9.]+) ms")
 FIELDS = ['when', 'label', 'commit', 'env', 'samples', 'fps', 'ms', 'prep', 'upload_mb', 'gpu_wait', 'back',
           'other', 'p90_ms', 'draws', 'seconds', 'note']
 
@@ -39,6 +44,7 @@ def main():
     o = a.parse_args()
 
     heavy, rows, note = None, [], ''
+    frames, longest, card = [], [], []
     with open(o.log, encoding='utf-8', errors='replace') as f:
         for raw in f:
             line = ANSI.sub('', raw)
@@ -47,6 +53,15 @@ def main():
                 heavy = t
             elif 'device removed' in line:
                 note = 'DEVICE REMOVED'
+            elif heavy and t and "the card's own stamps per frame" in line:
+                d = (t - heavy).total_seconds()
+                if o.warm <= d <= o.warm + o.window and (m := CARD.search(line)):
+                    card.append(tuple(float(x) for x in m.groups()))
+            elif heavy and t and 'frame times: ' in line:
+                d = (t - heavy).total_seconds()
+                if o.warm <= d <= o.warm + o.window and (m := TIMES.search(line)):
+                    frames += [float(x) for x in m.group(5).split()]
+                    longest.append(tuple(float(x) for x in m.groups()[:4]) + (round(d),))
             elif heavy and t and ' fps, ' in line:
                 d = (t - heavy).total_seconds()
                 if o.warm <= d <= o.warm + o.window and (m := FPS.search(line)):
@@ -75,6 +90,18 @@ def main():
     print(f"{res['label']}: {res['fps']} fps, {res['ms']} ms a frame (p90 {res['p90_ms']}, {res['samples']} samples) = "
           f"prep {res['prep']} ({res['upload_mb']} MB up) + GPU wait {res['gpu_wait']} + copy-back {res['back']} "
           f"+ other {res['other']}; {res['draws']} draws; run {res['seconds']} s {note}")
+    if frames:
+        s = sorted(frames)
+        pct = lambda p: s[min(len(s) - 1, int(len(s) * p))]
+        worst = sorted(longest, reverse=True)[:5]
+        print(f"  frames: {len(s)}, median {pct(0.5):.1f} ms, p99 {pct(0.99):.1f}, longest {s[-1]:.1f}; "
+              f"{sum(x > 33.3 for x in s) / len(s) * 100:.1f}% over 33.3 ms, {sum(x > 50 for x in s) / len(s) * 100:.1f}% over 50")
+        print('  longest frames (ms: prep / GPU wait / copy-back, at s): ' +
+              ', '.join(f'{w[0]:.0f}: {w[1]:.0f}/{w[2]:.0f}/{w[3]:.0f} @{w[4]}' for w in worst))
+    if card:
+        cm = lambda i: statistics.median(c[i] for c in card)
+        print(f"  GPU (its own clock): working {cm(1):.1f} ms a frame in {cm(0):.0f} submissions, idle between them "
+              f"{cm(2):.1f} ms; longest submission {max(c[3] for c in card):.1f} ms")
     if best:
         d = res['ms'] - float(best['ms'])
         print(f"  best so far: {best['label']} ({best['commit']} {best['env']}) {best['ms']} ms: "
