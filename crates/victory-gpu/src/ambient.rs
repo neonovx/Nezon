@@ -391,6 +391,23 @@ fn sky() -> f32 {
     })
 }
 
+/// How much of the title's own resolved light is kept where the screen
+/// estimate is dark, as a share of the sky's slow mean
+/// (`VICTORY_AMBIENT_KEEP_SKY`, 0 unset: none). The keep holds the title's
+/// light to `most` times the estimate, and in a scene all in shade with no
+/// sky on screen (the cafe cutscene's overcast street: the police car, the
+/// building) that estimate is dark itself, so the scene read as night.
+fn keep_sky() -> f32 {
+    static KEEP: OnceLock<f32> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_KEEP_SKY")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -407,7 +424,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -417,7 +434,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float reflect_cap;
-    float once; float sky;
+    float once; float sky; float keep_sky;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -746,6 +763,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
+    // (`VICTORY_AMBIENT_KEEP_SKY`) Where the estimate is dark because the
+    // whole picture is in shade (a street under an overcast sky, no sky on
+    // screen), the title's own sky light is kept up to that share of the
+    // sky's slow mean, by how open the surface is and how much it faces up.
+    if (keep_sky > 0.0) top = max(top, dot(cells[SKY].rgb, LUMA) * keep_sky * open * saturate(0.5 + 0.5 * n.y));
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 now = max(was, found);
@@ -1015,7 +1037,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 14];
+    let mut words = [0u32; 15];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -1029,6 +1051,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[11] = if role == Role::Miss { sky_most } else { reflect_cap }.to_bits();
     words[12] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[13] = sky().to_bits();
+    words[14] = keep_sky().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1036,7 +1059,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 14, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
         if let Some(depth) = views.depth {
             l.SetComputeRootDescriptorTable(1, depth);
         }
