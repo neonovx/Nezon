@@ -19,8 +19,12 @@ blake3.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
+# The global allocator with `--features mimalloc` (release builds without diagnostics).
+mimalloc = { version = "0.1", optional = true, default-features = false }
 
 [features]
+# mimalloc in place of the system heap (the open world's submit thread spends ~16% in the heap and VirtualAlloc). Not with diagnostics, which counts blocks with its own allocator.
+mimalloc = ["dep:mimalloc"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

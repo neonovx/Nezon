@@ -13,6 +13,12 @@ mod translate;
 #[cfg(windows)]
 mod warm;
 
+// `--features mimalloc`: mimalloc in place of the system heap. (Diagnostics
+// builds count blocks with their own allocator, `victory_gpu::copystat`.)
+#[cfg(all(feature = "mimalloc", not(feature = "diagnostics")))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::path::PathBuf;
 
 use anyhow::Result;
