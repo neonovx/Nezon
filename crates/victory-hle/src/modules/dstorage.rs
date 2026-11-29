@@ -1374,7 +1374,46 @@ extern "system" fn close(this: QueueRef) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
+/// GameBuild Phase 4b bridge, observe only (`SCARLETT_AOT_TEXTURES=1`; off
+/// by default): counts the title's reads of `.ttpf` texture packs, the
+/// requests the offline texture shards stand in for (one request per pack
+/// chunk: file + offset name the chunk, hence its pages and textures). It
+/// changes nothing: every request still runs below. Routing hits to the
+/// shards is the next step, after this is checked against a real run.
+mod scarlett_observe {
+    use super::*;
+
+    static ON: OnceLock<bool> = OnceLock::new();
+    static REQUESTS: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn note(request: &Request) {
+        if !*ON.get_or_init(|| std::env::var_os("SCARLETT_AOT_TEXTURES").is_some_and(|v| v == "1")) {
+            return;
+        }
+        if request.options & MEMORY_SOURCE != 0 {
+            return;
+        }
+        let path = WALLS_FILES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .find(|(f, _)| *f == request.source as usize)
+            .map(|(_, p)| p.clone());
+        let Some(path) = path.filter(|p| p.to_ascii_lowercase().ends_with(".ttpf")) else { return };
+        let n = REQUESTS.fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = BYTES.fetch_add(u64::from(request.destination_size), Ordering::Relaxed) + u64::from(request.destination_size);
+        tracing::debug!(path, offset = request.offset, source_size = request.source_size, destination_size = request.destination_size,
+            options = format_args!("{:#x}", request.options), "scarlett aot textures (observe): pack chunk read");
+        if n == 1 || n.is_multiple_of(10_000) {
+            tracing::info!(requests = n, mib = bytes >> 20, "scarlett aot textures (observe): texture-pack chunk reads so far");
+        }
+    }
+}
+
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    scarlett_observe::note(request);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(

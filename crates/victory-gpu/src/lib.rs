@@ -53,6 +53,7 @@ pub mod pipeline;
 mod picked;
 #[cfg(windows)]
 mod pool;
+mod scarlett_aot;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]

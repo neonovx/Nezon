@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
+# GameBuild Phase 4a bridge (scarlett_aot.rs): the offline shader pack, mapped.
+memmap2 = "0.9"
 zlib-rs.workspace = true
 tracing.workspace = true
 anyhow.workspace = true

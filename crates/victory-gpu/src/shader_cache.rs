@@ -122,14 +122,17 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    // GameBuild Phase 4a: the offline pack first (SCARLETT_AOT_SHADERS=1; off by default).
+    let packed = crate::scarlett_aot::lookup(container);
     let translate = |c: &[u8]| {
         // (the programs the paired Wave64 form is for, by hash: `wave_pairs_only`)
         let pairs = victory_shader::emit::wave_pairs_only(&blake3::hash(c).to_hex()[..16]);
         victory_shader::emit::with_wave_pairs(pairs, || victory_shader::emit::translate(c)).map_err(|e| e.to_string())
     };
-    let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
-        None => translate(container),
+    let shader = match (packed, CACHE.get()) {
+        (Some(shader), _) => Ok(shader),
+        (None, Some(cache)) => cached(cache, &build(), container, translate),
+        (None, None) => translate(container),
     }?;
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
@@ -285,6 +288,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
     word(&mut out, s.group_split);
     word(&mut out, u32::from(s.unmarked_writes));
     out
+}
+
+/// [decode] for the Scarlett AOT pack, whose entries use this encoding.
+pub(crate) fn decode_entry(bytes: &[u8]) -> Option<HostShader> {
+    decode(bytes)
 }
 
 fn decode(bytes: &[u8]) -> Option<HostShader> {
