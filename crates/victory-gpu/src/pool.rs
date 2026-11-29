@@ -48,9 +48,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
+    let mut dropped_textures = Vec::new();
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
+        dropped_textures = std::mem::take(&mut pool.parked);
     }
+    // Outside the lock: with `VICTORY_POOL_RETIRE=1` the empty heaps go to
+    // `host::retire` (dropped once the submissions that may use them have
+    // finished) instead of being released inside the pool's lock, where an
+    // allocating thread waits behind the driver's free. From coastingVI.
+    for block in dropped_textures {
+        crate::host::retire(block);
+    }
+    let mut dropped_staging = Vec::new();
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
@@ -64,7 +74,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             limit.min(STAGING_KEPT)
         };
         pool.reclaim(tick, staging_limit, true);
+        dropped_staging = std::mem::take(&mut pool.parked);
     }
+    for block in dropped_staging {
+        crate::host::retire(block);
+    }
+}
+
+/// `VICTORY_POOL_RETIRE=1` (off by default): empty blocks past the spares
+/// are parked by [`Pool::reclaim`] and retired asynchronously by [`room`]
+/// rather than released under the pool's lock.
+fn pool_retire() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_POOL_RETIRE"))
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
@@ -221,11 +243,14 @@ struct Pool<B> {
     spare: usize,
     most: usize,
     retry_growth_at: u64,
+    /// Empty blocks let go with [`pool_retire`] on, for [`room`] to retire
+    /// once the lock is given back.
+    parked: Vec<B>,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, parked: Vec::new() }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -349,8 +374,11 @@ impl<B: Clone> Pool<B> {
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
                     spare += 1;
-                    if spare > most {
-                        *block = None;
+                    if spare > most
+                        && let Some(old) = block.take()
+                        && pool_retire()
+                    {
+                        self.parked.push(old.memory);
                     }
                 }
             }

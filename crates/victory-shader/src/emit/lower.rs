@@ -12979,6 +12979,28 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            // NaN colour exports made 0 and infinities ±[`EXPORT_MOST`]
+            // (`nan_guard`), after the clamp: maxnum lets a NaN through it as
+            // its other operand, a large negative colour.
+            let x = if colour && suffix == ".f32" && nan_guard() {
+                let c = self.cur;
+                let bits = self.as_int(x);
+                let mag = self.s.m.i32(0x7FFF_FFFF);
+                let abs = self.s.m.bin(c, Bin::And, bits, mag);
+                let inf_bits = self.s.m.i32(0x7F80_0000);
+                let nan = self.s.m.cmp(c, pred::IUGT, abs, inf_bits);
+                let inf = self.s.m.cmp(c, pred::EQ, abs, inf_bits);
+                let sign_bit = self.s.m.i32(0x8000_0000);
+                let sign = self.s.m.bin(c, Bin::And, bits, sign_bit);
+                let most = self.s.m.i32(EXPORT_MOST.to_bits());
+                let big = self.s.m.bin(c, Bin::Or, sign, most);
+                let zero = self.s.m.i32(0);
+                let r = self.s.m.select(c, inf, big, bits);
+                let r = self.s.m.select(c, nan, zero, r);
+                self.as_float(r)
+            } else {
+                x
+            };
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),
@@ -14075,6 +14097,16 @@ mod tests {
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
     }
+}
+
+/// `VICTORY_NAN_GUARD=1` (off by default): pixel programs' float colour
+/// exports that are NaN become 0 and infinities ±[`EXPORT_MOST`], so one bad
+/// pixel cannot spread through temporal history and bloom into flickering
+/// lights or bright squares (Neptune 25fbf69, via coastingVI). Part of the
+/// translation: the shader cache keys on it.
+fn nan_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD").is_some_and(|v| v == "1"))
 }
 
 /// The most a colour export may be ([`export_clamp`]): R11G11B10's largest

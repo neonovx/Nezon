@@ -323,7 +323,7 @@ struct Files {
 
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = workers();
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
@@ -629,18 +629,55 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = workers();
+        let priority = worker_priority();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        #[cfg(windows)]
+                        if priority != 0 {
+                            // SAFETY: changes only this worker thread's scheduling priority.
+                            unsafe {
+                                windows_sys::Win32::System::Threading::SetThreadPriority(
+                                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                                    priority,
+                                );
+                            }
+                        }
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, priority, "dstorage: workers");
     });
     Some(scheduler)
+}
+
+/// How many workers run requests: one per logical processor unless
+/// `VICTORY_DSTORAGE_WORKERS` (1 to 64) says another (coastingVI runs 8, so
+/// that streaming reads compete less with the title's own threads).
+fn workers() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (1..=64).contains(n))
+            .unwrap_or(logical)
+    })
+}
+
+/// The workers' Windows thread priority, `VICTORY_DSTORAGE_PRIORITY` (-2 to
+/// 2; unset or 0: normal, as before). coastingVI runs -1 (below normal).
+fn worker_priority() -> i32 {
+    std::env::var("VICTORY_DSTORAGE_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(0, |p| p.clamp(-2, 2))
 }
 
 impl Scheduler {

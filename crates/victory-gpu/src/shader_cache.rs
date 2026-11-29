@@ -92,6 +92,11 @@ fn build() -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        // `VICTORY_NAN_GUARD=1` (the translator's NaN guard): only when on,
+        // so the translations cached without it keep their key.
+        if std::env::var_os("VICTORY_NAN_GUARD").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"VICTORY_NAN_GUARD=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
