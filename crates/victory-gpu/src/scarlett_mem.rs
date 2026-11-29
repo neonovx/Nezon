@@ -178,7 +178,7 @@ pub fn fault(at: usize, pc: usize) {
 }
 
 /// Whether `pc` is in the title's image.
-pub(crate) fn in_title_pc(pc: usize) -> bool {
+pub fn in_title_pc(pc: usize) -> bool {
     in_title(pc)
 }
 

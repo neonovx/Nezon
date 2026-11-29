@@ -1345,6 +1345,296 @@ mod map_stats {
         a.swap(0, Relaxed)
     }
 
+    /// The caller of the tracked call under way on this thread.
+    pub(super) fn cur() -> Option<usize> {
+        CUR.get()
+    }
+
+    /// `VICTORY_MAP_TOUCH=1` (with `VICTORY_MAP_STATS=1`; measurement only):
+    /// every 64 KiB page the title's Scatter or the GPU's page-mapping copies
+    /// map for real gets PAGE_GUARD on all its 4 KiB pages. The first access
+    /// is counted (the title's code or ours, by the faulting instruction;
+    /// read or write), and the access runs on: the guard clears itself.
+    /// Pages unmapped untouched are counted too, with whether their guard was
+    /// still there (a guard's protection change takes it away). Answers how
+    /// often the CPU touches the alias pages left after texture skip, which
+    /// a lazy deferral of all of them would map at the first touch.
+    ///
+    /// shortcut: a guard is set over the protection the page has when armed;
+    /// should a write guard take it between the look and the change, its
+    /// read-only would be lost for that page. Measurement runs only.
+    pub(super) mod touch {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        use std::sync::{LazyLock, Mutex};
+
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, VirtualProtect, VirtualQuery,
+        };
+
+        use super::super::PAGE;
+
+        pub(in super::super) fn on() -> bool {
+            mode() != 0
+        }
+
+        /// 1: guard pages, the first access counted by whose code made it;
+        /// 2: working set, nothing faults: each page is taken out of this
+        /// process's working set when mapped, and at its unmapping whether a
+        /// 4 KiB page of it came back (an access by anyone, the title or
+        /// us) says it was touched. The guards made the title end itself at
+        /// loading (a guard fault taken by a handler of its own, or a system
+        /// call failing on a guarded buffer); the working set is the measure.
+        fn mode() -> u8 {
+            static MODE: LazyLock<u8> = LazyLock::new(|| {
+                if !super::on() {
+                    return 0;
+                }
+                std::env::var("VICTORY_MAP_TOUCH").ok().and_then(|v| v.trim().parse().ok()).filter(|&m| m <= 2).unwrap_or(0)
+            });
+            *MODE
+        }
+
+        /// Armed pages and their caller; pages touched since mapped (their
+        /// other 4 KiB pages may still fault once each).
+        static ARMED: LazyLock<Mutex<(HashMap<usize, u8>, HashSet<usize>)>> = LazyLock::new(Default::default);
+
+        fn armed() -> std::sync::MutexGuard<'static, (HashMap<usize, u8>, HashSet<usize>)> {
+            ARMED.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        // By caller (scatter, GPU): armed; touched by the title reading,
+        // writing; by our code; unmapped untouched with the guard there,
+        // without it.
+        pub(super) const ARMS: usize = 0;
+        pub(super) const TITLE_READ: usize = 1;
+        pub(super) const TITLE_WRITE: usize = 2;
+        pub(super) const OURS: usize = 3;
+        pub(super) const INTACT: usize = 4;
+        pub(super) const LOST: usize = 5;
+        /// Mode 2: unmapped with a 4 KiB page back in the working set.
+        pub(super) const BACK: usize = 6;
+        pub(super) const PER: usize = 7;
+        pub(super) static BY: [[AtomicU64; PER]; 2] = [const { [const { AtomicU64::new(0) }; PER] }; 2];
+        /// Faults on other 4 KiB pages of a touched page.
+        pub(super) static AGAIN: AtomicU64 = AtomicU64::new(0);
+
+        /// Faulting instructions, title's and ours: (pc, count), first come.
+        const SLOTS: usize = 48;
+        static SITES: [[(AtomicU64, AtomicU64); SLOTS]; 2] =
+            [const { [const { (AtomicU64::new(0), AtomicU64::new(0)) }; SLOTS] }; 2];
+
+        fn site(title: bool, pc: usize) {
+            for (at, n) in &SITES[usize::from(!title)] {
+                let was = at.load(Relaxed);
+                if was == pc as u64 || (was == 0 && at.compare_exchange(0, pc as u64, Relaxed, Relaxed).is_ok()) {
+                    n.fetch_add(1, Relaxed);
+                    return;
+                }
+                if at.load(Relaxed) == pc as u64 {
+                    n.fetch_add(1, Relaxed);
+                    return;
+                }
+            }
+        }
+
+        /// The busiest sites since the last asking, as image+offset.
+        pub(super) fn sites(title: bool) -> String {
+            use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
+            let mut all: Vec<(u64, u64)> = SITES[usize::from(!title)]
+                .iter()
+                .map(|(at, n)| (at.load(Relaxed), n.swap(0, Relaxed)))
+                .filter(|s| s.0 != 0 && s.1 != 0)
+                .collect();
+            all.sort_by(|a, b| b.1.cmp(&a.1));
+            all.iter()
+                .take(6)
+                .map(|&(pc, n)| {
+                    let mut base = 0u64;
+                    // SAFETY: a lookup in loaded images' unwind tables.
+                    unsafe { RtlLookupFunctionEntry(pc, &mut base, std::ptr::null_mut()) };
+                    let mut name = [0u16; 260];
+                    // SAFETY: the module at `base`, if any; a buffer of its size.
+                    let len = if base == 0 {
+                        0
+                    } else {
+                        unsafe {
+                            windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(
+                                base as _,
+                                name.as_mut_ptr(),
+                                name.len() as u32,
+                            )
+                        }
+                    } as usize;
+                    let name = String::from_utf16_lossy(&name[..len]);
+                    let name = name.rsplit('\\').next().unwrap_or("?").to_string();
+                    format!("{name}+{:#x}:{n}", pc - base)
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+
+        pub(in super::super) fn armed_now() -> usize {
+            armed().0.len()
+        }
+
+        /// Guards the page at `at` (mapped by `from`: 1 scatter, 2 GPU).
+        pub(in super::super) fn arm(at: usize, from: usize) {
+            let Some(i) = from.checked_sub(1).filter(|&i| i < 2) else {
+                return;
+            };
+            if mode() == 2 {
+                armed().0.insert(at, i as u8);
+                // Not locked: this takes its pages out of the working set.
+                // SAFETY: a view just mapped.
+                unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, PAGE) };
+                BY[i][ARMS].fetch_add(1, Relaxed);
+                return;
+            }
+            static HANDLER: std::sync::Once = std::sync::Once::new();
+            HANDLER.call_once(|| {
+                // SAFETY: first in line; looks only at faults on pages armed
+                // here and lets every other go on to the next handler.
+                unsafe { windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(1, Some(on_fault)) };
+            });
+            {
+                let mut a = armed();
+                a.1.remove(&at);
+                a.0.insert(at, i as u8);
+            }
+            // Each run of one protection in the page, with the guard added.
+            let mut pos = at;
+            let mut ok = true;
+            while pos < at + PAGE {
+                // SAFETY: plain data filled in by the query.
+                let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                // SAFETY: a query and a protection change of a view just mapped.
+                let len = unsafe {
+                    if VirtualQuery(pos as *const _, &mut info, size_of_val(&info)) == 0 || info.State != MEM_COMMIT {
+                        ok = false;
+                        break;
+                    }
+                    let len = (info.BaseAddress as usize + info.RegionSize).min(at + PAGE) - pos;
+                    let mut old = 0;
+                    if info.Protect & PAGE_GUARD == 0 && VirtualProtect(pos as *const _, len, info.Protect | PAGE_GUARD, &mut old) == 0 {
+                        ok = false;
+                        break;
+                    }
+                    len
+                };
+                pos += len;
+            }
+            if ok {
+                BY[i][ARMS].fetch_add(1, Relaxed);
+            } else {
+                armed().0.remove(&at);
+            }
+        }
+
+        /// The view at `[at, at + len)` is about to be unmapped.
+        pub(in super::super) fn unmapping(at: usize, len: usize) {
+            for page in (at..at + len).step_by(PAGE) {
+                // Kept among the touched: until the unmapping is done (in a
+                // batch, later) and after, should a protection change have
+                // put the guard back, a guard fault there is ours to let go.
+                let was = {
+                    let mut a = armed();
+                    a.1.insert(page);
+                    a.0.remove(&page)
+                };
+                let Some(i) = was else {
+                    continue;
+                };
+                if mode() == 2 {
+                    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+                    // SAFETY: plain data, filled in by the query.
+                    let mut q: [PSAPI_WORKING_SET_EX_INFORMATION; PAGE / 4096] = unsafe { std::mem::zeroed() };
+                    for (k, e) in q.iter_mut().enumerate() {
+                        e.VirtualAddress = (page + k * 4096) as *mut _;
+                    }
+                    // SAFETY: the buffer and its size; addresses of a mapped view.
+                    let ok = unsafe {
+                        K32QueryWorkingSetEx(
+                            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                            q.as_mut_ptr().cast(),
+                            size_of_val(&q) as u32,
+                        )
+                    } != 0;
+                    // SAFETY: the union's flags word; bit 0 is Valid.
+                    let back = ok && q.iter().any(|e| unsafe { e.VirtualAttributes.Flags } & 1 != 0);
+                    BY[i as usize][if back { BACK } else { INTACT }].fetch_add(1, Relaxed);
+                    continue;
+                }
+                // SAFETY: plain data filled in by the query of a mapped view.
+                let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                let guarded = unsafe { VirtualQuery(page as *const _, &mut info, size_of_val(&info)) } != 0
+                    && info.Protect & PAGE_GUARD != 0;
+                BY[i as usize][if guarded { INTACT } else { LOST }].fetch_add(1, Relaxed);
+            }
+        }
+
+        unsafe extern "system" fn on_fault(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+            const GUARD: i32 = 0x8000_0001_u32 as i32;
+            const ACCESS: i32 = 0xC000_0005_u32 as i32;
+            const CONTINUE_EXECUTION: i32 = -1;
+            const CONTINUE_SEARCH: i32 = 0;
+            // SAFETY: the system passes a valid record.
+            let r = unsafe { &*(*info).ExceptionRecord };
+            if (r.ExceptionCode != GUARD && r.ExceptionCode != ACCESS) || r.NumberParameters < 2 {
+                return CONTINUE_SEARCH;
+            }
+            let page = r.ExceptionInformation[1] & !(PAGE - 1);
+            // (Held only for a moment, never over anything that touches
+            // title memory.)
+            let was = {
+                let mut a = armed();
+                match a.0.remove(&page) {
+                    Some(i) => {
+                        a.1.insert(page);
+                        Some(i)
+                    }
+                    None if r.ExceptionCode == GUARD && a.1.contains(&page) => {
+                        drop(a);
+                        AGAIN.fetch_add(1, Relaxed);
+                        return CONTINUE_EXECUTION;
+                    }
+                    None => None,
+                }
+            };
+            let Some(i) = was else {
+                if r.ExceptionCode == GUARD {
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    if SAID.fetch_add(1, Relaxed) < 8 {
+                        tracing::warn!(
+                            at = format_args!("{:#x}", r.ExceptionInformation[1]),
+                            pc = format_args!("{:#x}", r.ExceptionAddress as usize),
+                            write = r.ExceptionInformation[0],
+                            "map touch probe: a guard fault on a page not armed here"
+                        );
+                    }
+                }
+                return CONTINUE_SEARCH;
+            };
+            let pc = r.ExceptionAddress as usize;
+            let title = victory_gpu::scarlett_mem::in_title_pc(pc);
+            let write = r.ExceptionInformation[0] == 1;
+            let what = match (title, write) {
+                (true, false) => TITLE_READ,
+                (true, true) => TITLE_WRITE,
+                (false, _) => OURS,
+            };
+            BY[i as usize][what].fetch_add(1, Relaxed);
+            // Ours: mostly a leaf copy routine; the address it returns to
+            // (the top of its stack) says whose copy it is.
+            // SAFETY: the faulting thread's context and the top of its stack.
+            let site_pc = if title { pc } else { unsafe { *((*(*info).ContextRecord).Rsp as *const usize) } };
+            site(title, site_pc);
+            // A guard: cleared by the fault, the access runs again. A write
+            // to a page a write guard made read-only: that guard's to take.
+            if r.ExceptionCode == GUARD { CONTINUE_EXECUTION } else { CONTINUE_SEARCH }
+        }
+    }
+
     /// The line, at most once a second.
     fn report() {
         static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -1404,6 +1694,30 @@ mod map_stats {
         );
         let (private, total, limit) = super::commit_now();
         let _ = write!(s, " | private_mb={private} commit_mb={total}/{limit}");
+        if touch::on() {
+            for (i, name) in ["scatter", "gpu"].iter().enumerate() {
+                let n: [u64; touch::PER] = std::array::from_fn(|k| take(&touch::BY[i][k]));
+                let _ = write!(
+                    s,
+                    " | touch_{name} armed={} title_read={} title_write={} ours={} untouched_intact={} untouched_lost={} ws_touched={}",
+                    n[touch::ARMS],
+                    n[touch::TITLE_READ],
+                    n[touch::TITLE_WRITE],
+                    n[touch::OURS],
+                    n[touch::INTACT],
+                    n[touch::LOST],
+                    n[touch::BACK]
+                );
+            }
+            let _ = write!(
+                s,
+                " | touch again={} armed_now={} title_sites={} our_sites={}",
+                take(&touch::AGAIN),
+                touch::armed_now(),
+                touch::sites(true),
+                touch::sites(false)
+            );
+        }
         tracing::info!("map stats: {s}");
     }
 }
@@ -1586,6 +1900,16 @@ fn map_physical_pages(
         if !map(&mut physical, base + i * PAGE, run * PAGE, first) {
             return std::ptr::null_mut();
         }
+        // Phase 0 touch probe: the Scatter's pages mapped for real.
+        if map_stats::touch::on() && map_stats::cur() == Some(map_stats::From::Scatter as usize) {
+            let d = deferred_lock();
+            for k in i..i + run {
+                let at = base + k * PAGE;
+                if deferred_at(&d, at).is_none() {
+                    map_stats::touch::arm(at, 1);
+                }
+            }
+        }
         i += run;
     }
     address
@@ -1705,6 +2029,9 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         };
         if !map(&mut physical, to + k, PAGE, slice) {
             return false;
+        }
+        if map_stats::touch::on() && !deferred_lock().contains_key(&(to + k)) {
+            map_stats::touch::arm(to + k, 2);
         }
     }
     true
@@ -1961,6 +2288,9 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             .map(|(base, view)| (*base, view.0));
         match there {
             Some((base, PAGE)) if base == op.at => {
+                if map_stats::touch::on() {
+                    map_stats::touch::unmapping(op.at, PAGE);
+                }
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
                     shown_mut().forget(op.at, size, &slice);
                 }
@@ -2011,6 +2341,9 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 victory_gpu::title_memory_remapped(op.at, PAGE);
                 victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
                 physical.views.insert(op.at, (PAGE, slice));
+                if map_stats::touch::on() {
+                    map_stats::touch::arm(op.at, map_stats::cur().unwrap_or(0));
+                }
             }
             None if op.had && done => {
                 physical.holes.insert(op.at, PAGE);
@@ -2475,6 +2808,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         // GameBuild: a deferred view has no view behind it (its placeholder
         // is as it was, and so is what `holes` says of it).
         let deferred = undefer(at);
+        if !deferred && map_stats::touch::on() {
+            map_stats::touch::unmapping(at, size);
+        }
         // SAFETY: a view we mapped; it becomes a placeholder again.
         let gone = !deferred && counted(Call::Unmap, || unsafe {
             UnmapViewOfFile2(

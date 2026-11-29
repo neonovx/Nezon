@@ -36,6 +36,11 @@ $benchDir = Join-Path $root "bench"
 New-Item -ItemType Directory -Force $benchDir | Out-Null
 
 while (Test-Path $lock) {
+    # A lock whose holder wrote pid=N and is gone (its window was closed) is stale.
+    $held = Get-Content $lock -Raw -ErrorAction SilentlyContinue
+    if ($held -match 'pid=(\d+)' -and -not (Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue)) {
+        Remove-Item $lock -ErrorAction SilentlyContinue; continue
+    }
     if ($NoWait) { Write-Error "GPU busy: $(Get-Content $lock -Raw)"; exit 2 }
     Start-Sleep 15
 }
