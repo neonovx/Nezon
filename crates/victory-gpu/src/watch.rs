@@ -3135,10 +3135,39 @@ fn is_view(start: usize, end: usize) -> bool {
 /// one of those is this memory written, and only a fault can say so.
 /// `VICTORY_VIEW_GUARD=0` leaves the other views as they are, as before.
 fn protect(g: &Guards, from: usize, to: usize) {
+    if guard_yield() && REMAPS_NOW.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        // Left for the next asking, which finds them written again.
+        let n = YIELDED.fetch_add((to - from) as u64, std::sync::atomic::Ordering::Relaxed) + (to - from) as u64;
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if n >= SAID.load(std::sync::atomic::Ordering::Relaxed) {
+            SAID.store(n * 2, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(blocks = n, "blocks left unguarded while the runtime changed a mapping (VICTORY_GUARD_YIELD=1)");
+        }
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
     protect_here(g, from, to);
     cover(g, from, to, None);
+}
+
+/// Changes of mapping under way ([`title_memory_remapping_ranges`] to the
+/// drop of what it returns).
+static REMAPS_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Blocks [`protect`] left unguarded for [`guard_yield`], since the start.
+static YIELDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether blocks are not made read-only while the runtime changes a mapping
+/// (`VICTORY_GUARD_YIELD=1`; off by default). Mapping and unmapping a view
+/// wait in the system for a lock every protection change takes too (see
+/// `victory_hle` `side_by_side`), and the guards make some 100,000 of
+/// those a second: the title's page-mapping calls took up to 910 ms on the
+/// boat save. A block left so is told written at the next asking and guarded
+/// then: more bytes taken, nothing missed.
+fn guard_yield() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_YIELD").is_some_and(|v| v == "1"))
 }
 
 /// Views of one page past which its views are not guarded together.
@@ -3669,6 +3698,7 @@ impl Drop for Remapping {
             guards().changing.clear();
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        REMAPS_NOW.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -3823,6 +3853,7 @@ pub fn title_memory_remapping_ranges(ranges: &[(usize, usize)]) -> Remapping {
         .collect();
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
+    REMAPS_NOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Remapping(changing)
 }
 
