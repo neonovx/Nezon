@@ -579,7 +579,21 @@ pub fn translate_mesh_for(container: &[u8], keep: &[(String, u32)]) -> Result<Ho
     MESH_KEEP.with(|k| *k.borrow_mut() = Some(keep.to_vec()));
     let r = translate(container);
     MESH_KEEP.with(|k| *k.borrow_mut() = None);
+    MESH_ALL.with(|a| *a.borrow_mut() = None);
     r
+}
+
+thread_local! {
+    /// Every output a mesh shader made by [`translate_mesh_for`] declared
+    /// before some were left out: its 16-bit rows pair by them (the pairing
+    /// takes free 16-bit rows in order, and the stores of a packed row went
+    /// nowhere when a left-out row shifted it: D3D12 then refused the
+    /// pipeline, an output the pixel shader reads never written).
+    static MESH_ALL: std::cell::RefCell<Option<Vec<container::SigElement>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn mesh_all_outputs() -> Option<Vec<container::SigElement>> {
+    MESH_ALL.with(|a| a.borrow().clone())
 }
 
 /// Whether a mesh shader container's outputs pass D3D12's 32 KiB even at
@@ -1274,6 +1288,7 @@ fn emit_program_plain(
     if matches!(native.io, crate::native::StageIo::Ms(_)) {
         MESH_KEEP.with(|k| {
             if let Some(keep) = &*k.borrow() {
+                MESH_ALL.with(|a| *a.borrow_mut() = Some(outputs.clone()));
                 outputs.retain(|e| e.kind != 0 || keep.iter().any(|(n, i)| n.eq_ignore_ascii_case(&e.name) && *i == e.index));
             }
         });

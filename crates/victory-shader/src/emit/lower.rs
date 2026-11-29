@@ -1917,7 +1917,9 @@ impl<'a> Lower<'a> {
             flat: None,
             no_barrier,
             fence_only,
-            half_outputs: half_outputs(&x.native.io, &x.outputs),
+            // (By every output the title declared: a mesh shader made for its
+            // pixel shader pairs its 16-bit rows as the full one does.)
+            half_outputs: half_outputs(&x.native.io, super::mesh_all_outputs().as_deref().unwrap_or(&x.outputs)),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
@@ -12947,6 +12949,7 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        let mesh_all = super::mesh_all_outputs();
         if let Some((row, (pack2, _))) = halves {
             let packs: Vec<(u8, Option<u8>)> = self
                 .half_outputs
@@ -12961,7 +12964,7 @@ impl<'a> Lower<'a> {
                 for high in [false, true] {
                     let h = 2 * ch + u8::from(high);
                     let src = if pack2 {
-                        packed_half(outputs, &packs, row, h)
+                        packed_half(mesh_all.as_deref().unwrap_or(outputs), &packs, row, h)
                     } else {
                         (!high).then_some((row, ch))
                     };
