@@ -8,6 +8,14 @@ Double-click `Launch.cmd`. It opens a small window over `scripts\play-nezon.ps1`
 - **Tests** lists the runs other Claude threads want tried, from `tests.json`.
   Each shows its exe, variables, arguments and what to look for.
   **Copy as PowerShell** gives the same run as commands to paste.
+- **Save** picks the save. "Your own save" plays `%LOCALAPPDATA%\ztrx\data` as it is (the default).
+  Every other choice is copied to `%LOCALAPPDATA%\nezon-launcher\saves\<name>` and the copy is played,
+  so neither Neon's save nor a thread's pristine copy is ever written; the launcher refuses to write
+  anywhere else. The list holds `tests.json`'s `saves`, every `%LOCALAPPDATA%\nezon-*\pristine`, and the
+  zips in `F:\ProjectModding\savefiles` (a zip of save slots alone is added to a copy of Neon's save).
+  **Browse...** adds any folder (copied too). **Fresh copy each run** off keeps a copy's progress between
+  runs. A test whose `args` has `-Data` keeps its own save. `launcher.ps1 -SaveTest` makes every copy and
+  checks that all sources are unchanged.
 - **Save log** copies `%TEMP%\ztrx.log` to `launcher\logs\ztrx-<date>-<run>.log`.
 - Before a launch it warns if `F:\ProjectModding\GAME_RUN.lock` is held (bench.ps1 and
   capture.ps1 hold it) or `victory.exe` is already running. While a game started from

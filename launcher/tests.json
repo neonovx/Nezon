@@ -5,7 +5,7 @@
                     "env (VICTORY_* variables; they win over play-nezon.ps1\u0027s preset), args (extra play-nezon.ps1",
                     "parameters such as -Preset none, -Cache \u003cdir\u003e, -Data \u003cdir\u003e, -Console series-s),",
                     "look_for (what Neon should check), from (which thread asked), added (date).",
-                    "Remove an entry once its result is in. Keep the file valid JSON (no trailing commas)."
+                    "Remove an entry once its result is in. Keep the file valid JSON (no trailing commas).", "saves: the Save drop-down (name, source folder or zip). The launcher plays a copy of each, never the source; nezon-*\\pristine folders and F:\\ProjectModding\\savefiles\\*.zip are also found by themselves."
                 ],
     "game":  "F:\\xboxgame1234\\game_scarlett_master.exe",
     "play":  {
@@ -30,7 +30,14 @@
                                  "VICTORY_NATIVE_1440P":  "1"
                              }
                  },
-    "tests":  [
+    "saves":  [
+                  { "name": "Open world 70%", "source": "%LOCALAPPDATA%\\nezon-open\\pristine" },
+                  { "name": "Boat / intro cutscene (bench save)", "source": "%LOCALAPPDATA%\\nezon-perf-boat\\pristine" },
+                  { "name": "Your save, Nov 28 snapshot", "source": "%LOCALAPPDATA%\\nezon-perf-neon\\pristine" },
+                  { "name": "Beach", "source": "%LOCALAPPDATA%\\nezon-vis-beach\\pristine" },
+                  { "name": "Gone Fishing", "source": "%LOCALAPPDATA%\\nezon-vis-fish\\pristine" },
+                  { "name": "Chapter 1 - Jason's House, slot on a copy of your save", "source": "F:\\ProjectModding\\savefiles\\CHAPTER 1 - Jason's House.zip" }
+              ],    "tests":  [
                   {
                       "name":  "Cafe scene: faces, cafe wall, glasses (reflect 0.5, glass off, upload-ahead off)",
                       "exe":  "target\\diag\\victory.exe",
