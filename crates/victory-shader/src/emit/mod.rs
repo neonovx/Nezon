@@ -630,9 +630,9 @@ thread_local! {
 /// `VICTORY_WAVE_PAIRS_ONLY` names others (`0` or `none`: none). From
 /// VIctory-Hydra, which took the list from TaynanGT/Vice-Tay:
 /// - 18 `CS_ShadowRenderTiled*` shadow-mask programs (16x16 blocky shadows)
-/// - 4 water transmission volumetrics programs (dark blocks on and under water)
+/// - 5 water transmission volumetrics programs (dark blocks on and under water)
 /// - 7 atmospheric diffusion and sky probe programs (dark halos around the sky)
-const DEFAULT_WAVE_PAIRS_HASHES: [&str; 31] = [
+const DEFAULT_WAVE_PAIRS_HASHES: [&str; 32] = [
     // shadow mask (CS_ShadowRenderTiled*)
     "191ecaed66eea3b1", "1d44a723bdebbf27", "20b78ee12ecdb57d", "240cb516c1af0bc3",
     "31d703207b51549a", "466ec41d3f9d24c0", "56f3bf2d9388e5a7", "65de113e23fa4fdd",
@@ -641,6 +641,10 @@ const DEFAULT_WAVE_PAIRS_HASHES: [&str; 31] = [
     "f133e35efed2a48a", "fa0bd10a35bfef3c",
     // water transmission volumetrics
     "5dc3b25986622949", "6f225b641c5b0708", "926c46bab3b86bd6", "1aa247ed3653b616",
+    // CS_TransmissionVolumetrics_VolumePortalsOnly: the fifth of the family,
+    // dropped in Neon's boat-save play test (2026-11-29) beside a black band
+    // along the shore; translates and validates in this form (GameBuild).
+    "a10179ab7eda0dc3",
     // diffusion / sky probe
     "ce2378e5e8711aad", "b7953a05b189dfc1", "71883e40620a567a",
     "3c196d81eca7ff15", "acf14a70f37fb012", "f79824724d8e2daf", "f0aa2b1e79275592",
