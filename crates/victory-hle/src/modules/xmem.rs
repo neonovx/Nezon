@@ -624,6 +624,10 @@ fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
 impl Shown {
     fn note(&mut self, base: usize, len: usize, slice: &Slice) {
         let section = Arc::as_ptr(&slice.section) as usize;
+        if map_stats::on() {
+            let aliased = (0..len / PAGE).filter(|&k| self.shown(section, slice.index + k)).count();
+            map_stats::noted(len / PAGE, aliased);
+        }
         if len / PAGE > SHORT {
             self.long.push((base, len, section, slice.index));
             return;
@@ -634,20 +638,34 @@ impl Shown {
     }
 
     fn forget(&mut self, base: usize, len: usize, slice: &Slice) {
+        let section = Arc::as_ptr(&slice.section) as usize;
         if len / PAGE > SHORT {
             self.long.retain(|view| view.0 != base);
+            if map_stats::on() {
+                map_stats::freed((0..len / PAGE).filter(|&k| !self.shown(section, slice.index + k)).count());
+            }
             return;
         }
-        let section = Arc::as_ptr(&slice.section) as usize;
+        let mut freed = 0;
         for k in 0..len / PAGE {
             let key = (section, slice.index + k);
             if let Some(at) = self.pages.get_mut(&key) {
                 at.retain(|&at| at != base + k * PAGE);
                 if at.is_empty() {
                     self.pages.remove(&key);
+                    freed += 1;
                 }
             }
         }
+        if freed > 0 && map_stats::on() {
+            map_stats::freed(freed);
+        }
+    }
+
+    /// [`map_stats`]: whether any address shows page `index` of `section`.
+    fn shown(&self, section: usize, index: usize) -> bool {
+        self.pages.contains_key(&(section, index))
+            || self.long.iter().any(|&(_, len, of, first)| of == section && (first..first + len / PAGE).contains(&index))
     }
 
     /// Where the title sees the page at `slice`: addresses and bytes.
@@ -1088,16 +1106,333 @@ enum Call {
     Commit = 13,
 }
 
-/// Runs `f`, a system call, and counts it while the streaming log is on.
+/// Runs `f`, a system call, and counts it while the streaming log or
+/// [`map_stats`] is on.
 fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
-    if !super::dstorage::stream_log::on() {
+    let log = super::dstorage::stream_log::on();
+    let stats = map_stats::on();
+    if !log && !stats {
         return f();
     }
     let started = std::time::Instant::now();
     let done = f();
-    MAPPING[call as usize].fetch_add(1, Ordering::Relaxed);
-    MAPPING[call as usize + 1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let ns = started.elapsed().as_nanos() as u64;
+    if log {
+        MAPPING[call as usize].fetch_add(1, Ordering::Relaxed);
+        MAPPING[call as usize + 1].fetch_add(ns, Ordering::Relaxed);
+    }
+    if stats {
+        map_stats::syscall((call as usize - 7) / 2, ns);
+    }
     done
+}
+
+/// Phase 0 of the memory-layer redesign (`VICTORY_MAP_STATS=1`; off unless
+/// set): measurement only, nothing changes. Asks whether single-mapped pages
+/// could be private memory (copied on remap) and whether one-page calls could
+/// be joined into one view. Once a second a line in the log, by caller (the
+/// title's XMemMapPhysicalPages, its Scatter, the GPU's page-mapping copies):
+/// calls, pages, wall time; one-page calls that continue the previous call's
+/// address, and its page too (one view could hold both), and within a
+/// millisecond; pages that another address already shows when mapped
+/// (aliases); the system calls with their time; and a census of what is shown
+/// now (pages shown at one address alone: the extra private commit).
+mod map_stats {
+    use std::cell::Cell;
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    use super::PAGE;
+
+    pub(super) fn on() -> bool {
+        static ON: LazyLock<bool> =
+            LazyLock::new(|| std::env::var("VICTORY_MAP_STATS").is_ok_and(|v| v.trim() == "1"));
+        *ON
+    }
+
+    /// Who made a mapping call.
+    #[derive(Clone, Copy)]
+    pub(super) enum From {
+        Title = 0,
+        Scatter = 1,
+        Gpu = 2,
+    }
+    const FROMS: usize = 3;
+    const NAMES: [&str; FROMS] = ["title", "scatter", "gpu"];
+
+    /// A page's identity: section and index (the GPU's copies: 0 and the
+    /// source address's page number); `None`: unmapped.
+    pub(super) type Key = Option<(usize, usize)>;
+
+    // By caller.
+    const CALLS: usize = 0;
+    const MAPPED: usize = 1;
+    const UNMAPPED: usize = 2;
+    const NS: usize = 3;
+    const LONGEST: usize = 4;
+    /// One-page mapping calls; of them continuing the previous call's
+    /// address; address and page; and that within a millisecond.
+    const ONE: usize = 5;
+    const ONE_ADDR: usize = 6;
+    const ONE_BOTH: usize = 7;
+    const ONE_FAST: usize = 8;
+    /// Pages continuing the page before them in the same call (both).
+    const INNER: usize = 9;
+    /// Calls whose first page continues the previous call's last (both).
+    const CROSS: usize = 10;
+    /// Pages mapped where another address shows the page already.
+    const ALIASED: usize = 11;
+    const PER: usize = 12;
+    static BY: [[AtomicU64; PER]; FROMS] = [const { [const { AtomicU64::new(0) }; PER] }; FROMS];
+
+    /// Pages noted as shown, of them aliases, by no caller of ours (splits
+    /// mapped again count under their caller); deferred (GameBuild); pages
+    /// whose last address went (a private page's bytes would be copied back).
+    static NOTED: AtomicU64 = AtomicU64::new(0);
+    static ALIASED_ANY: AtomicU64 = AtomicU64::new(0);
+    static DEFERRED: AtomicU64 = AtomicU64::new(0);
+    static FREED: AtomicU64 = AtomicU64::new(0);
+
+    /// By system call (unmap, split, map, commit): count, ns, longest ns.
+    static SYS: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+    /// Unmaps and maps by time: <10 us, <50, <200, <1 ms, <5, more.
+    static HIST: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    /// Runs of joinable one-page calls, by length: 1, 2-3, 4-15, 16-63, 64+.
+    static RUNS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    #[derive(Clone, Copy)]
+    struct Last {
+        /// Address after the last page.
+        end: usize,
+        key: Key,
+        when: Instant,
+        /// Joinable one-page calls in a row, this one included (0: the last
+        /// call was not a one-page mapping).
+        run: u64,
+    }
+
+    thread_local! {
+        static DEPTH: Cell<bool> = const { Cell::new(false) };
+        static CUR: Cell<Option<usize>> = const { Cell::new(None) };
+        static LAST: Cell<[Option<Last>; FROMS]> = const { Cell::new([None; FROMS]) };
+    }
+
+    pub(super) fn syscall(i: usize, ns: u64) {
+        SYS[i][0].fetch_add(1, Relaxed);
+        SYS[i][1].fetch_add(ns, Relaxed);
+        SYS[i][2].fetch_max(ns, Relaxed);
+        if i == 0 || i == 2 {
+            let b = match ns {
+                ..10_000 => 0,
+                ..50_000 => 1,
+                ..200_000 => 2,
+                ..1_000_000 => 3,
+                ..5_000_000 => 4,
+                _ => 5,
+            };
+            HIST[b].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// `n` pages noted as shown, `aliased` of them shown elsewhere already.
+    pub(super) fn noted(n: usize, aliased: usize) {
+        NOTED.fetch_add(n as u64, Relaxed);
+        match CUR.get() {
+            Some(from) => BY[from][ALIASED].fetch_add(aliased as u64, Relaxed),
+            None => ALIASED_ANY.fetch_add(aliased as u64, Relaxed),
+        };
+    }
+
+    pub(super) fn deferred(n: usize) {
+        DEFERRED.fetch_add(n as u64, Relaxed);
+    }
+
+    pub(super) fn freed(n: usize) {
+        FREED.fetch_add(n as u64, Relaxed);
+    }
+
+    fn joins(a: (usize, Key), b: (usize, Key)) -> bool {
+        b.0 == a.0 + PAGE && matches!((a.1, b.1), (Some(x), Some(y)) if x.0 == y.0 && y.1 == x.1 + 1)
+    }
+
+    fn end_run(run: u64) {
+        let b = match run {
+            0 => return,
+            1 => 0,
+            2..4 => 1,
+            4..16 => 2,
+            16..64 => 3,
+            _ => 4,
+        };
+        RUNS[b].fetch_add(1, Relaxed);
+    }
+
+    /// A caller's mapping call, counted when dropped.
+    pub(super) struct Track {
+        from: From,
+        pages: Vec<(usize, Key)>,
+        started: Instant,
+    }
+
+    /// `None` unless on, or inside another tracked call on this thread.
+    pub(super) fn track(from: From, pages: impl FnOnce() -> Vec<(usize, Key)>) -> Option<Track> {
+        if !on() || DEPTH.get() {
+            return None;
+        }
+        DEPTH.set(true);
+        CUR.set(Some(from as usize));
+        Some(Track { from, pages: pages(), started: Instant::now() })
+    }
+
+    impl Drop for Track {
+        fn drop(&mut self) {
+            let now = Instant::now();
+            let ns = (now - self.started).as_nanos() as u64;
+            DEPTH.set(false);
+            CUR.set(None);
+            let f = self.from as usize;
+            let by = &BY[f];
+            let mapped = self.pages.iter().filter(|p| p.1.is_some()).count() as u64;
+            by[CALLS].fetch_add(1, Relaxed);
+            by[MAPPED].fetch_add(mapped, Relaxed);
+            by[UNMAPPED].fetch_add(self.pages.len() as u64 - mapped, Relaxed);
+            by[NS].fetch_add(ns, Relaxed);
+            by[LONGEST].fetch_max(ns, Relaxed);
+            let inner = self.pages.windows(2).filter(|w| joins(w[0], w[1])).count() as u64;
+            by[INNER].fetch_add(inner, Relaxed);
+            let mut lasts = LAST.get();
+            let last = lasts[f];
+            let first = self.pages.first().copied();
+            if let (Some(l), Some(p)) = (last, first) {
+                if joins((l.end - PAGE, l.key), p) {
+                    by[CROSS].fetch_add(1, Relaxed);
+                }
+            }
+            let one = self.pages.len() == 1 && mapped == 1;
+            let mut run = 0;
+            if one {
+                let p = self.pages[0];
+                by[ONE].fetch_add(1, Relaxed);
+                run = 1;
+                if let Some(l) = last {
+                    if l.end == p.0 {
+                        by[ONE_ADDR].fetch_add(1, Relaxed);
+                        if joins((l.end - PAGE, l.key), p) {
+                            by[ONE_BOTH].fetch_add(1, Relaxed);
+                            if (now - l.when).as_micros() < 1000 {
+                                by[ONE_FAST].fetch_add(1, Relaxed);
+                            }
+                            if l.run > 0 {
+                                run = l.run + 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(l) = last {
+                if run != l.run + 1 || l.run == 0 {
+                    end_run(l.run);
+                }
+            }
+            lasts[f] = self.pages.last().map(|&(at, key)| Last { end: at + PAGE, key, when: now, run });
+            LAST.set(lasts);
+            report();
+        }
+    }
+
+    fn take(a: &AtomicU64) -> u64 {
+        a.swap(0, Relaxed)
+    }
+
+    /// The line, at most once a second.
+    fn report() {
+        static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+        static NEXT: AtomicU64 = AtomicU64::new(1000);
+        let ms = START.elapsed().as_millis() as u64;
+        let next = NEXT.load(Relaxed);
+        if ms < next || NEXT.compare_exchange(next, ms + 1000, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        use std::fmt::Write;
+        let mut s = format!("t={:.1}", ms as f64 / 1e3);
+        for (f, by) in BY.iter().enumerate() {
+            let n: [u64; PER] = std::array::from_fn(|i| take(&by[i]));
+            let _ = write!(
+                s,
+                " | {} calls={} mapped={} unmapped={} ms={:.1} longest_ms={:.2} one={} one_addr={} one_both={} one_fast={} inner={} cross={} aliased={}",
+                NAMES[f],
+                n[CALLS],
+                n[MAPPED],
+                n[UNMAPPED],
+                n[NS] as f64 / 1e6,
+                n[LONGEST] as f64 / 1e6,
+                n[ONE],
+                n[ONE_ADDR],
+                n[ONE_BOTH],
+                n[ONE_FAST],
+                n[INNER],
+                n[CROSS],
+                n[ALIASED]
+            );
+        }
+        let _ = write!(
+            s,
+            " | noted={} aliased_other={} deferred={} freed={}",
+            take(&NOTED),
+            take(&ALIASED_ANY),
+            take(&DEFERRED),
+            take(&FREED)
+        );
+        for (i, name) in ["unmap", "split", "map", "commit"].iter().enumerate() {
+            let (n, ns, most) = (take(&SYS[i][0]), take(&SYS[i][1]), take(&SYS[i][2]));
+            let _ = write!(s, " | {name} n={n} ms={:.1} longest_us={}", ns as f64 / 1e6, most / 1000);
+        }
+        let h: Vec<String> = HIST.iter().map(|a| take(a).to_string()).collect();
+        let r: Vec<String> = RUNS.iter().map(|a| take(a).to_string()).collect();
+        let _ = write!(s, " | hist={} | runs={}", h.join("/"), r.join("/"));
+        let c = super::census();
+        let _ = write!(
+            s,
+            " | shown pages={} multi={} addresses={} long_pages={} deferred_now={} single_mb={}",
+            c.0,
+            c.1,
+            c.2,
+            c.3,
+            c.4,
+            (c.0 - c.1 + c.3) * PAGE / (1 << 20)
+        );
+        let (private, total, limit) = super::commit_now();
+        let _ = write!(s, " | private_mb={private} commit_mb={total}/{limit}");
+        tracing::info!("map stats: {s}");
+    }
+}
+
+/// [`map_stats`]: pages shown, of them at more than one address, the
+/// addresses, pages of long views, pages deferred now.
+fn census() -> (usize, usize, usize, usize, usize) {
+    let (distinct, multi, addresses, long) = {
+        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+        let multi = shown.pages.values().filter(|v| v.len() > 1).count();
+        let addresses = shown.pages.values().map(Vec::len).sum();
+        let long = shown.long.iter().map(|v| v.1 / PAGE).sum();
+        (shown.pages.len(), multi, addresses, long)
+    };
+    let deferred = deferred_lock().values().map(|v| v.0 / PAGE).sum();
+    (distinct, multi, addresses, long, deferred)
+}
+
+/// [`map_stats`]: this process's private commit, and the system's commit and
+/// its limit, in MiB.
+fn commit_now() -> (usize, usize, usize) {
+    let mut counters = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    let mut info = PERFORMANCE_INFORMATION { cb: size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
+    // SAFETY: the buffers and sizes describe writable structures.
+    unsafe {
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb);
+        K32GetPerformanceInfo(&mut info, info.cb);
+    }
+    (counters.PagefileUsage / MIB, info.CommitTotal * info.PageSize / MIB, info.CommitLimit * info.PageSize / MIB)
 }
 
 /// Counts a mapping call when dropped.
@@ -1180,7 +1515,21 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let mapping = !pages.is_null();
+    let track = map_stats::track(map_stats::From::Title, || {
+        // SAFETY: as in `map_physical_pages`.
+        let list = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) });
+        let table = page_table();
+        (0..n)
+            .map(|i| {
+                let key = list
+                    .and_then(|l| table.pages.get(&l[i]))
+                    .map(|s| (Arc::as_ptr(&s.section) as usize, s.index));
+                (address as usize + i * PAGE, key)
+            })
+            .collect()
+    });
     let p = map_physical_pages(address, n, pages);
+    drop(track);
     // GameBuild Step 1 (SCARLETT_MEM_STATS=1): measurement only.
     if mapping && !p.is_null() && victory_gpu::scarlett_mem::on() {
         victory_gpu::scarlett_mem::note(p as usize, n * PAGE, format_args!("XMemMapPhysicalPages"));
@@ -1249,7 +1598,25 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     n: usize,
     pages: *const usize,
 ) -> BOOL {
+    let track = (!addresses.is_null()).then(|| {
+        map_stats::track(map_stats::From::Scatter, || {
+            let table = page_table();
+            (0..n)
+                .map(|i| {
+                    // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+                    let (at, page) =
+                        unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) };
+                    let key = (page != 0)
+                        .then(|| table.pages.get(&page))
+                        .flatten()
+                        .map(|s| (Arc::as_ptr(&s.section) as usize, s.index));
+                    (at, key)
+                })
+                .collect()
+        })
+    });
     let ok = map_physical_pages_scatter(addresses, n, pages);
+    drop(track);
     // GameBuild Step 1 (SCARLETT_MEM_STATS=1): each run of adjacent mapped
     // addresses, measurement only.
     if ok != 0 && !pages.is_null() && !addresses.is_null() && victory_gpu::scarlett_mem::on() {
@@ -1320,6 +1687,8 @@ fn map_physical_pages_scatter(
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    // First: dropped last, after the locks.
+    let _track = map_stats::track(map_stats::From::Gpu, || gpu_keys(&[(to as u64, from as u64, len as u64)]));
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
@@ -1341,8 +1710,23 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     true
 }
 
+/// [`map_stats`]: the pages of the GPU's copies, each keyed by the page it
+/// is copied from (0 unmaps).
+fn gpu_keys(ranges: &[(u64, u64, u64)]) -> Vec<(usize, map_stats::Key)> {
+    ranges
+        .iter()
+        .flat_map(|&(to, from, len)| {
+            (0..len as usize)
+                .step_by(PAGE)
+                .map(move |k| (to as usize + k, (from != 0).then(|| (0, (from as usize + k) / PAGE))))
+        })
+        .collect()
+}
+
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    // First: dropped last, after the locks.
+    let _track = map_stats::track(map_stats::From::Gpu, || gpu_keys(ranges));
     let _costed = Costed::begin(None);
     lift_thread();
     if side_by_side() <= 1 {
@@ -1837,6 +2221,9 @@ fn defer(physical: &mut Physical, base: usize, len: usize, slice: &Slice) -> boo
     // Before anything is told of it: a fault there finds it from now on.
     deferred_lock().insert(base, (len, slice.clone(), ours));
     victory_gpu::scarlett_skip::deferred(len);
+    if map_stats::on() {
+        map_stats::deferred(len / PAGE);
+    }
     // As in `map`.
     shown_mut().note(base, len, slice);
     victory_gpu::title_memory_remapped(base, len);
