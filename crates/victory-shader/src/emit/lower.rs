@@ -359,6 +359,9 @@ struct Lower<'a> {
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
+    /// A program with console lanes in a group of several host waves (not `halves`): the LDS
+    /// dword of `wave_base`'s counter ([`ticket_on`]).
+    ticket: Option<u32>,
     wave_base: Option<V>,
     /// Thread groups cut into host groups of one console wave
     /// ([`with_split_groups`]): how many console waves a console group has,
@@ -1335,6 +1338,17 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
     result
 }
 
+/// `VICTORY_THREAD_TICKET=1` (off by default): programs with console lanes (wave ops, lane
+/// masks read as numbers) whose thread group holds several host waves take their console
+/// threads from a group counter ([`Lower::wave_base`]) instead of the wave's first flat thread
+/// id rounded down. A host need not give a host wave a wave-aligned run of flat thread ids
+/// (NVIDIA fills 2-D groups from 16 x 2 tiles), and then the console lanes a wave op names are
+/// other threads than the console's (fxceless issue #1243, Vice-Tay c125c0c). Port of
+/// VIctory-NVIDIA-RT lower.rs, on by default there; here only for groups of whole host waves.
+fn ticket_on() -> bool {
+    std::env::var_os("VICTORY_THREAD_TICKET").is_some_and(|v| v == "1")
+}
+
 pub(super) fn host_max_wave() -> u32 {
     #[cfg(test)]
     if let Some(lanes) = TEST_HOST_WAVE.get() {
@@ -1585,6 +1599,8 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        // console lanes in a group of several host waves: the LDS dword of `wave_base`'s counter
+        let mut ticket: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             // (cut into host groups of one console wave: [`with_split_groups`])
             s.threads = Some(if SPLIT.get().is_some() { [64, 1, 1] } else { cs.threads });
@@ -1719,6 +1735,10 @@ impl<'a> Lower<'a> {
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
+                s.lds_dwords += 1;
+            } else if console_lanes && group > wave && group % wave == 0 && ticket_on() {
+                // the flat id rounded down is not a host wave's base on every host (#1243)
+                ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
@@ -1891,6 +1911,7 @@ impl<'a> Lower<'a> {
             clane: None,
             pair: None,
             halves,
+            ticket,
             wave_base: None,
             split: SPLIT.get().filter(|_| matches!(x.native.io, StageIo::Cs(_))),
             flat: None,
@@ -4386,7 +4407,7 @@ impl<'a> Lower<'a> {
     /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
     /// found. Branch-free, in the entry block, which every thread runs.
     fn wave_base(&mut self) -> Option<V> {
-        let slot = self.halves?;
+        let slot = self.halves.or(self.ticket)?;
         if let Some(v) = self.wave_base {
             return Some(v);
         }
@@ -4399,8 +4420,8 @@ impl<'a> Lower<'a> {
         self.group_sync(e);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let first = self.s.m.cmp(e, pred::EQ, lane, zero);
-        let k32 = self.s.m.i32(32);
-        let add = self.s.m.select(e, first, k32, zero);
+        let kw = self.s.m.i32(self.s.wave_size.unwrap_or(32));
+        let add = self.s.m.select(e, first, kw, zero);
         let ptr = self.s.m.element(e, lds, k);
         let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
         let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
@@ -4884,7 +4905,7 @@ impl<'a> Lower<'a> {
         let [x, y, _] = self.s.threads.expect("compute");
         let e = self.s.entry;
         let i32t = self.s.t.i32;
-        if self.halves.is_some() {
+        if self.halves.is_some() || self.ticket.is_some() {
             let f = self.console_thread();
             self.s.flags |= flags::WAVE_OPS;
             let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
