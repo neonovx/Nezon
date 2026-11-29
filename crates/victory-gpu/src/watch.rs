@@ -3337,10 +3337,16 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         // Deferred (texture skip, deferred aliases): a placeholder whose
         // bytes are there all the same, through the section's own view. Not
         // absent (copied as zeros and skipped from then on: the deferred
-        // aliases' buffers drew as wild geometry), but copied every time,
-        // through that view.
+        // aliases' buffers drew as wild geometry). Nothing can write it at
+        // this address without mapping it first (which tells us), so it is
+        // guarded as it stands: noted guarded and clean, and the caller's
+        // cover makes the page's other views read-only (the title's pool,
+        // where it writes), whose faults open this one too. Copying it every
+        // time instead cost 4-5 GB a frame in the open world (2 fps).
         if block < uncommitted_until && crate::scarlett_skip::any_deferred(block * BLOCK, BLOCK) {
             g.deferred.insert(block);
+            g.protected.insert(block);
+            g.clean.insert(block);
             continue;
         }
         if block < uncommitted_until {
