@@ -323,7 +323,10 @@ fn parse_reflect(spec: Option<&str>) -> f32 {
 fn reflect_cell() -> &'static Mutex<f32> {
     static SET: OnceLock<Mutex<f32>> = OnceLock::new();
     SET.get_or_init(|| {
-        let default = if specular().is_some() { 0.0 } else { 0.5 };
+        // 0.5 whether or not VICTORY_AMBIENT_SPECULAR is set: the miss stand-in does not
+        // run where CS_RayMiss is not dispatched (the cafe: 0 dispatches), and without this
+        // cap CS_UpdateHistory's eyes and glasses mirror the sky again (66f9bec).
+        let default = 0.5;
         let val = std::env::var("VICTORY_AMBIENT_REFLECT")
             .ok()
             .and_then(|v| v.trim().parse().ok())
@@ -334,8 +337,8 @@ fn reflect_cell() -> &'static Mutex<f32> {
 }
 
 /// The most glossy reflections may hold, as a multiple of the ambient light
-/// around (`VICTORY_AMBIENT_REFLECT=<multiple>`, default `0.0` when
-/// `VICTORY_AMBIENT_SPECULAR` is on, otherwise `0.5`; `0` leaves
+/// around (`VICTORY_AMBIENT_REFLECT=<multiple>`, default `0.5`, with or
+/// without `VICTORY_AMBIENT_SPECULAR`; `0` leaves
 /// `CS_UpdateHistory` untouched).
 fn reflect() -> f32 {
     #[cfg(feature = "diagnostics")]
