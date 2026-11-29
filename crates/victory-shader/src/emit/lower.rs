@@ -11179,8 +11179,10 @@ impl<'a> Lower<'a> {
                 .iter()
                 .find(|i| i.row == attribute.row && i.fp16)
                 .map(|i| {
+                    // (By every input the title declared: rows left out of a pixel
+                    // shader made for its mesh shader still pair as they did.)
                     let packs = if i.pack2 {
-                        input_packs(&self.x.native.io, &self.s.inputs)
+                        input_packs(&self.x.native.io, super::pixel_all_inputs().as_deref().unwrap_or(&self.s.inputs))
                     } else {
                         Vec::new()
                     };
@@ -11207,9 +11209,10 @@ impl<'a> Lower<'a> {
             Some((pack2, packs)) => {
                 // 16-bit values: one in the low half of each dword, or two
                 // per dword (`packed_half`); the host's are 32-bit floats.
+                let all = super::pixel_all_inputs();
                 let half = |l: &mut Self, h: u8| -> Result<Option<V>, Why> {
                     let src = if pack2 {
-                        packed_half(&l.s.inputs, &packs, attribute.row, h)
+                        packed_half(all.as_deref().unwrap_or(&l.s.inputs), &packs, attribute.row, h)
                     } else {
                         h.is_multiple_of(2).then_some((attribute.row, h / 2))
                     };

@@ -673,7 +673,8 @@ impl HostPipeline {
             // A mesh shader over D3D12's 32 KiB, made for this pixel shader.
             let trimmed = super::mesh_for(ms, find("pixel").map(|p| &**p));
             let code = |i: usize| match (&trimmed, i) {
-                (Some(dxil), 0) => D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
+                (Some(pair), 0) => D3D12_SHADER_BYTECODE { pShaderBytecode: pair.0.as_ptr().cast(), BytecodeLength: pair.0.len() },
+                (Some(pair), 1) => D3D12_SHADER_BYTECODE { pShaderBytecode: pair.1.as_ptr().cast(), BytecodeLength: pair.1.len() },
                 _ => code(i),
             };
             // "triangles": the stream names its topology since it did not

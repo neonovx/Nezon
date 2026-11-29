@@ -208,7 +208,7 @@ impl Shader {
 /// shaders validates made this way (GameBuild `scarlett-shaders --mesh-pairs`).
 /// `VICTORY_MESH_TRIM=0`: not made.
 #[cfg(windows)]
-pub(crate) fn mesh_for(ms: &Shader, ps: Option<&Shader>) -> Option<Arc<Vec<u8>>> {
+pub(crate) fn mesh_for(ms: &Shader, ps: Option<&Shader>) -> Option<Arc<(Vec<u8>, Vec<u8>)>> {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_MESH_TRIM").is_none_or(|v| v != "0")) {
         return None;
@@ -224,7 +224,7 @@ pub(crate) fn mesh_for(ms: &Shader, ps: Option<&Shader>) -> Option<Arc<Vec<u8>>>
         return None;
     }
     let ps = ps?;
-    type Made = Mutex<Option<HashMap<(String, String), Option<Arc<Vec<u8>>>>>>;
+    type Made = Mutex<Option<HashMap<(String, String), Option<Arc<(Vec<u8>, Vec<u8>)>>>>>;
     static MADE: Made = Mutex::new(None);
     let key = (ms.hash.clone(), ps.hash.clone());
     if let Some(v) = MADE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&key) {
@@ -232,11 +232,18 @@ pub(crate) fn mesh_for(ms: &Shader, ps: Option<&Shader>) -> Option<Arc<Vec<u8>>>
     }
     let made = victory_shader::emit::pixel_inputs_read(&ps.container)
         .ok_or_else(|| "the pixel shader does not translate".to_string())
-        .and_then(|keep| victory_shader::emit::translate_mesh_for(&ms.container, &keep).map_err(|e| e.to_string()));
+        .and_then(|keep| {
+            // Both made for the list: the pixel shader then declares no input
+            // the mesh shader leaves out (D3D12 refuses such a pipeline:
+            // E_INVALIDARG, its draws dropped, in Neon's play test).
+            let m = victory_shader::emit::translate_mesh_for(&ms.container, &keep).map_err(|e| e.to_string())?;
+            let p = victory_shader::emit::translate_pixel_for(&ps.container, &keep).map_err(|e| e.to_string())?;
+            Ok((m, p))
+        });
     let v = match made {
-        Ok(s) => {
+        Ok((m, p)) => {
             tracing::info!(mesh = %ms.hash, pixel = %ps.hash, "mesh shader made for its pixel shader (outputs past 32 KiB left out)");
-            Some(Arc::new(s.dxil))
+            Some(Arc::new((m.dxil, p.dxil)))
         }
         Err(e) => {
             tracing::warn!(mesh = %ms.hash, pixel = %ps.hash, error = %e, "mesh shader over 32 KiB not made for its pixel shader; drawn as it is");

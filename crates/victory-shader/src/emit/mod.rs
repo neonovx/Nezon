@@ -534,6 +534,39 @@ fn wide_by_name(c: &Container) -> bool {
 thread_local! {
     /// The vertex outputs a mesh shader keeps ([`translate_mesh_for`]).
     static MESH_KEEP: std::cell::RefCell<Option<Vec<(String, u32)>>> = const { std::cell::RefCell::new(None) };
+    /// The inputs a pixel shader keeps ([`translate_pixel_for`]).
+    static PIXEL_KEEP: std::cell::RefCell<Option<Vec<(String, u32)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A container's input (`ISG1`) or output (`OSG1`) signature: (semantic
+/// name, index, system value, register row, first column, columns), for
+/// checking that two stages' signatures link.
+pub fn signature_elements(container: &[u8], output: bool) -> Option<Vec<(String, u32, u8, Option<u32>, u8, u8)>> {
+    let c = Container::parse(container).ok()?;
+    let part = c.part(if output { FourCC::OSG1 } else { FourCC::ISG1 })?;
+    Some(signature(part.data).ok()?.into_iter().map(|e| (e.name, e.index, e.kind, e.row, e.col, e.cols)).collect())
+}
+
+/// Translates a pixel shader declaring only the `keep` inputs (the ones it
+/// reads, [`pixel_inputs_read`]; system values always stay): the partner of
+/// a mesh shader made by [`translate_mesh_for`] with the same list, whose
+/// signatures then match.
+pub fn translate_pixel_for(container: &[u8], keep: &[(String, u32)]) -> Result<HostShader, ShaderError> {
+    PIXEL_KEEP.with(|k| *k.borrow_mut() = Some(keep.to_vec()));
+    let r = translate(container);
+    PIXEL_KEEP.with(|k| *k.borrow_mut() = None);
+    PIXEL_ALL.with(|a| *a.borrow_mut() = None);
+    r
+}
+
+thread_local! {
+    /// Every input a pixel shader made by [`translate_pixel_for`] declared
+    /// before some were left out: 16-bit rows pair by them.
+    static PIXEL_ALL: std::cell::RefCell<Option<Vec<container::SigElement>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn pixel_all_inputs() -> Option<Vec<container::SigElement>> {
+    PIXEL_ALL.with(|a| a.borrow().clone())
 }
 
 /// Translates a mesh shader for one pixel shader that reads only the
@@ -1222,6 +1255,18 @@ fn emit_program_plain(
     // A mesh shader made for one pixel shader ([`translate_mesh_for`]): the
     // vertex outputs it does not read are left out (their exports find no
     // element and are dropped), so the outputs fit D3D12's 32 KiB.
+    // Its pixel shader made for it likewise: the inputs it never reads left
+    // out, so that it declares none the mesh shader no longer writes (D3D12
+    // refuses a pipeline whose pixel shader declares an input the stage
+    // before does not output).
+    if pixel {
+        PIXEL_KEEP.with(|k| {
+            if let Some(keep) = &*k.borrow() {
+                PIXEL_ALL.with(|a| *a.borrow_mut() = Some(inputs.clone()));
+                inputs.retain(|e| e.kind != 0 || keep.iter().any(|(n, i)| n.eq_ignore_ascii_case(&e.name) && *i == e.index));
+            }
+        });
+    }
     if matches!(native.io, crate::native::StageIo::Ms(_)) {
         MESH_KEEP.with(|k| {
             if let Some(keep) = &*k.borrow() {
