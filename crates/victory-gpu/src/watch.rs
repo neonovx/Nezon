@@ -3794,6 +3794,10 @@ static MET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Memory that is not there with no change under way is not waited for.
 fn came_back(at: usize, write: bool) -> bool {
     let there = || {
+        // (Deferred again after the change: mapped now.)
+        if crate::scarlett_skip::fault(at, 0) {
+            return true;
+        }
         if !write {
             return readable_view(at);
         }
@@ -4086,6 +4090,14 @@ pub(crate) fn install() {
         let _fault = crate::timeline::span("a fault looked at");
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
+        // GameBuild SCARLETT_SKIP_TEX_MAP: texture pages left unmapped are
+        // mapped at their first access.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && crate::scarlett_skip::fault(r.ExceptionInformation[1], r.ExceptionAddress as usize)
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         const READ: usize = 0;
         const WRITE: usize = 1;
         // A fault of our own copies (`crate::safecopy`): whatever it is, if

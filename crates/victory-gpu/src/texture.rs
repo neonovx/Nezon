@@ -1350,6 +1350,20 @@ impl Staging {
         } else {
             waited(2, crate::watch::title_memory_reading)
         };
+        // GameBuild SCARLETT_SKIP_TEX_MAP: none of it mapped, all of it in
+        // the section's view: read whole through the copy, which reads there.
+        if crate::scarlett_skip::all_deferred(start, size) {
+            return with_title(self.memory, size, |tiled| {
+                let hash = digest(tiled);
+                if last.hash == Some(hash) {
+                    return size;
+                }
+                last.hash = Some(hash);
+                found_blind(last);
+                self.detile(tiled);
+                size
+            });
+        }
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
@@ -1622,7 +1636,7 @@ impl Staging {
             } else if crate::scarlett_tex::mode() == 2 && compared {
                 crate::scarlett_tex::verified(!differs);
                 if differs {
-                    crate::scarlett_tex::diff_detail(self.memory as usize, &desc, diff_mask, zero_mask, shard.as_ref().map(|h| h.chain.as_slice()), title_chain.as_deref());
+                    crate::scarlett_tex::diff_detail(self.memory as usize, &desc, diff_mask, zero_mask, shard.as_ref().map(|h| h.chain), title_chain.as_deref());
                 }
             }
         }

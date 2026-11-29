@@ -1529,11 +1529,13 @@ struct Op {
     had: bool,
     /// The placeholder is the page's own (or will be, after the unmapping).
     own: bool,
+    /// GameBuild SCARLETT_SKIP_TEX_MAP: left unmapped ([defer]).
+    defer: bool,
 }
 
 impl Op {
     fn new(at: usize, slice: Option<Slice>) -> Op {
-        Op { at, slice, had: false, own: false }
+        Op { at, slice, had: false, own: false, defer: false }
     }
 
     /// The system calls; whether the host did as asked.
@@ -1554,6 +1556,9 @@ impl Op {
         let Some(slice) = &self.slice else {
             return true;
         };
+        if self.defer {
+            return true;
+        }
         show(self.at, PAGE, slice, self.own)
     }
 }
@@ -1576,8 +1581,12 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     shown_mut().forget(op.at, size, &slice);
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
-                physical.holes.remove(&op.at);
-                (op.had, op.own) = (true, lean());
+                // GameBuild: a deferred view has no view behind it.
+                let deferred = undefer(op.at);
+                if !deferred {
+                    physical.holes.remove(&op.at);
+                    (op.had, op.own) = (true, lean());
+                }
             }
             // Part of a larger view.
             Some(_) => {
@@ -1585,7 +1594,8 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             }
             None => {}
         }
-        if op.had {
+        op.defer = op.slice.is_some() && defer_wanted(op.at, PAGE);
+        if op.had || op.defer {
             continue;
         }
         op.own = physical.holes.remove(&op.at) == Some(PAGE) && lean();
@@ -1601,6 +1611,16 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     let mut ok = true;
     for (op, done) in done {
         match op.slice {
+            Some(slice) if done && op.defer => {
+                if op.had {
+                    physical.holes.insert(op.at, PAGE);
+                }
+                if !defer(physical, op.at, PAGE, &slice) {
+                    // No section view: mapped after all, here.
+                    victory_gpu::scarlett_skip::fell_back();
+                    ok &= map(physical, op.at, PAGE, slice);
+                }
+            }
             Some(slice) if done => {
                 // As in `map`.
                 shown_mut().note(op.at, PAGE, &slice);
@@ -1730,7 +1750,7 @@ mod pool {
             .ops
             .iter()
             .map(|(op, done)| {
-                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own };
+                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own, defer: op.defer };
                 (op, done.load(Ordering::Acquire))
             })
             .collect()
@@ -1740,6 +1760,12 @@ mod pool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    if defer_wanted(base, len) {
+        if defer(physical, base, len, &slice) {
+            return true;
+        }
+        victory_gpu::scarlett_skip::fell_back();
+    }
     let own = physical.holes.remove(&base) == Some(len) && lean();
     if !show(base, len, &slice, own) {
         return false;
@@ -1756,6 +1782,159 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     true
 }
 
+// ------------------------------------------------------------------ GameBuild SCARLETT_SKIP_TEX_MAP
+
+/// Views noted as mapped but left a placeholder (`victory_gpu::scarlett_skip`):
+/// address -> (bytes, what it shows, the runtime's own address of those
+/// bytes in the section's view). Taken after [`PHYSICAL`] where both are;
+/// the fault that maps one for real takes this alone.
+static DEFERRED: LazyLock<Mutex<BTreeMap<usize, (usize, Slice, usize)>>> = LazyLock::new(Default::default);
+
+fn deferred_lock() -> MutexGuard<'static, BTreeMap<usize, (usize, Slice, usize)>> {
+    DEFERRED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The deferred view holding `at`: its address and entry.
+fn deferred_at(d: &BTreeMap<usize, (usize, Slice, usize)>, at: usize) -> Option<(usize, usize, usize)> {
+    d.range(..=at).next_back().filter(|(base, v)| at < **base + v.0).map(|(base, v)| (*base, v.0, v.2))
+}
+
+/// Whether `[base, base + len)` may be left unmapped: the switch is on and
+/// it lies under textures the title fills.
+fn defer_wanted(base: usize, len: usize) -> bool {
+    #[cfg(test)]
+    let tested = TEST_DEFER.with(|t| t.get()).is_some_and(|(a, n)| base >= a && base + len <= a + n);
+    #[cfg(not(test))]
+    let tested = false;
+    if !tested && !victory_gpu::scarlett_skip::on() {
+        return false;
+    }
+    static HOOKS: std::sync::Once = std::sync::Once::new();
+    HOOKS.call_once(|| {
+        victory_gpu::scarlett_skip::set_hooks(victory_gpu::scarlett_skip::Hooks {
+            copy: deferred_copy,
+            next: deferred_next,
+            materialize,
+            all: deferred_all,
+        })
+    });
+    tested || victory_gpu::scarlett_skip::is_texture(base, len)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: a range this thread's mapping calls defer, switch or not.
+    static TEST_DEFER: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Notes `[base, base + len)` as showing `slice` without mapping it: the
+/// section's pages are committed through its own view, which DirectStorage
+/// writes them through. False (nothing done) without such a view.
+fn defer(physical: &mut Physical, base: usize, len: usize, slice: &Slice) -> bool {
+    let Some(ours) = slice.section.window(slice.index, len / PAGE) else {
+        return false;
+    };
+    // Before anything is told of it: a fault there finds it from now on.
+    deferred_lock().insert(base, (len, slice.clone(), ours));
+    victory_gpu::scarlett_skip::deferred(len);
+    // As in `map`.
+    shown_mut().note(base, len, slice);
+    victory_gpu::title_memory_remapped(base, len);
+    victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    physical.views.insert(base, (len, slice.clone()));
+    true
+}
+
+/// The view at `at` is being unmapped: whether it was a deferred one (then
+/// no view of the host's is there to unmap).
+fn undefer(at: usize) -> bool {
+    let gone = deferred_lock().remove(&at).is_some();
+    if gone {
+        victory_gpu::scarlett_skip::undeferred(false);
+    }
+    gone
+}
+
+/// [`victory_gpu::scarlett_skip::Hooks::copy`].
+fn deferred_copy(buf: *mut u8, at: usize, len: usize, write: bool) -> usize {
+    let d = deferred_lock();
+    let Some((base, bytes, ours)) = deferred_at(&d, at) else {
+        return 0;
+    };
+    let n = len.min(base + bytes - at);
+    let there = (ours + (at - base)) as *mut u8;
+    // SAFETY: committed bytes of the section's view, kept while the entry
+    // (and its section) is; `buf` holds `len` bytes, the caller's.
+    unsafe {
+        if write {
+            std::ptr::copy_nonoverlapping(buf.cast_const(), there, n);
+        } else {
+            std::ptr::copy_nonoverlapping(there.cast_const(), buf, n);
+        }
+    }
+    n
+}
+
+/// [`victory_gpu::scarlett_skip::Hooks::next`].
+fn deferred_next(at: usize, end: usize) -> Option<usize> {
+    if at >= end {
+        return None;
+    }
+    let d = deferred_lock();
+    if deferred_at(&d, at).is_some() {
+        return Some(at);
+    }
+    d.range(at + 1..end).next().map(|(base, _)| *base)
+}
+
+/// [`victory_gpu::scarlett_skip::Hooks::all`].
+fn deferred_all(at: usize, len: usize) -> bool {
+    let end = at + len;
+    let d = deferred_lock();
+    let mut pos = at;
+    while pos < end {
+        let Some((base, bytes, _)) = deferred_at(&d, pos) else {
+            return false;
+        };
+        pos = base + bytes;
+    }
+    true
+}
+
+/// [`victory_gpu::scarlett_skip::Hooks::materialize`]: the deferred view
+/// holding `at` is mapped for real. Takes [`DEFERRED`] alone (never
+/// [`PHYSICAL`]: the faulting thread may hold a read in place that a
+/// mapping call holding it waits for). Waits at most a second for it.
+fn materialize(at: usize) -> bool {
+    let started = std::time::Instant::now();
+    let mut d = loop {
+        match DEFERRED.try_lock() {
+            Ok(d) => break d,
+            Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if started.elapsed().as_secs() >= 1 {
+                    return false;
+                }
+                std::thread::yield_now();
+            }
+        }
+    };
+    let Some((base, _, _)) = deferred_at(&d, at) else {
+        return false;
+    };
+    let Some((len, slice, ours)) = d.remove(&base) else {
+        return false;
+    };
+    // A mapping call beside it may cut the same placeholder: tried again.
+    for _ in 0..3 {
+        if show(base, len, &slice, false) {
+            victory_gpu::scarlett_skip::undeferred(true);
+            return true;
+        }
+    }
+    d.insert(base, (len, slice, ours));
+    false
+}
 /// Cuts `[base, base + len)` out of the placeholder it is in (which fails
 /// harmlessly when the range is the whole placeholder).
 fn split(base: usize, len: usize) {
@@ -1902,8 +2081,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             victory_gpu::title_memory_splitting(at, size);
         }
         victory_gpu::title_memory_unmapping(at, size);
+        // GameBuild: a deferred view has no view behind it (its placeholder
+        // is as it was, and so is what `holes` says of it).
+        let deferred = undefer(at);
         // SAFETY: a view we mapped; it becomes a placeholder again.
-        let gone = counted(Call::Unmap, || unsafe {
+        let gone = !deferred && counted(Call::Unmap, || unsafe {
             UnmapViewOfFile2(
                 GetCurrentProcess(),
                 MEMORY_MAPPED_VIEW_ADDRESS {
@@ -1911,8 +2093,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 },
                 MEM_PRESERVE_PLACEHOLDER,
             )
-        });
-        if gone != 0 && at >= base && at + size <= end {
+        }) != 0;
+        if gone && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
         if at < base {
@@ -2347,8 +2529,63 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 
-    /// Many pages in one call: mapped, moved over each other's addresses,
-    /// given twice in one list, copied by the GPU's mappings and unmapped.
+    /// GameBuild SCARLETT_SKIP_TEX_MAP: deferred pages are not mapped, take
+    /// DirectStorage's writes and the runtime's copies through the section
+    /// view, and are mapped with their bytes at the first access.
+    #[test]
+    fn deferred_texture_pages_map_at_first_access() {
+        const N: usize = 4;
+        let pages = allocate(N);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), N * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        let at = |k: usize| (a + k * PAGE) as *mut c_void;
+        TEST_DEFER.with(|t| t.set(Some((a, N * PAGE))));
+        // One call: the whole range deferred.
+        assert_eq!(XMemMapPhysicalPages(at(0), N, pages.as_ptr()), at(0));
+        assert!((0..N).all(|k| query(at(k)).host.State == MEM_RESERVE));
+        assert!(deferred_all(a, N * PAGE));
+        // DirectStorage's way in: through the section's view.
+        let data: Vec<u8> = (0..N * PAGE).map(|i| (i * 7 % 251) as u8).collect();
+        assert!(write_physical(&pages, 0, &data));
+        // The runtime's copy reads it there.
+        let mut back = vec![0u8; 3 * PAGE];
+        assert_eq!(deferred_copy(back.as_mut_ptr(), a + PAGE / 2, back.len(), false), back.len());
+        assert_eq!(back[..], data[PAGE / 2..PAGE / 2 + 3 * PAGE]);
+        assert_eq!(deferred_next(a + N * PAGE, a + 2 * N * PAGE), None);
+        assert_eq!(deferred_next(a + 5, a + PAGE), Some(a + 5));
+        // A write through the copy lands in the pages.
+        assert_eq!(deferred_copy([9u8; 8].as_ptr().cast_mut(), a + 64, 8, true), 8);
+        // The first access maps it, with the bytes.
+        // SAFETY: deferred title memory: the fault maps it.
+        unsafe {
+            assert_eq!(at(0).cast::<u8>().add(64).read_volatile(), 9);
+            assert_eq!(at(0).cast::<u8>().add(200).read_volatile(), data[200]);
+            assert_eq!(at(3).cast::<u8>().add(5).read_volatile(), data[3 * PAGE + 5]);
+        }
+        assert_eq!(query(at(0)).host.State, MEM_COMMIT);
+        assert!(deferred_lock().range(a..a + N * PAGE).next().is_none());
+        // Unmapped, then a scatter: each page deferred, then mapped by its read.
+        assert_eq!(XMemMapPhysicalPages(at(0), N, std::ptr::null()), at(0));
+        assert!((0..N).all(|k| query(at(k)).host.State == MEM_RESERVE));
+        let to: Vec<*mut c_void> = (0..N).map(|k| at(N - 1 - k)).collect();
+        assert_eq!(XMemMapPhysicalPagesScatter(to.as_ptr(), N, pages.as_ptr()), 1);
+        assert_eq!(deferred_lock().range(a..a + N * PAGE).count(), N);
+        for k in 0..N {
+            // SAFETY: as above; page k shows physical page N - 1 - k.
+            unsafe { assert_eq!(at(k).cast::<u8>().add(300).read_volatile(), data[(N - 1 - k) * PAGE + 300]) };
+        }
+        // Remapped over a deferred and a mapped page alike; then all gone.
+        assert_eq!(XMemMapPhysicalPagesScatter([at(0), at(1)].as_ptr(), 2, [pages[0], pages[1]].as_ptr()), 1);
+        // SAFETY: as above.
+        unsafe { assert_eq!(at(1).cast::<u8>().add(1).read_volatile(), data[PAGE + 1]) };
+        assert_eq!(XMemMapPhysicalPages(at(0), N, std::ptr::null()), at(0));
+        assert!((0..N).all(|k| query(at(k)).host.State == MEM_RESERVE));
+        assert!(physical().views.range(a..a + N * PAGE).next().is_none());
+        assert!(deferred_lock().range(a..a + N * PAGE).next().is_none());
+        TEST_DEFER.with(|t| t.set(None));
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    /// Many pages in one call: mapped, moved over each other's addresses,    /// given twice in one list, copied by the GPU's mappings and unmapped.
     #[test]
     fn a_scatter_of_many_pages_is_what_one_after_the_other_is() {
         const N: usize = 200;

@@ -8833,6 +8833,11 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if len == 0 {
         return;
     }
+    // GameBuild SCARLETT_SKIP_TEX_MAP: title memory left unmapped is read
+    // and written through the section's own view.
+    if crate::scarlett_skip::copy(dst, src, len, title_dst) {
+        return;
+    }
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
     // the destination's region: in the title's big blocks that is

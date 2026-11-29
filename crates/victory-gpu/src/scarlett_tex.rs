@@ -50,7 +50,7 @@ pub(crate) fn wants_staging() -> bool {
 
 // ------------------------------------------------------------------ counters
 
-static C: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static C: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 const LANDED: usize = 0; // chunk landings recorded
 const ASKED: usize = 1; // textures detiled while the overlay was on
 const NO_LANDING: usize = 2; // address not shown by any landed chunk
@@ -68,6 +68,9 @@ const DIFF_SMALL_ONLY: usize = 13; // verify: only levels of 16x16 blocks or les
 const DIFF_TITLE_ZERO: usize = 14; // verify: a differing level is all zero in title memory
 const DUMPED: usize = 15;
 const NOT_STREAMED: usize = 16; // verify: levels skipped, their pages not landed yet
+const PREFETCH_QUEUED: usize = 17; // textures whose shard bytes were asked ahead
+const PREFETCH_DROPPED: usize = 18; // not asked: the prefetch budget was full
+const PREFETCH_BYTES: usize = 19; // bytes asked ahead
 
 fn add(i: usize) {
     C[i].fetch_add(1, Ordering::Relaxed);
@@ -76,6 +79,7 @@ fn add(i: usize) {
 /// Called once per presented frame: one line every 120 frames.
 pub fn tick() {
     static FRAMES: AtomicU64 = AtomicU64::new(0);
+    crate::scarlett_skip::tick();
     if !wants_staging() {
         return;
     }
@@ -102,6 +106,9 @@ pub fn tick() {
         diff_small_only = v[DIFF_SMALL_ONLY],
         diff_title_zero = v[DIFF_TITLE_ZERO],
         levels_not_streamed = v[NOT_STREAMED],
+        prefetch_queued = v[PREFETCH_QUEUED],
+        prefetch_dropped = v[PREFETCH_DROPPED],
+        prefetch_mib = v[PREFETCH_BYTES] >> 20,
         "scarlett textures (mode {})",
         mode()
     );
@@ -125,6 +132,8 @@ struct PackInfo {
     chunks: HashMap<u64, (u64, u64)>,
     /// first page -> (key, w, h, mips, fmt, 64 KiB tiles)
     by_page: HashMap<u64, (u64, u32, u32, u32, u32, bool)>,
+    /// The keys of `by_page`, sorted: the textures a chunk's pages start.
+    starts: Vec<u64>,
 }
 
 struct Overlay {
@@ -135,7 +144,9 @@ struct Overlay {
     infos: Mutex<HashMap<u16, Option<std::sync::Arc<PackInfo>>>>,
     /// title address -> (bytes, pack, byte offset in the pack's virtual pages)
     shown: RwLock<BTreeMap<usize, (usize, u16, u64)>>,
-    shards: Mutex<HashMap<u32, std::sync::Arc<std::fs::File>>>,
+    /// Shards mapped read-only (address space only: no commit charge, and
+    /// their pages are the file cache's, which Windows takes back as needed).
+    shards: Mutex<HashMap<u32, Option<&'static [u8]>>>,
 }
 
 fn overlay() -> Option<&'static Overlay> {
@@ -262,7 +273,9 @@ fn pack_info(o: &Overlay, pack: u16) -> Option<std::sync::Arc<PackInfo>> {
             let full = 32 - w.max(h).leading_zeros();
             by_page.insert(q1 & 0x1f_ffff, (key, w, h, mips.min(full).max(1), ((a >> 35) & 0x7f) as u32, (a >> 56) & 7 == 0));
         }
-        Some(PackInfo { chunks, by_page })
+        let mut starts: Vec<u64> = by_page.keys().copied().collect();
+        starts.sort_unstable();
+        Some(PackInfo { chunks, by_page, starts })
     };
     let v = load().map(std::sync::Arc::new);
     if v.is_none() {
@@ -291,7 +304,7 @@ pub fn landed(path: &str, file_offset: u64, pieces: &[(usize, usize, usize)]) {
     let Some(o) = overlay() else { return };
     let Some(pack) = pack_of(o, path) else { return };
     let Some(info) = pack_info(o, pack) else { return };
-    let Some(&(first_page, _)) = info.chunks.get(&file_offset) else { return };
+    let Some(&(first_page, end_page)) = info.chunks.get(&file_offset) else { return };
     let base = first_page * 4096;
     let mut g = o.shown.write().unwrap_or_else(|e| e.into_inner());
     for &(at, va, n) in pieces {
@@ -302,23 +315,113 @@ pub fn landed(path: &str, file_offset: u64, pieces: &[(usize, usize, usize)]) {
         }
         g.insert(va, (n, pack, base + at as u64));
     }
+    drop(g);
     add(LANDED);
-}
-
-fn shard_file(o: &Overlay, shard: u32) -> Option<std::sync::Arc<std::fs::File>> {
-    let mut g = o.shards.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(f) = g.get(&shard) {
-        return Some(f.clone());
+    if prefetch_on() {
+        prefetch_chunk(o, pack, &info, first_page, end_page);
     }
-    let f = std::sync::Arc::new(std::fs::File::open(o.dir.join(format!("shard_{shard:04}.bin"))).ok()?);
-    g.insert(shard, f.clone());
-    Some(f)
 }
 
+/// Shard `shard`, mapped read-only for the rest of the run.
+fn shard_map(o: &Overlay, shard: u32) -> Option<&'static [u8]> {
+    let mut g = o.shards.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = g.get(&shard) {
+        return *m;
+    }
+    let m = std::fs::File::open(o.dir.join(format!("shard_{shard:04}.bin")))
+        .ok()
+        // SAFETY: GameBuild's output, written once and not changed while the
+        // runtime runs (a shard is rewritten only by a scarlett-assets run).
+        .and_then(|f| unsafe { memmap2::Mmap::map(&f) }.ok())
+        .map(|m| &**Box::leak(Box::new(m)));
+    if m.is_none() {
+        tracing::warn!(shard, "scarlett textures: shard not mapped; its textures fall back");
+    }
+    g.insert(shard, m);
+    m
+}
+
+// ------------------------------------------------------------------ prefetch
+
+/// `SCARLETT_TEX_PREFETCH=0` turns off reading ahead (on with modes 2 and 3).
+fn prefetch_on() -> bool {
+    static P: OnceLock<bool> = OnceLock::new();
+    *P.get_or_init(|| std::env::var_os("SCARLETT_TEX_PREFETCH").is_none_or(|v| v != "0"))
+}
+
+/// Bytes asked ahead and not yet handed to Windows: at most
+/// `SCARLETT_PREFETCH_MB` (256 unless set). A landing over budget is not
+/// asked ahead; its texture is read when it is detiled, as before.
+static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+fn budget() -> u64 {
+    static B: OnceLock<u64> = OnceLock::new();
+    *B.get_or_init(|| std::env::var("SCARLETT_PREFETCH_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256u64) << 20)
+}
+
+/// The prefetch thread's queue (byte ranges of mapped shards).
+fn prefetcher() -> &'static std::sync::mpsc::Sender<&'static [u8]> {
+    static Q: OnceLock<std::sync::mpsc::Sender<&'static [u8]>> = OnceLock::new();
+    Q.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<&'static [u8]>();
+        let _ = std::thread::Builder::new().name("scarlett prefetch".into()).spawn(move || {
+            use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+            // SAFETY: a plain call on our own thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            while let Ok(first) = rx.recv() {
+                let mut batch = vec![first];
+                while batch.len() < 64 {
+                    match rx.try_recv() {
+                        Ok(r) => batch.push(r),
+                        Err(_) => break,
+                    }
+                }
+                let ranges: Vec<WIN32_MEMORY_RANGE_ENTRY> = batch
+                    .iter()
+                    .map(|r| WIN32_MEMORY_RANGE_ENTRY { VirtualAddress: r.as_ptr() as *mut _, NumberOfBytes: r.len() })
+                    .collect();
+                // SAFETY: ranges of read-only file views that stay mapped for
+                // the run. Windows reads them into the file cache (not this
+                // process's working set, and no commit charge).
+                unsafe { PrefetchVirtualMemory(GetCurrentProcess(), ranges.len(), ranges.as_ptr(), 0) };
+                let bytes: u64 = batch.iter().map(|r| r.len() as u64).sum();
+                IN_FLIGHT.fetch_sub(bytes, Ordering::Relaxed);
+            }
+        });
+        tx
+    })
+}
+
+/// A chunk of `pack` landed: ask Windows ahead for the shard bytes of the
+/// textures that start in its pages, so that detiling finds them in memory.
+fn prefetch_chunk(o: &Overlay, pack: u16, info: &PackInfo, first_page: u64, end_page: u64) {
+    let from = info.starts.partition_point(|&p| p < first_page);
+    for &page in info.starts[from..].iter().take_while(|&&p| p < end_page) {
+        let Some(&(key, ..)) = info.by_page.get(&page) else { continue };
+        let Some(r) = o.index.get(&(pack, key)) else { continue };
+        if r.status != 0 || r.size == 0 {
+            continue;
+        }
+        let Some(m) = shard_map(o, r.shard) else { continue };
+        let Some(bytes) = m.get(r.offset as usize..(r.offset + r.size) as usize) else { continue };
+        if IN_FLIGHT.fetch_add(r.size, Ordering::Relaxed) + r.size > budget() {
+            IN_FLIGHT.fetch_sub(r.size, Ordering::Relaxed);
+            add(PREFETCH_DROPPED);
+            continue;
+        }
+        if prefetcher().send(bytes).is_err() {
+            IN_FLIGHT.fetch_sub(r.size, Ordering::Relaxed);
+            continue;
+        }
+        add(PREFETCH_QUEUED);
+        C[PREFETCH_BYTES].fetch_add(r.size, Ordering::Relaxed);
+    }
+}
 /// A pack texture found for a title texture.
 pub(crate) struct Hit {
-    /// The shard's linear mip chain, mip 0 first.
-    pub chain: Vec<u8>,
+    /// The shard's linear mip chain, mip 0 first (in the mapped shard).
+    pub chain: &'static [u8],
     pack: u16,
     virt: u64,
     big: bool,
@@ -365,8 +468,8 @@ pub(crate) fn shard_chain(address: usize, desc: &Desc) -> Option<Hit> {
         return None;
     }
     let _ = r.fmt;
-    let f = shard_file(o, r.shard)?;
-    Some(Hit { chain: read_at(&f, r.offset, r.size as usize)?, pack, virt, big })
+    let m = shard_map(o, r.shard)?;
+    Some(Hit { chain: m.get(r.offset as usize..(r.offset + r.size) as usize)?, pack, virt, big })
 }
 
 /// Tile bit patterns of the pack's texture layout (GameBuild ttdb.rs, from

@@ -2792,6 +2792,10 @@ fn hand_out_resource(
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
+        // GameBuild SCARLETT_SKIP_TEX_MAP: pages under it may stay unmapped.
+        if fills(&desc) && crate::scarlett_skip::on() {
+            crate::scarlett_skip::texture_made(resource.data() as usize, footprint(&desc).map_or(0, |i| i.size as usize));
+        }
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
             TARGETS_AT
@@ -2837,6 +2841,9 @@ impl Drop for Resource {
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
+            if fills(&self.desc) && crate::scarlett_skip::on() {
+                crate::scarlett_skip::texture_gone(self.data() as usize, footprint(&self.desc).map_or(0, |i| i.size as usize));
+            }
             crate::texback::released(address);
             textures().remove(&address);
             if !fills(&self.desc) {

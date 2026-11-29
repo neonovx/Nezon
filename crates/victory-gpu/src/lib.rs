@@ -55,6 +55,7 @@ mod picked;
 mod pool;
 mod scarlett_aot;
 pub mod scarlett_mem;
+pub mod scarlett_skip;
 pub mod scarlett_tex;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
