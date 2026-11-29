@@ -375,7 +375,7 @@ fn most() -> f32 {
 }
 
 /// The share of the sky's light a surface takes by how much it faces up and
-/// how open it is (`VICTORY_AMBIENT_SKY`, 0 unset: none). The estimate sees
+/// how open it is (`VICTORY_AMBIENT_SKY`, 2 unset; 0: none). The estimate sees
 /// only what is on screen, and in the open the console's rays bring the sky:
 /// shade that faces open sky (a truck's side) stayed about 3x darker than
 /// its footage. The sky's light is the slow mean of the screen cells that
@@ -387,7 +387,7 @@ fn sky() -> f32 {
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.0)
+            .unwrap_or(2.0)
     })
 }
 
