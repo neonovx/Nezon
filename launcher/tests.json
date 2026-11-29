@@ -1,0 +1,56 @@
+{
+  "_readme": [
+    "Nezon launcher config. Claude threads: add a test by appending an object to 'tests'.",
+    "Fields: name (shown in the drop-down), exe (relative paths are from the Nezon-perf folder),",
+    "env (VICTORY_* variables; they win over play-nezon.ps1's preset), args (extra play-nezon.ps1",
+    "parameters such as -Preset none, -Cache <dir>, -Data <dir>, -Console series-s),",
+    "look_for (what Neon should check), from (which thread asked), added (date).",
+    "Remove an entry once its result is in. Keep the file valid JSON (no trailing commas)."
+  ],
+  "game": "F:\\xboxgame1234\\game_scarlett_master.exe",
+  "play": {
+    "name": "Main build (release, mimalloc, sky-light default)",
+    "exe": "target\\release\\victory.exe",
+    "env": {},
+    "args": []
+  },
+  "framegen": {
+    "_note": "DLSS Frame Generation exists only in VIctory-NVIDIA-main's source (not built, not ported to Nezon). The checkbox enables itself once 'exe' exists and streamline_dir holds sl.interposer.dll.",
+    "exe": "",
+    "streamline_dir": "C:\\dev\\sdk\\streamline-sdk-v2.14.16\\bin\\x64",
+    "env": {
+      "VICTORY_DLSS": "1",
+      "VICTORY_DLSS_MODE": "quality",
+      "VICTORY_FRAMEGEN": "1",
+      "VICTORY_THIN": "1",
+      "VICTORY_NATIVE_1440P": "1"
+    }
+  },
+  "tests": [
+    {
+      "name": "Cafe scene: ambient reflections 0.5, glass off",
+      "exe": "target\\diag\\victory.exe",
+      "env": {
+        "VICTORY_AMBIENT_REFLECT": "0.5",
+        "VICTORY_AMBIENT_REFLECT_GLASS": "0",
+        "VICTORY_UPLOAD_AHEAD": "0",
+        "VICTORY_LOG": "info"
+      },
+      "args": [],
+      "look_for": "Go to the cafe scene. Check the glass and shiny surfaces: are reflections still too bright, missing, or flickering compared with the main build? Save the log afterwards and say what you saw.",
+      "from": "Coordinator (pending cafe-scene check)",
+      "added": "2026-11-29"
+    },
+    {
+      "name": "Release mimalloc, cool_fox preset (baseline)",
+      "exe": "target\\release\\victory.exe",
+      "env": {
+        "VICTORY_LOG": "info"
+      },
+      "args": [],
+      "look_for": "Baseline for comparing tests: play a few minutes in the same spot, note the FPS in the title bar and any stutter. Same exe as Play, but with an info-level log to save.",
+      "from": "Coordinator",
+      "added": "2026-11-29"
+    }
+  ]
+}
