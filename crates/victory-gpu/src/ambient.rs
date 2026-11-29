@@ -374,6 +374,23 @@ fn most() -> f32 {
     })
 }
 
+/// The share of the sky's light a surface takes by how much it faces up and
+/// how open it is (`VICTORY_AMBIENT_SKY`, 0 unset: none). The estimate sees
+/// only what is on screen, and in the open the console's rays bring the sky:
+/// shade that faces open sky (a truck's side) stayed about 3x darker than
+/// its footage. The sky's light is the slow mean of the screen cells that
+/// see no surface.
+fn sky() -> f32 {
+    static SKY: OnceLock<f32> = OnceLock::new();
+    *SKY.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_SKY")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -390,7 +407,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -400,13 +417,15 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float reflect_cap;
-    float once;
+    float once; float sky;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are, from SHARES on the share of the title's own
 // light at each of the 25 places of a cell the keep reads (x; y: written).
 #define SHARES (2 * CELLS + 1)
+// After the shares: the sky's light, a slow mean of the cells that see it.
+#define SKY (SHARES + 25 * CELLS)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -450,6 +469,12 @@ void mean() {
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    // The sky's light: the cells that see nothing (where the last place put
+    // them), kept from before where none does.
+    float3 sky_sum = 0; float sky_n = 0;
+    for (uint j = 0; j < CELLS; j++) if (cells[CELLS + 1 + j].z >= 999.0) { sky_sum += cells[j].rgb; sky_n += 1.0; }
+    float4 sky_was = cells[SKY];
+    if (sky_n >= 4.0) cells[SKY] = float4(sky_was.a > 0.0 ? lerp(sky_was.rgb, sky_sum / sky_n, follow) : sky_sum / sky_n, 1.0);
 }
 #endif
 
@@ -704,6 +729,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // The sky seen from here (`VICTORY_AMBIENT_SKY`): its light, by how much
+    // the surface faces up (the camera is taken as level) and how open it is.
+    if (sky > 0.0 && cells[SKY].a > 0.0) found += cells[SKY].rgb * sky * saturate(0.5 + 0.5 * n.y) * open;
     float3 was = unpack(light[p]);
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does.
@@ -737,7 +765,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -984,7 +1012,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 13];
+    let mut words = [0u32; 14];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -997,6 +1025,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let sky_most = specular().map_or(1.0, |s| s.sky_most);
     words[11] = if role == Role::Miss { sky_most } else { reflect_cap }.to_bits();
     words[12] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    words[13] = sky().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1004,7 +1033,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 14, words.as_ptr().cast(), 0);
         if let Some(depth) = views.depth {
             l.SetComputeRootDescriptorTable(1, depth);
         }
