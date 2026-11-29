@@ -473,8 +473,11 @@ void mean() {
     // them), kept from before where none does.
     float3 sky_sum = 0; float sky_n = 0;
     for (uint j = 0; j < CELLS; j++) if (cells[CELLS + 1 + j].z >= 999.0) { sky_sum += cells[j].rgb; sky_n += 1.0; }
+    // In `a`: a slow mean of the share of the picture that sees sky, by which
+    // the term goes: indoors (none seen) it fades out, whatever colour stays.
     float4 sky_was = cells[SKY];
-    if (sky_n >= 4.0) cells[SKY] = float4(sky_was.a > 0.0 ? lerp(sky_was.rgb, sky_sum / sky_n, follow) : sky_sum / sky_n, 1.0);
+    float3 sky_rgb = sky_n >= 4.0 ? (sky_was.a > 0.0 ? lerp(sky_was.rgb, sky_sum / sky_n, follow) : sky_sum / sky_n) : sky_was.rgb;
+    cells[SKY] = float4(sky_rgb, lerp(sky_was.a, sky_n / CELLS, follow));
 }
 #endif
 
@@ -731,7 +734,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     // The sky seen from here (`VICTORY_AMBIENT_SKY`): its light, by how much
     // the surface faces up (the camera is taken as level) and how open it is.
-    if (sky > 0.0 && cells[SKY].a > 0.0) found += cells[SKY].rgb * sky * saturate(0.5 + 0.5 * n.y) * open;
+    if (sky > 0.0) found += cells[SKY].rgb * sky * saturate(0.5 + 0.5 * n.y) * open * saturate(cells[SKY].a * 4.0);
     float3 was = unpack(light[p]);
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does.
