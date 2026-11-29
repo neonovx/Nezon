@@ -145,7 +145,7 @@ function Get-SaveData($save, [bool]$fresh) {
 }
 
 # Builds the launch: what play-nezon.ps1 gets, and the VICTORY_* variables.
-function New-Launch($entry, $cfg, [string]$game, [string]$console, [bool]$framegen, [string]$data = "") {
+function New-Launch($entry, $cfg, [string]$game, [string]$console, [bool]$framegen, [string]$data = "", [string]$saveLabel = "") {
     $exe  = Resolve-RepoPath $entry.exe
     $vars  = Get-Pairs $entry.env
     $pargs = @(); if ($entry.args) { $pargs = @($entry.args | ForEach-Object { [string]$_ }) }
@@ -158,6 +158,7 @@ function New-Launch($entry, $cfg, [string]$game, [string]$console, [bool]$frameg
     if ($console -and -not ($pargs -contains "-Console")) { $pargs += @("-Console", $console) }
     if ($data -and -not ($pargs -contains "-Data")) { $pargs += @("-Data", $data) }
     $name = [string]$entry.name; if ($framegen) { $name += " + DLSS FG" }
+    if ($saveLabel) { $name += " [save: $saveLabel]" }
     $all = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $RunPs1, "-LockText", "Neon playing from the launcher: $name",
              "-Game", $game, "-Exe", $exe) + $pargs
     return [pscustomobject]@{
@@ -184,6 +185,10 @@ if ($SelfTest) {
     }
     $fg = Get-FramegenState $cfg
     "framegen ok=$($fg.ok): $($fg.why)"
+    if ($fg.ok) {
+        $l = New-Launch $cfg.play $cfg $cfg.game "" $true "C:\example\data"
+        "[{0}]`n  {1}`n  env: {2}" -f $l.Name, $l.Arguments, (($l.Env.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join " ")
+    }
     foreach ($s in Get-SaveSources $cfg) { "save: [{0}] {1} <- {2}" -f $s.Kind, $s.Name, $s.Source }
     "busy: $((Test-GameBusy) -join ' | ')"
     exit 0
@@ -355,8 +360,8 @@ function Start-Game($entry, [bool]$fg) {
             $data = Get-SaveData $save $freshBox.Checked
         } catch { [void][Windows.Forms.MessageBox]::Show("The save could not be prepared:`n$($_.Exception.Message)", "Nezon launcher"); return }
     }
-    $l = New-Launch $entry $cfg $game (Get-ConsoleArg) $fg $data
-    if ($save.Kind -ne "own" -and $data) { $l.Name += " [save: $($save.Name -replace ' \(.*\)$','')]" }
+    $label = if ($save.Kind -ne "own" -and $data) { $save.Name -replace ' \([^()]*\)$', '' } else { "" }
+    $l = New-Launch $entry $cfg $game (Get-ConsoleArg) $fg $data $label
     if (-not (Test-Path $l.Exe)) { [void][Windows.Forms.MessageBox]::Show("Emulator exe not found:`n$($l.Exe)", "Nezon launcher"); return }
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = "powershell.exe"; $psi.Arguments = $l.Arguments
