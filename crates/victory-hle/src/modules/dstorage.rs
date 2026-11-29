@@ -1640,8 +1640,12 @@ const READ_RETRIES: u32 = 8;
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `out.len()` bytes until completion.
-        out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
+        // Deferred pages there: read through the section's own view, or
+        // mapped first.
+        let source = super::xmem::kernel_target(request.source as usize, out.len());
+        // SAFETY: the title's source holds `out.len()` bytes until completion;
+        // `source` shows the same pages.
+        out.copy_from_slice(unsafe { std::slice::from_raw_parts(source as *const u8, out.len()) });
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
@@ -1700,9 +1704,13 @@ fn into_destination(
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
         let writing = victory_gpu::kernel_writing(request.destination as usize, len);
+        // Deferred pages there (texture skip, deferred aliases): written
+        // through the section's own view, or mapped first.
+        let target = super::xmem::kernel_target(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
-        // least `len`, and nothing else writes it until completion.
-        let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
+        // least `len`, and nothing else writes it until completion; `target`
+        // shows the same pages.
+        let out = unsafe { std::slice::from_raw_parts_mut(target as *mut u8, len) };
         let filled = fill(out).map(drop);
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between

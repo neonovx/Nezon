@@ -1939,7 +1939,9 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
                 .collect()
         })
     });
+    let alias = AliasCall::begin();
     let ok = map_physical_pages_scatter(addresses, n, pages);
+    drop(alias);
     drop(track);
     // GameBuild Step 1 (SCARLETT_MEM_STATS=1): each run of adjacent mapped
     // addresses, measurement only.
@@ -2013,6 +2015,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     // First: dropped last, after the locks.
     let _track = map_stats::track(map_stats::From::Gpu, || gpu_keys(&[(to as u64, from as u64, len as u64)]));
+    let _alias = AliasCall::begin();
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
@@ -2054,6 +2057,7 @@ fn gpu_keys(ranges: &[(u64, u64, u64)]) -> Vec<(usize, map_stats::Key)> {
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     // First: dropped last, after the locks.
     let _track = map_stats::track(map_stats::From::Gpu, || gpu_keys(ranges));
+    let _alias = AliasCall::begin();
     let _costed = Costed::begin(None);
     lift_thread();
     if side_by_side() <= 1 {
@@ -2516,14 +2520,40 @@ fn deferred_at(d: &BTreeMap<usize, (usize, Slice, usize)>, at: usize) -> Option<
     d.range(..=at).next_back().filter(|(base, v)| at < **base + v.0).map(|(base, v)| (*base, v.0, v.2))
 }
 
-/// Whether `[base, base + len)` may be left unmapped: the switch is on and
-/// it lies under textures the title fills.
+thread_local! {
+    /// This thread is in a mapping call of the title's Scatter or of the
+    /// GPU's page-mapping copies ([`AliasCall`]).
+    static ALIAS_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks a call whose pages `VICTORY_DEFER_ALIASES=1` defers, for as long
+/// as it lives (calls nest: the outer one's mark stays).
+struct AliasCall(bool);
+
+impl AliasCall {
+    fn begin() -> AliasCall {
+        AliasCall(ALIAS_CALL.replace(victory_gpu::scarlett_skip::aliases()))
+    }
+}
+
+impl Drop for AliasCall {
+    fn drop(&mut self) {
+        ALIAS_CALL.set(self.0);
+    }
+}
+
+/// Whether `[base, base + len)` may be left unmapped: texture skip is on and
+/// it lies under textures the title fills, or `VICTORY_DEFER_ALIASES=1` and
+/// the Scatter or the GPU's page copies map it ([`AliasCall`]).
 fn defer_wanted(base: usize, len: usize) -> bool {
     #[cfg(test)]
     let tested = TEST_DEFER.with(|t| t.get()).is_some_and(|(a, n)| base >= a && base + len <= a + n);
     #[cfg(not(test))]
     let tested = false;
-    if !tested && !victory_gpu::scarlett_skip::on() {
+    // One page at a time, as those calls map; not what stays of a larger
+    // view they cut into, mapped again ([`unmap`]).
+    let alias = len == PAGE && ALIAS_CALL.get();
+    if !tested && !alias && !victory_gpu::scarlett_skip::on() {
         return false;
     }
     static HOOKS: std::sync::Once = std::sync::Once::new();
@@ -2533,9 +2563,10 @@ fn defer_wanted(base: usize, len: usize) -> bool {
             next: deferred_next,
             materialize,
             all: deferred_all,
+            window: deferred_window,
         })
     });
-    tested || victory_gpu::scarlett_skip::is_texture(base, len)
+    tested || alias || victory_gpu::scarlett_skip::is_texture(base, len)
 }
 
 #[cfg(test)]
@@ -2609,6 +2640,60 @@ fn deferred_next(at: usize, end: usize) -> Option<usize> {
         return Some(at);
     }
     d.range(at + 1..end).next().map(|(base, _)| *base)
+}
+
+/// [`victory_gpu::scarlett_skip::Hooks::window`]: where the section's own
+/// view holds all of the title's `[at, at + len)`, if all of it is deferred
+/// and one run there.
+fn deferred_window(at: usize, len: usize) -> Option<usize> {
+    let end = at.saturating_add(len);
+    let d = deferred_lock();
+    let mut pos = at;
+    let mut target = None;
+    let mut expect = 0;
+    loop {
+        let (base, bytes, ours) = deferred_at(&d, pos)?;
+        let there = ours + (pos - base);
+        match target {
+            None => target = Some(there),
+            Some(_) if there != expect => return None,
+            Some(_) => {}
+        }
+        expect = ours + bytes;
+        pos = base + bytes;
+        if pos >= end {
+            return target;
+        }
+    }
+}
+
+/// Where a kernel call should write (a file read into title memory) the
+/// title's `[at, at + len)`: the kernel does not fault into our handler, so
+/// a deferred page there fails the call. All of it deferred and one run of
+/// the section's own view: that address, and no view is mapped. Some of it
+/// deferred otherwise: those ranges are mapped first, and `at` it is.
+pub(crate) fn kernel_target(at: usize, len: usize) -> usize {
+    if len == 0 || !victory_gpu::scarlett_skip::any() {
+        return at;
+    }
+    let end = at.saturating_add(len);
+    if let Some(target) = deferred_window(at, len) {
+        victory_gpu::scarlett_skip::kernel_read(true, 0);
+        return target;
+    }
+    let mut mapped = 0;
+    let mut pos = at;
+    while let Some(next) = deferred_next(pos, end) {
+        if !materialize(next) {
+            break;
+        }
+        mapped += 1;
+        pos = next;
+    }
+    if mapped > 0 {
+        victory_gpu::scarlett_skip::kernel_read(false, mapped);
+    }
+    at
 }
 
 /// [`victory_gpu::scarlett_skip::Hooks::all`].

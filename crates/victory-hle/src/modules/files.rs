@@ -536,8 +536,11 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
+    // Deferred pages (texture skip, deferred aliases): through the section's
+    // own view, or mapped first (`xmem::kernel_target`).
+    let target = super::xmem::kernel_target(buffer as usize, len as usize) as *mut u8;
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-        file, buffer, len, read, overlapped,
+        file, target, len, read, overlapped,
     );
     // The call's error is the title's to ask for.
     // SAFETY: plain calls.
@@ -571,8 +574,10 @@ pub extern "system" fn ReadFile(
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
     let _writing = victory_gpu::kernel_writing(buffer as usize, size.saturating_mul(count));
+    // As in `ReadFile`.
+    let target = super::xmem::kernel_target(buffer as usize, size.saturating_mul(count)) as *mut u8;
     host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
-        buffer, size, count, stream,
+        target, size, count, stream,
     )
 }
 

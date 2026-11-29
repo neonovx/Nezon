@@ -42,6 +42,25 @@ pub fn on() -> bool {
     })
 }
 
+/// `VICTORY_DEFER_ALIASES=1` (off by default; audit mode for now): every page
+/// the title's Scatter or the GPU's page-mapping copies map is deferred the
+/// same way, textures or not. Each such page is a second view of a page the
+/// title's pool shows already (memory-layer Phase 0: 100% of them), so the
+/// runtime reads and writes it through the section's own view, and only an
+/// access in place maps it, counted as the title's or the runtime's, with
+/// the runtime's stacks (target: none of the runtime's). Kernel file reads
+/// into it go through the section's view too (`victory_hle` `files`).
+pub fn aliases() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DEFER_ALIASES").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("deferred aliases: page maps of the title's Scatter and the GPU's page copies deferred to first access (VICTORY_DEFER_ALIASES=1)");
+        }
+        on
+    })
+}
+
 // ------------------------------------------------------------------ textures
 
 /// 64 KiB pages under a texture the title fills, and how many such
@@ -104,6 +123,20 @@ pub struct Hooks {
     pub materialize: fn(at: usize) -> bool,
     /// Whether all of `[at, at + len)` is deferred.
     pub all: fn(at: usize, len: usize) -> bool,
+    /// Where the section's own view holds all of `[at, at + len)`, if all
+    /// of it is deferred and one run there.
+    pub window: fn(at: usize, len: usize) -> Option<usize>,
+}
+
+/// Where the runtime should read or write the title's `[at, at + len)`
+/// instead, without mapping it: the section's own view, when all of it is
+/// deferred and one run there (`None`: in place, as before). For the
+/// runtime's own accesses in place (refresh, copy-back, compare).
+pub(crate) fn window(at: usize, len: usize) -> Option<usize> {
+    if NOW.load(Ordering::Acquire) == 0 || len == 0 {
+        return None;
+    }
+    (HOOKS.get()?.window)(at, len)
 }
 
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
@@ -117,7 +150,7 @@ static NOW: AtomicUsize = AtomicUsize::new(0);
 
 // ------------------------------------------------------------------ counters
 
-static C: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static C: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 const DEFERRED: usize = 0; // ranges left unmapped
 const DEFERRED_PAGES: usize = 1; // their 64 KiB pages
 const FALLBACK: usize = 2; // wanted, but mapped (no section view)
@@ -126,6 +159,17 @@ const BY_RUNTIME: usize = 4; // mapped at a fault in the runtime's
 const READ: usize = 5; // bytes the runtime read through the section view
 const WRITTEN: usize = 6; // bytes the runtime wrote through it
 const DROPPED: usize = 7; // deferred ranges unmapped again without a fault
+const KERNEL_VIEW: usize = 8; // kernel file reads sent to the section's view whole
+const KERNEL_MAPPED: usize = 9; // deferred ranges mapped for a kernel file read
+
+/// A kernel file read into deferred memory: sent to the section's own view
+/// (`view`), or the ranges under it were mapped first (`mapped` of them).
+pub fn kernel_read(view: bool, mapped: usize) {
+    if view {
+        C[KERNEL_VIEW].fetch_add(1, Ordering::Relaxed);
+    }
+    C[KERNEL_MAPPED].fetch_add(mapped as u64, Ordering::Relaxed);
+}
 
 /// Whether any range is deferred now (one atomic load: the flags-off cost).
 pub fn any() -> bool {
@@ -155,7 +199,7 @@ pub fn fell_back() {
 /// Called once per presented frame: one line every 120 frames.
 pub(crate) fn tick() {
     static FRAMES: AtomicU64 = AtomicU64::new(0);
-    if !on() {
+    if !on() && !aliases() {
         return;
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -174,10 +218,14 @@ pub(crate) fn tick() {
         mapped_runtime_fault = v[BY_RUNTIME],
         read_mib = v[READ] >> 20,
         written_mib = v[WRITTEN] >> 20,
+        kernel_reads_to_view = v[KERNEL_VIEW],
+        kernel_reads_mapped = v[KERNEL_MAPPED],
         texture_pages = TEXTURES.read().map_or(0, |t| t.len()),
+        aliases = aliases(),
         "scarlett skip (texture maps deferred)"
     );
-    if frame.is_multiple_of(1200) {
+    // Audit: the runtime's mapping faults are what is left to route.
+    if frame.is_multiple_of(if aliases() { 600 } else { 1200 }) {
         log_stacks();
     }
 }
