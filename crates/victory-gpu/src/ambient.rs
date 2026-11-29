@@ -181,22 +181,28 @@ pub(crate) fn set_live(spec: &str) {
     tracing::info!(?parsed, spec, "ambient: updated live from F1 menu");
 }
 
-/// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
-/// nothing take `share` of the estimate along the reflected direction
-/// instead of the sky's light; `sky` (0 to 1, 0 if not given) of them stays
-/// the title's sky, made no brighter than the estimate. Unset or 0: the
-/// title's sky.
+/// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>[,<sky most>]]`: reflections whose
+/// rays found nothing take `share` of the estimate along the reflected
+/// direction instead of the sky's light; `sky` (0 to 1, 0 if not given) of
+/// them stays the title's sky, made no brighter than `sky most` (1 to 16, 1 if
+/// not given) times the estimate. Unset or 0: the title's sky.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Specular {
     share: f32,
     sky: f32,
+    /// The most the kept sky may be, as a multiple of the estimate (third
+    /// value, 1 if not given: as before). Above 1, metal and glass outdoors
+    /// keep more of the bright sky they face while rooms, whose estimate is
+    /// low, stay held down.
+    sky_most: f32,
 }
 
 fn parse_specular(set: &str) -> Option<Specular> {
     let mut parts = set.split(',').map(|t| t.trim().parse::<f32>().ok().filter(|v| v.is_finite()));
     let share = parts.next().flatten().filter(|v| *v > 0.0)?;
     let sky = parts.next().flatten().map_or(0.0, |v| v.clamp(0.0, 1.0));
-    Some(Specular { share, sky })
+    let sky_most = parts.next().flatten().map_or(1.0, |v| v.clamp(1.0, 16.0));
+    Some(Specular { share, sky, sky_most })
 }
 
 fn specular_cell() -> &'static Mutex<Option<Specular>> {
@@ -535,7 +541,8 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 was = reflected[at.xy];
     was = any((asuint(was) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
-    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    // (`reflect_cap` holds the kept sky's most here: 1 unless asked)
+    was *= min(1.0, reflect_cap * dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
 }
 #endif
@@ -880,7 +887,7 @@ pub(crate) fn note_miss(note: MissNote) {
         .filter(|(bit, _)| layers & bit != 0)
         .map(|(_, name)| *name)
         .collect();
-    let Specular { share, sky } = specular().unwrap_or(Specular { share: 0.0, sky: 0.0 });
+    let Specular { share, sky, .. } = specular().unwrap_or(Specular { share: 0.0, sky: 0.0, sky_most: 1.0 });
     tracing::info!(
         "a stand-in for reflections (VICTORY_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
          {} frames, {} dispatches of CS_RayMiss followed (surfaces: {}), each by an estimate along \
@@ -958,7 +965,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
     words[10] = air_cap.to_bits();
-    words[11] = reflect_cap.to_bits();
+    // (the miss program's pass takes the kept sky's most there)
+    let sky_most = specular().map_or(1.0, |s| s.sky_most);
+    words[11] = if role == Role::Miss { sky_most } else { reflect_cap }.to_bits();
     words[12] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
@@ -1029,10 +1038,12 @@ mod tests {
         assert_eq!(parse_specular(""), None);
         assert_eq!(parse_specular("0"), None);
         assert_eq!(parse_specular("off"), None);
-        assert_eq!(parse_specular("1"), Some(Specular { share: 1.0, sky: 0.0 }));
-        assert_eq!(parse_specular("0.6, 0.25"), Some(Specular { share: 0.6, sky: 0.25 }));
-        assert_eq!(parse_specular("0.6,7"), Some(Specular { share: 0.6, sky: 1.0 }));
-        assert_eq!(parse_specular("0.6,x"), Some(Specular { share: 0.6, sky: 0.0 }));
+        assert_eq!(parse_specular("1"), Some(Specular { share: 1.0, sky: 0.0, sky_most: 1.0 }));
+        assert_eq!(parse_specular("0.6, 0.25"), Some(Specular { share: 0.6, sky: 0.25, sky_most: 1.0 }));
+        assert_eq!(parse_specular("0.6,7"), Some(Specular { share: 0.6, sky: 1.0, sky_most: 1.0 }));
+        assert_eq!(parse_specular("0.6,x"), Some(Specular { share: 0.6, sky: 0.0, sky_most: 1.0 }));
+        assert_eq!(parse_specular("0.6,0.5,3"), Some(Specular { share: 0.6, sky: 0.5, sky_most: 3.0 }));
+        assert_eq!(parse_specular("0.6,0.5,0.2"), Some(Specular { share: 0.6, sky: 0.5, sky_most: 1.0 }));
     }
 
     #[test]
