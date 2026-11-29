@@ -669,7 +669,13 @@ impl HostPipeline {
             false
         };
         let state = g.describe();
-        if mesh.is_some() {
+        if let Some(ms) = mesh {
+            // A mesh shader over D3D12's 32 KiB, made for this pixel shader.
+            let trimmed = super::mesh_for(ms, find("pixel").map(|p| &**p));
+            let code = |i: usize| match (&trimmed, i) {
+                (Some(dxil), 0) => D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
+                _ => code(i),
+            };
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being

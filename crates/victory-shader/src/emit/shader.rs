@@ -638,6 +638,11 @@ impl Shader {
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         if self.pixel {
+            // What [`super::pixel_inputs_read`] answers.
+            let read: Vec<(String, u32)> = self.inputs.iter().filter(|e| e.usage != 0).map(|e| (e.name.clone(), e.index)).collect();
+            super::PS_READ.with(|r| *r.borrow_mut() = Some(read));
+        }
+        if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
             // D3D requires all components packed into the same register to

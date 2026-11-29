@@ -530,6 +530,61 @@ fn wide_by_name(c: &Container) -> bool {
 }
 
 thread_local! {
+    /// The vertex outputs a mesh shader keeps ([`translate_mesh_for`]).
+    static MESH_KEEP: std::cell::RefCell<Option<Vec<(String, u32)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Translates a mesh shader for one pixel shader that reads only the
+/// `keep` inputs (semantic name and index; system values always stay):
+/// the outputs it never reads are left out. For a mesh shader whose outputs
+/// pass D3D12's 32 KiB ([`mesh_over_limit`]): the title's wrapped vertex
+/// shaders write a superset for every pixel shader they pair with
+/// (`MS_VS_TransformD`: 66 scalars a vertex, at 128 vertices 33 KiB).
+pub fn translate_mesh_for(container: &[u8], keep: &[(String, u32)]) -> Result<HostShader, ShaderError> {
+    MESH_KEEP.with(|k| *k.borrow_mut() = Some(keep.to_vec()));
+    let r = translate(container);
+    MESH_KEEP.with(|k| *k.borrow_mut() = None);
+    r
+}
+
+/// Whether a mesh shader container's outputs pass D3D12's 32 KiB even at
+/// the maxima [`lower`] brings them down to (the lane count): then it only
+/// validates made for its pixel shader ([`translate_mesh_for`]).
+pub fn mesh_over_limit(container: &[u8]) -> bool {
+    (|| -> Option<bool> {
+        let c = Container::parse(container).ok()?;
+        let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+        let native = crate::native_programs(part.data).ok()?;
+        let ms = native.iter().find_map(|p| match &p.io {
+            crate::native::StageIo::Ms(ms) => Some(ms.clone()),
+            _ => None,
+        })?;
+        let outputs = signature(c.part(FourCC::OSG1)?.data).ok()?;
+        let mut prims = c.part(FourCC::PSG1).map_or(Ok(Vec::new()), |p| signature(p.data)).ok()?;
+        prims.retain(|e| !matches!(e.kind, 10 | 30));
+        let bytes = |v: u32, p: u32| container::mesh_output_bytes(&outputs, &prims, v, p);
+        let fits = |v: u32, p: u32| bytes(v, p) <= container::MESH_OUTPUT_LIMIT;
+        Some(!fits(ms.max_vertices, ms.max_primitives) && !fits(ms.max_vertices.min(ms.threads), ms.max_primitives.min(ms.threads)))
+    })()
+    .unwrap_or(false)
+}
+
+thread_local! {
+    /// The inputs the last pixel shader this thread finished reads.
+    pub(crate) static PS_READ: std::cell::RefCell<Option<Vec<(String, u32)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The inputs a pixel shader container's code reads, (semantic name,
+/// index), by translating it; `None` if it does not translate. Its
+/// signature declares more: the title's declare every output of the
+/// vertex shaders they pair with, read or not.
+pub fn pixel_inputs_read(container: &[u8]) -> Option<Vec<(String, u32)>> {
+    PS_READ.with(|r| *r.borrow_mut() = None);
+    translate(container).ok()?;
+    PS_READ.with(|r| r.borrow_mut().take())
+}
+
+thread_local! {
     /// Whether this thread's current translation tries the paired Wave64
     /// form first ([`wave_pairs_only`], [`with_wave_pairs`]).
     static PAIRS_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1158,6 +1213,16 @@ fn emit_program_plain(
     prims.retain(|e| !matches!(e.kind, 10 | 30));
     for e in &mut prims {
         e.interp = 1;
+    }
+    // A mesh shader made for one pixel shader ([`translate_mesh_for`]): the
+    // vertex outputs it does not read are left out (their exports find no
+    // element and are dropped), so the outputs fit D3D12's 32 KiB.
+    if matches!(native.io, crate::native::StageIo::Ms(_)) {
+        MESH_KEEP.with(|k| {
+            if let Some(keep) = &*k.borrow() {
+                outputs.retain(|e| e.kind != 0 || keep.iter().any(|(n, i)| n.eq_ignore_ascii_case(&e.name) && *i == e.index));
+            }
+        });
     }
     // A mesh group's id arrives multiplied by max(threads, vertices,
     // primitives) (the code divides by that); the thread count is in PSV0

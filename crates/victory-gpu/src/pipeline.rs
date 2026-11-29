@@ -196,6 +196,57 @@ impl Shader {
     }
 }
 
+/// A mesh shader whose outputs pass D3D12's 32 KiB, made for the pixel
+/// shader it is drawn with: the outputs that pixel shader never reads left
+/// out (`victory_shader::emit::translate_mesh_for`); `None` when the mesh
+/// shader fits as it is, or the variant cannot be made (then the shader
+/// translated for every pixel shader is used, as before: drivers take it,
+/// though D3D12 does not). The title's wrapped vertex shaders
+/// (`MS_VS_TransformD`, `MSNC_VS_PedTransformSkin_Decals`) write every
+/// output any of their pixel shaders reads: 66-68 scalars a vertex, 33-34 KiB
+/// at 128 vertices. Offline, each of the 116 pairs of the title's 71 such
+/// shaders validates made this way (GameBuild `scarlett-shaders --mesh-pairs`).
+/// `VICTORY_MESH_TRIM=0`: not made.
+#[cfg(windows)]
+pub(crate) fn mesh_for(ms: &Shader, ps: Option<&Shader>) -> Option<Arc<Vec<u8>>> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_MESH_TRIM").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    static OVER: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+    let over = *OVER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .entry(ms.hash.clone())
+        .or_insert_with(|| victory_shader::emit::mesh_over_limit(&ms.container));
+    if !over {
+        return None;
+    }
+    let ps = ps?;
+    type Made = Mutex<Option<HashMap<(String, String), Option<Arc<Vec<u8>>>>>>;
+    static MADE: Made = Mutex::new(None);
+    let key = (ms.hash.clone(), ps.hash.clone());
+    if let Some(v) = MADE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&key) {
+        return v.clone();
+    }
+    let made = victory_shader::emit::pixel_inputs_read(&ps.container)
+        .ok_or_else(|| "the pixel shader does not translate".to_string())
+        .and_then(|keep| victory_shader::emit::translate_mesh_for(&ms.container, &keep).map_err(|e| e.to_string()));
+    let v = match made {
+        Ok(s) => {
+            tracing::info!(mesh = %ms.hash, pixel = %ps.hash, "mesh shader made for its pixel shader (outputs past 32 KiB left out)");
+            Some(Arc::new(s.dxil))
+        }
+        Err(e) => {
+            tracing::warn!(mesh = %ms.hash, pixel = %ps.hash, error = %e, "mesh shader over 32 KiB not made for its pixel shader; drawn as it is");
+            None
+        }
+    };
+    MADE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, v.clone());
+    v
+}
+
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
