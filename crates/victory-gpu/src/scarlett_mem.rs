@@ -13,7 +13,7 @@
 //! Output: every 120 presented frames a log line with the classes that saw
 //! CPU writes or faults (per-frame averages over the window), and with
 //! `SCARLETT_MEM_STATS_FILE=<path>` one TSV line per frame per active class
-//! (`frame, class, faults, written_4k_pages`) plus `<path>.classes.tsv`
+//! (`frame, class, faults, title_faults, written_4k_pages`) plus `<path>.classes.tsv`
 //! (`class, label, allocations, bytes`), rewritten with each log line.
 //!
 //! Limits: an address belongs to the last allocation recorded at or before
@@ -34,6 +34,8 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 
 struct Counters {
     faults: Vec<AtomicU64>,
+    /// Faults whose writing instruction is in the title's image.
+    title_faults: Vec<AtomicU64>,
     written: Vec<AtomicU64>,
     allocs: Vec<AtomicU64>,
     bytes: Vec<AtomicU64>,
@@ -44,14 +46,14 @@ struct State {
     names: Mutex<(HashMap<String, u32>, Vec<String>)>,
     c: Counters,
     /// (faults, written) per class at the last frame, and at the window start.
-    last: Mutex<(Vec<(u64, u64)>, Vec<(u64, u64)>)>,
+    last: Mutex<(Vec<(u64, u64)>, Vec<(u64, u64)>, Vec<u64>)>,
     file: Option<Mutex<std::io::BufWriter<std::fs::File>>>,
     path: Option<std::path::PathBuf>,
 }
 
 fn counters() -> Counters {
     let v = || (0..MAX_CLASSES).map(|_| AtomicU64::new(0)).collect();
-    Counters { faults: v(), written: v(), allocs: v(), bytes: v() }
+    Counters { faults: v(), title_faults: v(), written: v(), allocs: v(), bytes: v() }
 }
 
 fn state() -> Option<&'static State> {
@@ -63,7 +65,7 @@ fn state() -> Option<&'static State> {
         let path = std::env::var_os("SCARLETT_MEM_STATS_FILE").map(std::path::PathBuf::from);
         let file = path.as_ref().and_then(|p| std::fs::File::create(p).ok()).map(|f| {
             let mut w = std::io::BufWriter::new(f);
-            let _ = writeln!(w, "frame\tclass\tfaults\twritten_4k_pages");
+            let _ = writeln!(w, "frame\tclass\tfaults\ttitle_faults\twritten_4k_pages");
             Mutex::new(w)
         });
         tracing::info!(file = ?path, "scarlett mem stats: on (measurement only)");
@@ -71,7 +73,7 @@ fn state() -> Option<&'static State> {
             ranges: RwLock::new(BTreeMap::new()),
             names: Mutex::new((HashMap::from([("unclassified".to_string(), 0)]), vec!["unclassified".to_string()])),
             c: counters(),
-            last: Mutex::new((vec![(0, 0); MAX_CLASSES], vec![(0, 0); MAX_CLASSES])),
+            last: Mutex::new((vec![(0, 0); MAX_CLASSES], vec![(0, 0); MAX_CLASSES], vec![0; MAX_CLASSES])),
             file,
             path,
         })
@@ -162,18 +164,71 @@ fn lookup(s: &State, at: usize) -> usize {
     }
 }
 
-/// A guard fault: the first CPU write to a guarded block at `at`.
-pub fn fault(at: usize) {
+/// A guard fault: the first CPU write to a guarded block at `at`, by the
+/// instruction at `pc` (title code, or the runtime's own writes such as
+/// DirectStorage filling pages).
+pub fn fault(at: usize, pc: usize) {
     if let Some(s) = state() {
-        s.c.faults[lookup(s, at)].fetch_add(1, Ordering::Relaxed);
+        let id = lookup(s, at);
+        s.c.faults[id].fetch_add(1, Ordering::Relaxed);
+        if in_title(pc) {
+            s.c.title_faults[id].fetch_add(1, Ordering::Relaxed);
+        }
     }
+}
+
+#[cfg(windows)]
+fn in_title(pc: usize) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
+    let main = MAIN.load(Ordering::Acquire) as u64;
+    let mut base = 0u64;
+    // SAFETY: a lookup in loaded images' unwind tables; no allocation.
+    unsafe { RtlLookupFunctionEntry(pc as u64, &mut base, std::ptr::null_mut()) };
+    main != 0 && base == main
+}
+
+#[cfg(not(windows))]
+fn in_title(_: usize) -> bool {
+    false
 }
 
 /// The kernel reported `pages` 4 KiB pages written in the 64 KiB page at `at`.
 pub fn written(at: usize, pages: u32) {
     if let Some(s) = state() {
-        s.c.written[lookup(s, at)].fetch_add(u64::from(pages), Ordering::Relaxed);
+        let mut id = lookup(s, at);
+        if id == 0 {
+            id = region_class(s, at);
+        }
+        s.c.written[id].fetch_add(u64::from(pages), Ordering::Relaxed);
     }
+}
+
+/// For a write outside every recorded allocation: a class per host region
+/// (its allocation base, type and protection), recorded as a range so the
+/// next lookup finds it. Only on the write-watch path, never in the fault
+/// handler.
+#[cfg(windows)]
+fn region_class(s: &State, at: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a query of our own address space.
+    let n = unsafe { VirtualQuery(at as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if n == 0 {
+        return 0;
+    }
+    let label = format!(
+        "unclassified region allocation_base={:#x} type={:#x} protect={:#x}",
+        mbi.AllocationBase as usize, mbi.Type, mbi.AllocationProtect
+    );
+    let base = mbi.BaseAddress as usize;
+    let id = class_of(s, label);
+    s.ranges.write().unwrap_or_else(|e| e.into_inner()).insert(base, (base + mbi.RegionSize, id));
+    id as usize
+}
+
+#[cfg(not(windows))]
+fn region_class(_: &State, _: usize) -> usize {
+    0
 }
 
 /// A frame was presented.
@@ -187,10 +242,13 @@ pub fn frame() {
         for id in 0..n {
             let now = (s.c.faults[id].load(Ordering::Relaxed), s.c.written[id].load(Ordering::Relaxed));
             let (df, dw) = (now.0 - last.0[id].0, now.1 - last.0[id].1);
+            let tf = s.c.title_faults[id].load(Ordering::Relaxed);
+            let dt = tf - last.2[id];
             if df != 0 || dw != 0 {
-                let _ = writeln!(w, "{f}\t{id}\t{df}\t{dw}");
+                let _ = writeln!(w, "{f}\t{id}\t{df}\t{dt}\t{dw}");
             }
             last.0[id] = now;
+            last.2[id] = tf;
         }
     } else {
         for id in 0..n {
@@ -235,7 +293,7 @@ mod tests {
             ranges: RwLock::new(BTreeMap::new()),
             names: Mutex::new((HashMap::from([("unclassified".to_string(), 0)]), vec!["unclassified".to_string()])),
             c: counters(),
-            last: Mutex::new((vec![(0, 0); MAX_CLASSES], vec![(0, 0); MAX_CLASSES])),
+            last: Mutex::new((vec![(0, 0); MAX_CLASSES], vec![(0, 0); MAX_CLASSES], vec![0; MAX_CLASSES])),
             file: None,
             path: None,
         }
