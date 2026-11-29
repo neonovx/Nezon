@@ -1529,9 +1529,10 @@ impl Staging {
         };
         let desc = self.layout.desc;
         let mut from_shard = false;
-        if let Some(chain) = &shard
+        if let Some(hit) = &shard
             && crate::scarlett_tex::mode() >= 3
         {
+            let chain = &hit.chain;
             // The smallest level held, detiled from title memory, against the shard's.
             let last = desc.mips - 1;
             let (at, row, rows, len) = crate::scarlett_tex::level_range(&desc, last);
@@ -1549,7 +1550,8 @@ impl Staging {
         // memory, and (for the first few) the detiled chain itself.
         let (mut diff_mask, mut zero_mask) = (0u64, 0u64);
         let mut title_chain: Option<Vec<u8>> =
-            shard.as_ref().filter(|_| crate::scarlett_tex::want_dump()).map(|c| vec![0u8; c.len()]);
+            shard.as_ref().filter(|_| crate::scarlett_tex::want_dump()).map(|h| vec![0u8; h.chain.len()]);
+        let mut compared = false;
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
@@ -1569,8 +1571,9 @@ impl Staging {
                 continue;
             }
             if from_shard && slice == 0
-                && let Some(chain) = &shard
+                && let Some(hit) = &shard
             {
+                let chain = &hit.chain;
                 let (at, row, n, _) = crate::scarlett_tex::level_range(&desc, mip);
                 if row <= pitch && n <= rows as usize && chain.len() >= at + row * n {
                     for y in 0..n {
@@ -1587,10 +1590,16 @@ impl Staging {
                 return;
             }
             if !from_shard && slice == 0
-                && let Some(chain) = &shard
+                && let Some(hit) = &shard
             {
+                let chain = &hit.chain;
                 let (at, row, n, _) = crate::scarlett_tex::level_range(&desc, mip);
-                if row <= pitch && n <= rows as usize && chain.len() >= at + row * n {
+                let streamed = crate::scarlett_tex::level_streamed(hit, self.memory as usize, &desc, mip);
+                if !streamed {
+                    crate::scarlett_tex::not_streamed();
+                }
+                if streamed && row <= pitch && n <= rows as usize && chain.len() >= at + row * n {
+                    compared = true;
                     let d = (0..n).any(|y| linear[y * pitch..y * pitch + row] != chain[at + y * row..at + (y + 1) * row]);
                     differs |= d;
                     if d && mip < 64 {
@@ -1610,10 +1619,10 @@ impl Staging {
         if shard.is_some() {
             if from_shard {
                 crate::scarlett_tex::used();
-            } else if crate::scarlett_tex::mode() == 2 {
+            } else if crate::scarlett_tex::mode() == 2 && compared {
                 crate::scarlett_tex::verified(!differs);
                 if differs {
-                    crate::scarlett_tex::diff_detail(self.memory as usize, &desc, diff_mask, zero_mask, shard.as_deref(), title_chain.as_deref());
+                    crate::scarlett_tex::diff_detail(self.memory as usize, &desc, diff_mask, zero_mask, shard.as_ref().map(|h| h.chain.as_slice()), title_chain.as_deref());
                 }
             }
         }

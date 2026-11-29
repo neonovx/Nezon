@@ -50,7 +50,7 @@ pub(crate) fn wants_staging() -> bool {
 
 // ------------------------------------------------------------------ counters
 
-static C: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static C: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 const LANDED: usize = 0; // chunk landings recorded
 const ASKED: usize = 1; // textures detiled while the overlay was on
 const NO_LANDING: usize = 2; // address not shown by any landed chunk
@@ -67,6 +67,7 @@ const DIFF_LEVEL0: usize = 12; // verify: the largest level differs
 const DIFF_SMALL_ONLY: usize = 13; // verify: only levels of 16x16 blocks or less differ
 const DIFF_TITLE_ZERO: usize = 14; // verify: a differing level is all zero in title memory
 const DUMPED: usize = 15;
+const NOT_STREAMED: usize = 16; // verify: levels skipped, their pages not landed yet
 
 fn add(i: usize) {
     C[i].fetch_add(1, Ordering::Relaxed);
@@ -100,6 +101,7 @@ pub fn tick() {
         diff_level0 = v[DIFF_LEVEL0],
         diff_small_only = v[DIFF_SMALL_ONLY],
         diff_title_zero = v[DIFF_TITLE_ZERO],
+        levels_not_streamed = v[NOT_STREAMED],
         "scarlett textures (mode {})",
         mode()
     );
@@ -121,8 +123,8 @@ struct Rec {
 struct PackInfo {
     /// chunk file offset -> (first page, end page)
     chunks: HashMap<u64, (u64, u64)>,
-    /// first page -> (key, w, h, mips, fmt)
-    by_page: HashMap<u64, (u64, u32, u32, u32, u32)>,
+    /// first page -> (key, w, h, mips, fmt, 64 KiB tiles)
+    by_page: HashMap<u64, (u64, u32, u32, u32, u32, bool)>,
 }
 
 struct Overlay {
@@ -258,7 +260,7 @@ fn pack_info(o: &Overlay, pack: u16) -> Option<std::sync::Arc<PackInfo>> {
             let h = ((a >> 14) & 0x3fff) as u32 + 1;
             let mips = ((a >> 28) & 15) as u32 + ((a >> 32) & 7) as u32;
             let full = 32 - w.max(h).leading_zeros();
-            by_page.insert(q1 & 0x1f_ffff, (key, w, h, mips.min(full).max(1), ((a >> 35) & 0x7f) as u32));
+            by_page.insert(q1 & 0x1f_ffff, (key, w, h, mips.min(full).max(1), ((a >> 35) & 0x7f) as u32, (a >> 56) & 7 == 0));
         }
         Some(PackInfo { chunks, by_page })
     };
@@ -313,9 +315,18 @@ fn shard_file(o: &Overlay, shard: u32) -> Option<std::sync::Arc<std::fs::File>> 
     Some(f)
 }
 
+/// A pack texture found for a title texture.
+pub(crate) struct Hit {
+    /// The shard's linear mip chain, mip 0 first.
+    pub chain: Vec<u8>,
+    pack: u16,
+    virt: u64,
+    big: bool,
+}
+
 /// The shard's linear mip chain (mip 0 first) for the title texture at
 /// `address`, when the pack texture that starts there has this size.
-pub(crate) fn shard_chain(address: usize, desc: &Desc) -> Option<Vec<u8>> {
+pub(crate) fn shard_chain(address: usize, desc: &Desc) -> Option<Hit> {
     let o = overlay()?;
     add(ASKED);
     if desc.dimension != Dimension::Tex2d || desc.depth != 1 {
@@ -337,7 +348,7 @@ pub(crate) fn shard_chain(address: usize, desc: &Desc) -> Option<Vec<u8>> {
         return None;
     }
     let info = pack_info(o, pack)?;
-    let Some(&(key, w, h, mips, _)) = info.by_page.get(&(virt / 4096)) else {
+    let Some(&(key, w, h, mips, _, big)) = info.by_page.get(&(virt / 4096)) else {
         add(NO_RECORD);
         return None;
     };
@@ -355,7 +366,76 @@ pub(crate) fn shard_chain(address: usize, desc: &Desc) -> Option<Vec<u8>> {
     }
     let _ = r.fmt;
     let f = shard_file(o, r.shard)?;
-    read_at(&f, r.offset, r.size as usize)
+    Some(Hit { chain: read_at(&f, r.offset, r.size as usize)?, pack, virt, big })
+}
+
+/// Tile bit patterns of the pack's texture layout (GameBuild ttdb.rs, from
+/// CodeWalker6 Rpf9Texture.PAT / Rpf9Ttdb.PAT64).
+fn pattern(bpe: u32, big: bool) -> Option<&'static str> {
+    Some(match (big, bpe) {
+        (false, 1) => "xxxxyyyyyxyx",
+        (false, 2) => "xxxyyyxyxyx",
+        (false, 4) => "xxyyyxyxyx",
+        (false, 8) => "xyyxxyxyx",
+        (false, 16) => "yyxxyxyx",
+        (true, 8) => "xyxxyyxyxyxyx",
+        (true, 16) => "xyxyyxyxyxyx",
+        _ => return None,
+    })
+}
+
+/// Whether every 4 KiB page that holds level `mip` in the pack's tiled
+/// layout has landed at this texture's addresses (DirectStorage wrote it
+/// there). Levels the title has not streamed in yet hold zeros or another
+/// texture's bytes, and are not compared.
+pub(crate) fn level_streamed(hit: &Hit, address: usize, desc: &Desc, mip: u32) -> bool {
+    let Some(o) = overlay() else { return false };
+    let Some(p) = pattern(desc.element_bytes, hit.big) else { return false };
+    let tile = 1usize << (p.len() + desc.element_bytes.trailing_zeros() as usize);
+    let tw = 1usize << p.bytes().filter(|&c| c == b'x').count();
+    let th = 1usize << p.bytes().filter(|&c| c == b'y').count();
+    let mips = desc.mips as usize;
+    let dims = |m: usize| {
+        let bw = (desc.width >> m).max(1).div_ceil(desc.block) as usize;
+        let bh = (desc.height >> m).max(1).div_ceil(desc.block) as usize;
+        (bw, bh)
+    };
+    let intail = |m: usize| {
+        let (bw, bh) = dims(m);
+        mips > 1 && bw <= tw / 2 && bh <= th
+    };
+    let any = (0..mips).any(intail);
+    let m = mip as usize;
+    let range = if intail(m) {
+        (0, tile)
+    } else {
+        let mut at = if any { tile } else { 0 };
+        let mut found = (0, 0);
+        for k in (0..mips).rev() {
+            if intail(k) {
+                continue;
+            }
+            let (bw, bh) = dims(k);
+            let size = bw.div_ceil(tw) * bh.div_ceil(th) * tile;
+            if k == m {
+                found = (at, at + size);
+            }
+            at += size;
+        }
+        found
+    };
+    if range.1 <= range.0 {
+        return false;
+    }
+    let g = o.shown.read().unwrap_or_else(|e| e.into_inner());
+    (range.0..range.1).step_by(4096).all(|off| {
+        let a = address + off;
+        matches!(g.range(..=a).next_back(), Some((&va, &(n, pack, virt))) if a < va + n && pack == hit.pack && virt + (a - va) as u64 == hit.virt + off as u64)
+    })
+}
+
+pub(crate) fn not_streamed() {
+    add(NOT_STREAMED);
 }
 
 /// Bytes of level `mip` in a linear chain of this texture.
