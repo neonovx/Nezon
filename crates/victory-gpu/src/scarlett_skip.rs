@@ -216,6 +216,38 @@ pub(crate) fn copy(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) ->
     true
 }
 
+/// [`crate::host`]'s read of title memory when some of it is deferred: the
+/// deferred parts from the section view, the rest as before. `None` when
+/// none of it is deferred; else whether all of it could be read.
+pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> Option<bool> {
+    if NOW.load(Ordering::Acquire) == 0 || len == 0 {
+        return None;
+    }
+    let h = HOOKS.get()?;
+    let (title, end) = (src as usize, src as usize + len);
+    (h.next)(title, end)?;
+    let mut at = title;
+    let mut whole = true;
+    while at < end {
+        let k = (h.copy)(dst.wrapping_add(at - title), at, end - at, false);
+        if k > 0 {
+            C[READ].fetch_add(k as u64, Ordering::Relaxed);
+            at += k;
+            continue;
+        }
+        let stop = (h.next)(at + 1, end).unwrap_or(end);
+        whole &= crate::host::read_plain(at as *const u8, dst.wrapping_add(at - title), stop - at);
+        at = stop;
+    }
+    Some(whole)
+}
+
+/// Whether any of `[at, at + len)` is deferred: then it is not to be read
+/// in place (that would fault and map it), but through [`copy`].
+pub(crate) fn any_deferred(at: usize, len: usize) -> bool {
+    NOW.load(Ordering::Acquire) != 0 && len != 0 && HOOKS.get().is_some_and(|h| (h.next)(at, at + len).is_some())
+}
+
 /// An access violation at `at` by the instruction at `pc`: if `at` is
 /// deferred, it is mapped now and the access can go on.
 pub(crate) fn fault(at: usize, pc: usize) -> bool {

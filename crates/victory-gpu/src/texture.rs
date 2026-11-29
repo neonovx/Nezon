@@ -1350,9 +1350,10 @@ impl Staging {
         } else {
             waited(2, crate::watch::title_memory_reading)
         };
-        // GameBuild SCARLETT_SKIP_TEX_MAP: none of it mapped, all of it in
-        // the section's view: read whole through the copy, which reads there.
-        if crate::scarlett_skip::all_deferred(start, size) {
+        // GameBuild SCARLETT_SKIP_TEX_MAP: some of it left unmapped (in the
+        // section's view): read whole through the copy, which reads there,
+        // and not in place, which would fault and map it.
+        if crate::scarlett_skip::any_deferred(start, size) {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 if last.hash == Some(hash) {

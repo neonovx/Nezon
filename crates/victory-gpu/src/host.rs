@@ -9003,6 +9003,16 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    // GameBuild SCARLETT_SKIP_TEX_MAP: deferred title memory is read through
+    // the section's view (a copy that faulted there would map it).
+    if let Some(whole) = crate::scarlett_skip::read(src, dst, len) {
+        return whole;
+    }
+    read_plain(src, dst, len)
+}
+
+/// [`read`] of memory none of which is deferred.
+pub(crate) fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if crate::safecopy::on() {
