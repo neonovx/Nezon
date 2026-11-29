@@ -177,6 +177,9 @@ pub(crate) fn tick() {
         texture_pages = TEXTURES.read().map_or(0, |t| t.len()),
         "scarlett skip (texture maps deferred)"
     );
+    if frame.is_multiple_of(1200) {
+        log_stacks();
+    }
 }
 
 // ------------------------------------------------------------------ uses
@@ -225,11 +228,78 @@ pub(crate) fn fault(at: usize, pc: usize) -> bool {
     }
     let title = crate::scarlett_mem::in_title_pc(pc);
     C[if title { BY_TITLE } else { BY_RUNTIME }].fetch_add(1, Ordering::Relaxed);
+    note_stack(pc);
     true
+}
+
+// ------------------------------------------------------------------ who faults
+
+const DEPTH: usize = 28;
+
+/// Distinct call stacks of the faults that mapped a deferred range (the
+/// faulting instruction first, then the stack as seen from the handler),
+/// with how many faults each: which reader undoes the skip. At most 48.
+static STACKS: std::sync::Mutex<Vec<(usize, [usize; DEPTH], u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_stack(pc: usize) {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut frames = [0usize; DEPTH];
+    // SAFETY: an out array of DEPTH pointers.
+    unsafe { RtlCaptureStackBackTrace(0, DEPTH as u32, frames.as_mut_ptr().cast(), std::ptr::null_mut()) };
+    // In a fault handler: no waiting.
+    let Ok(mut s) = STACKS.try_lock() else { return };
+    if let Some(e) = s.iter_mut().find(|e| e.0 == pc && e.1 == frames) {
+        e.2 += 1;
+    } else if s.len() < 48 {
+        s.push((pc, frames, 1));
+    }
+}
+
+/// `module+rva` of a code address.
+fn place(at: usize) -> String {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
+    };
+    let mut module = std::ptr::null_mut();
+    // SAFETY: looks up the module holding an address; no reference taken.
+    let found = unsafe {
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, at as *const u16, &mut module)
+    } != 0;
+    if !found {
+        return format!("{at:#x}");
+    }
+    let mut name = [0u16; 260];
+    // SAFETY: a buffer of 260 characters.
+    let n = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), 260) } as usize;
+    let path = String::from_utf16_lossy(&name[..n]);
+    let file = path.rsplit('\\').next().unwrap_or(&path).to_string();
+    format!("{file}+{:#x}", at - module as usize)
+}
+
+/// The commonest fault stacks, one line each.
+fn log_stacks() {
+    let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    s.sort_by(|a, b| b.2.cmp(&a.2));
+    for (pc, frames, n) in s.iter().take(8) {
+        let stack: Vec<String> = frames.iter().take_while(|&&f| f != 0).map(|&f| place(f)).collect();
+        tracing::info!(faults = n, pc = place(*pc), stack = stack.join(" < "), "scarlett skip: a fault that mapped a deferred range");
+    }
 }
 
 /// Whether all of `[at, at + len)` is deferred: then it can be read whole
 /// through [`copy`], though nothing is mapped there.
 pub(crate) fn all_deferred(at: usize, len: usize) -> bool {
     NOW.load(Ordering::Acquire) != 0 && HOOKS.get().is_some_and(|h| (h.all)(at, len))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn fault_stacks_name_their_module() {
+        super::note_stack(super::place as usize);
+        let s = super::STACKS.lock().unwrap().clone();
+        assert!(!s.is_empty());
+        let p = super::place(s[0].0);
+        assert!(p.contains(".exe+0x"), "{p}");
+    }
 }
