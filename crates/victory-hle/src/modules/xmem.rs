@@ -2667,6 +2667,53 @@ fn deferred_window(at: usize, len: usize) -> Option<usize> {
     }
 }
 
+/// Whether some of the title's `[at, at + len)` is deferred and no one run of
+/// the section's own view holds all of it: then a read into it goes through
+/// a buffer and [`write_title`] instead of mapping the ranges.
+pub(crate) fn deferred_split(at: usize, len: usize) -> bool {
+    len != 0
+        && victory_gpu::scarlett_skip::any()
+        && deferred_next(at, at.saturating_add(len)).is_some()
+        && deferred_window(at, len).is_none()
+}
+
+/// Copies `bytes` into title memory at `at`: the deferred parts through the
+/// section's own view, the rest in place (where a write guard faults into
+/// its handler as the title's own writes do).
+pub(crate) fn write_title(at: usize, bytes: &[u8]) {
+    let end = at + bytes.len();
+    let mut pos = at;
+    while pos < end {
+        let k = deferred_copy(bytes[pos - at..].as_ptr().cast_mut(), pos, end - pos, true);
+        if k > 0 {
+            pos += k;
+            continue;
+        }
+        let stop = deferred_next(pos + 1, end).unwrap_or(end);
+        // SAFETY: title memory the caller's request names, mapped (not
+        // deferred) here; `bytes` holds these bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr().add(pos - at), pos as *mut u8, stop - pos) };
+        pos = stop;
+    }
+}
+
+/// Fills `out` from title memory at `at`, as [`write_title`] the other way.
+pub(crate) fn read_title(at: usize, out: &mut [u8]) {
+    let end = at + out.len();
+    let mut pos = at;
+    while pos < end {
+        let k = deferred_copy(out[pos - at..].as_mut_ptr(), pos, end - pos, false);
+        if k > 0 {
+            pos += k;
+            continue;
+        }
+        let stop = deferred_next(pos + 1, end).unwrap_or(end);
+        // SAFETY: as in `write_title`, read.
+        unsafe { std::ptr::copy_nonoverlapping(pos as *const u8, out[pos - at..].as_mut_ptr(), stop - pos) };
+        pos = stop;
+    }
+}
+
 /// Where a kernel call should write (a file read into title memory) the
 /// title's `[at, at + len)`: the kernel does not fault into our handler, so
 /// a deferred page there fails the call. All of it deferred and one run of

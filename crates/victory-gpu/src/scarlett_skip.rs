@@ -306,9 +306,16 @@ pub(crate) fn fault(at: usize, pc: usize) -> bool {
     if !(h.materialize)(at) {
         return false;
     }
-    let title = crate::scarlett_mem::in_title_pc(pc);
+    let frames = note_stack(pc);
+    // The title's own code, or a system routine (its memcpy in the C
+    // runtime) it called: the frame after the faulting one is the title's.
+    let title = crate::scarlett_mem::in_title_pc(pc)
+        || frames
+            .iter()
+            .position(|&f| f == pc)
+            .and_then(|i| frames.get(i + 1))
+            .is_some_and(|&f| f != 0 && crate::scarlett_mem::in_title_pc(f));
     C[if title { BY_TITLE } else { BY_RUNTIME }].fetch_add(1, Ordering::Relaxed);
-    note_stack(pc);
     true
 }
 
@@ -321,18 +328,19 @@ const DEPTH: usize = 28;
 /// with how many faults each: which reader undoes the skip. At most 48.
 static STACKS: std::sync::Mutex<Vec<(usize, [usize; DEPTH], u64)>> = std::sync::Mutex::new(Vec::new());
 
-fn note_stack(pc: usize) {
+fn note_stack(pc: usize) -> [usize; DEPTH] {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     let mut frames = [0usize; DEPTH];
     // SAFETY: an out array of DEPTH pointers.
     unsafe { RtlCaptureStackBackTrace(0, DEPTH as u32, frames.as_mut_ptr().cast(), std::ptr::null_mut()) };
     // In a fault handler: no waiting.
-    let Ok(mut s) = STACKS.try_lock() else { return };
+    let Ok(mut s) = STACKS.try_lock() else { return frames };
     if let Some(e) = s.iter_mut().find(|e| e.0 == pc && e.1 == frames) {
         e.2 += 1;
     } else if s.len() < 48 {
         s.push((pc, frames, 1));
     }
+    frames
 }
 
 /// `module+rva` of a code address.

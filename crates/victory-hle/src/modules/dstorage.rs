@@ -1640,8 +1640,13 @@ const READ_RETRIES: u32 = 8;
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
-        // Deferred pages there: read through the section's own view, or
-        // mapped first.
+        // Deferred pages there: read through the section's own view (a run
+        // of it, or piece by piece), never mapped.
+        if super::xmem::deferred_split(request.source as usize, out.len()) {
+            super::xmem::read_title(request.source as usize, out);
+            victory_gpu::scarlett_skip::kernel_read(true, 0);
+            return Ok(());
+        }
         let source = super::xmem::kernel_target(request.source as usize, out.len());
         // SAFETY: the title's source holds `out.len()` bytes until completion;
         // `source` shows the same pages.
@@ -1705,13 +1710,24 @@ fn into_destination(
         // bytes are there.
         let writing = victory_gpu::kernel_writing(request.destination as usize, len);
         // Deferred pages there (texture skip, deferred aliases): written
-        // through the section's own view, or mapped first.
-        let target = super::xmem::kernel_target(request.destination as usize, len);
-        // SAFETY: the title's destination holds `destination_size` bytes, at
-        // least `len`, and nothing else writes it until completion; `target`
-        // shows the same pages.
-        let out = unsafe { std::slice::from_raw_parts_mut(target as *mut u8, len) };
-        let filled = fill(out).map(drop);
+        // through the section's own view, one run of it in place, else
+        // through a buffer piece by piece; never mapped.
+        let filled = if super::xmem::deferred_split(request.destination as usize, len) {
+            let mut buf = vec![0u8; len];
+            let filled = fill(&mut buf);
+            if let Ok(n) = filled {
+                super::xmem::write_title(request.destination as usize, &buf[..n.min(len)]);
+            }
+            victory_gpu::scarlett_skip::kernel_read(true, 0);
+            filled.map(drop)
+        } else {
+            let target = super::xmem::kernel_target(request.destination as usize, len);
+            // SAFETY: the title's destination holds `destination_size` bytes,
+            // at least `len`, and nothing else writes it until completion;
+            // `target` shows the same pages.
+            let out = unsafe { std::slice::from_raw_parts_mut(target as *mut u8, len) };
+            fill(out).map(drop)
+        };
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
