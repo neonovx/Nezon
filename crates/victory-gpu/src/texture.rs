@@ -1545,6 +1545,11 @@ impl Staging {
             }
         }
         let mut differs = false;
+        // Verify detail: which levels differ, which are all zero in title
+        // memory, and (for the first few) the detiled chain itself.
+        let (mut diff_mask, mut zero_mask) = (0u64, 0u64);
+        let mut title_chain: Option<Vec<u8>> =
+            shard.as_ref().filter(|_| crate::scarlett_tex::want_dump()).map(|c| vec![0u8; c.len()]);
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
@@ -1586,7 +1591,19 @@ impl Staging {
             {
                 let (at, row, n, _) = crate::scarlett_tex::level_range(&desc, mip);
                 if row <= pitch && n <= rows as usize && chain.len() >= at + row * n {
-                    differs |= (0..n).any(|y| linear[y * pitch..y * pitch + row] != chain[at + y * row..at + (y + 1) * row]);
+                    let d = (0..n).any(|y| linear[y * pitch..y * pitch + row] != chain[at + y * row..at + (y + 1) * row]);
+                    differs |= d;
+                    if d && mip < 64 {
+                        diff_mask |= 1 << mip;
+                        if (0..n).all(|y| linear[y * pitch..y * pitch + row].iter().all(|&b| b == 0)) {
+                            zero_mask |= 1 << mip;
+                        }
+                    }
+                    if let Some(t) = title_chain.as_mut() {
+                        for y in 0..n {
+                            t[at + y * row..at + (y + 1) * row].copy_from_slice(&linear[y * pitch..y * pitch + row]);
+                        }
+                    }
                 }
             }
         }
@@ -1595,6 +1612,9 @@ impl Staging {
                 crate::scarlett_tex::used();
             } else if crate::scarlett_tex::mode() == 2 {
                 crate::scarlett_tex::verified(!differs);
+                if differs {
+                    crate::scarlett_tex::diff_detail(self.memory as usize, &desc, diff_mask, zero_mask, shard.as_deref(), title_chain.as_deref());
+                }
             }
         }
     }

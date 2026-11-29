@@ -50,7 +50,7 @@ pub(crate) fn wants_staging() -> bool {
 
 // ------------------------------------------------------------------ counters
 
-static C: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static C: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 const LANDED: usize = 0; // chunk landings recorded
 const ASKED: usize = 1; // textures detiled while the overlay was on
 const NO_LANDING: usize = 2; // address not shown by any landed chunk
@@ -63,6 +63,10 @@ const USED: usize = 8; // mode 3: levels taken from the shard
 const PROBES: usize = 9; // probes armed
 const TITLE_TOUCH: usize = 10; // first access by title code
 const RUNTIME_TOUCH: usize = 11; // first access by the runtime
+const DIFF_LEVEL0: usize = 12; // verify: the largest level differs
+const DIFF_SMALL_ONLY: usize = 13; // verify: only levels of 16x16 blocks or less differ
+const DIFF_TITLE_ZERO: usize = 14; // verify: a differing level is all zero in title memory
+const DUMPED: usize = 15;
 
 fn add(i: usize) {
     C[i].fetch_add(1, Ordering::Relaxed);
@@ -93,6 +97,9 @@ pub fn tick() {
         probes = v[PROBES],
         title_touch = v[TITLE_TOUCH],
         runtime_touch = v[RUNTIME_TOUCH],
+        diff_level0 = v[DIFF_LEVEL0],
+        diff_small_only = v[DIFF_SMALL_ONLY],
+        diff_title_zero = v[DIFF_TITLE_ZERO],
         "scarlett textures (mode {})",
         mode()
     );
@@ -370,6 +377,50 @@ pub(crate) fn level_range(desc: &Desc, mip: u32) -> (usize, usize, usize, usize)
 
 pub(crate) fn verified(same: bool) {
     add(if same { SAME } else { DIFFERENT });
+}
+
+/// `SCARLETT_TEX_DUMP=<dir>`: the first 40 differing textures are written there.
+pub(crate) fn want_dump() -> bool {
+    dump_dir().is_some() && C[DUMPED].load(Ordering::Relaxed) < 40
+}
+
+fn dump_dir() -> Option<&'static PathBuf> {
+    static D: OnceLock<Option<PathBuf>> = OnceLock::new();
+    D.get_or_init(|| std::env::var_os("SCARLETT_TEX_DUMP").map(PathBuf::from)).as_ref()
+}
+
+/// Verify detail for a texture whose levels differ (bit = level).
+pub(crate) fn diff_detail(address: usize, desc: &Desc, diff: u64, zero: u64, shard: Option<&[u8]>, title: Option<&[u8]>) {
+    if diff & 1 != 0 {
+        add(DIFF_LEVEL0);
+    }
+    let small = (0..desc.mips.min(64)).filter(|&m| diff & (1 << m) != 0).all(|m| {
+        let (_, row, rows, _) = level_range(desc, m);
+        row / desc.element_bytes as usize <= 16 && rows <= 16
+    });
+    if small {
+        add(DIFF_SMALL_ONLY);
+    }
+    if zero != 0 {
+        add(DIFF_TITLE_ZERO);
+    }
+    let (Some(dir), Some(s), Some(t)) = (dump_dir(), shard, title) else { return };
+    let n = C[DUMPED].fetch_add(1, Ordering::Relaxed);
+    if n >= 40 {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let stem = dir.join(format!("{n:02}_{address:x}"));
+    let _ = std::fs::write(stem.with_extension("shard.bin"), s);
+    let _ = std::fs::write(stem.with_extension("title.bin"), t);
+    let _ = std::fs::write(
+        stem.with_extension("json"),
+        format!(
+            "{{\"address\":\"{address:#x}\",\"width\":{},\"height\":{},\"mips\":{},\"element_bytes\":{},\"block\":{},\"swizzle\":{},\"diff_mask\":\"{diff:#x}\",\"zero_mask\":\"{zero:#x}\"}}",
+            desc.width, desc.height, desc.mips, desc.element_bytes, desc.block, desc.swizzle.0
+        ),
+    );
+    add(DUMPED);
 }
 
 pub(crate) fn used() {
