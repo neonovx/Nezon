@@ -113,6 +113,26 @@ const BETWEEN: u64 = 4 << 20;
 /// The most steps of a submission done this way.
 const MOST: usize = 12288;
 
+/// [`BETWEEN`], or `VICTORY_CARD_STEPS_MB` (MB, unset: 4, as before).
+fn between_bytes() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_CARD_STEPS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(BETWEEN, |mb| mb.clamp(1, 256) << 20)
+    })
+}
+
+/// [`MOST`], or `VICTORY_CARD_STEPS_MOST` (unset: 12,288, as before). On
+/// Neon's open-world save one fill of upload memory (240 bytes a shader writes,
+/// read by the next submission's fills) was refused here every frame, "too many
+/// steps depend on it", and its submission waited ~9.5 ms a frame for the
+/// flights to land instead of having the card bring the bytes.
+fn most_steps() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_CARD_STEPS_MOST").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(MOST, |n| n.clamp(1, 1 << 20))
+    })
+}
+
 /// How a fill's bytes get where its list reads them, if the card brings
 /// them.
 #[derive(Clone)]
@@ -292,7 +312,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if taken.iter().filter(|t| **t).count() > most_steps() {
             return Err("too many steps depend on it");
         }
         for (i, d) in does.iter().enumerate() {
@@ -734,7 +754,7 @@ impl Host {
             let at = match places.get(&place) {
                 Some(&at) => at,
                 None => {
-                    if end + len as u64 > BETWEEN {
+                    if end + len as u64 > between_bytes() {
                         return Err("too much at once");
                     }
                     if !mapped(src, src + len, &mut room) {
@@ -872,7 +892,7 @@ impl Host {
             own.list.reset();
             return Some(own);
         }
-        let between = self.uav_buffer(BETWEEN)?;
+        let between = self.uav_buffer(between_bytes())?;
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
         Some(Own { list, between })
