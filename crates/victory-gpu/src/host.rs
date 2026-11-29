@@ -2234,15 +2234,42 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Drops spare scratch chunks kept idle when host memory is pressured.
+/// The spare scratch chunks a trim under memory pressure keeps
+/// (`VICTORY_SCRATCH_TRIM_FLOOR_MB`; unset or 0: none, every spare goes, as
+/// before). The trim runs once a second while the system is short of commit,
+/// which the open world is most of the time; lists then make the chunks again
+/// at once. Upstream VIctory (issue 3703) measured ~28 ms a frame on the
+/// reallocations and a 256 MB floor taking p95 115 -> 103 ms, p99 147 -> 120.
+fn trim_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_SCRATCH_TRIM_FLOOR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+    })
+}
+
+/// Drops spare scratch chunks kept idle when host memory is pressured, down
+/// to [`trim_floor`].
 fn trim_spare_chunks() {
+    let floor = trim_floor();
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
+        if spare.kept.is_empty() || spare.bytes <= floor {
             return;
         }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        if floor == 0 {
+            spare.bytes = 0;
+            std::mem::take(&mut spare.kept)
+        } else {
+            // The newest given back stay (the end of the list), up to the floor.
+            let mut kept_bytes = 0u64;
+            let mut keep_from = spare.kept.len();
+            while keep_from > 0 && kept_bytes + spare.kept[keep_from - 1].1 <= floor {
+                keep_from -= 1;
+                kept_bytes += spare.kept[keep_from].1;
+            }
+            spare.bytes = kept_bytes;
+            spare.kept.drain(..keep_from).collect()
+        }
     };
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
