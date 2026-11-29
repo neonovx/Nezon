@@ -740,6 +740,11 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 _ => pages.push((page, part)),
             }
         }
+        if crate::scarlett_mem::on() {
+            for &(page, parts) in &pages {
+                crate::scarlett_mem::written(page * PAGE, parts.count_ones());
+            }
+        }
         Some(pages)
     })
 }
@@ -4143,6 +4148,7 @@ pub(crate) fn install() {
             #[cfg(feature = "diagnostics")]
             let waited = _waited;
             if opened != 0 {
+                crate::scarlett_mem::fault(at);
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);

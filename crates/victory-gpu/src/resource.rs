@@ -2808,6 +2808,25 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
+    // GameBuild Step 1 (SCARLETT_MEM_STATS=1): class this resource's memory.
+    #[cfg(windows)]
+    if crate::scarlett_mem::on() {
+        let size = footprint(&desc).map_or(0, |i| i.size as usize);
+        let placed = matches!(resource.backing, Backing::Placed { .. });
+        crate::scarlett_mem::note(
+            resource.data() as usize,
+            size,
+            format_args!(
+                "resource {} dim={} flags={:#x} format={} heap_kind={} heap_flags={:#x}",
+                if placed { "placed" } else { "committed" },
+                desc.dimension,
+                desc.flags,
+                desc.format,
+                heap.kind,
+                heap_flags
+            ),
+        );
+    }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
 

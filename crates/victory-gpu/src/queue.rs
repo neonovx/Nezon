@@ -1044,6 +1044,7 @@ extern "system" fn present(
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
     called.end();
+    crate::scarlett_mem::frame();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
     S_OK

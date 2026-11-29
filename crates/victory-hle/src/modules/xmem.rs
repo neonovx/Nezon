@@ -91,6 +91,25 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    let p = virtual_alloc(base, size, kind, flags, protect);
+    // GameBuild Step 1 (SCARLETT_MEM_STATS=1): measurement only.
+    if !p.is_null() && victory_gpu::scarlett_mem::on() {
+        victory_gpu::scarlett_mem::note(
+            p as usize,
+            size,
+            format_args!("XMemVirtualAlloc kind={kind:#x} flags={flags:#x} protect={protect:#x}"),
+        );
+    }
+    p
+}
+
+fn virtual_alloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+) -> *mut c_void {
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -294,6 +313,20 @@ fn hooks() -> [usize; 2] {
 /// The title's general allocator, for middleware too: its hook if it has
 /// one, else [`XMemAllocDefault`].
 pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
+    let p = xmem_alloc(size, attributes);
+    // GameBuild Step 1 (SCARLETT_MEM_STATS=1): XALLOC_ATTRIBUTES MemoryType
+    // is bits 29-32, AllocatorId bits 16-23 (GDK xmem.h).
+    if !p.is_null() && victory_gpu::scarlett_mem::on() {
+        victory_gpu::scarlett_mem::note(
+            p as usize,
+            size,
+            format_args!("XMemAlloc memtype={} allocator={:#x}", attributes >> 29 & 0xf, attributes >> 16 & 0xff),
+        );
+    }
+    p
+}
+
+fn xmem_alloc(size: usize, attributes: u64) -> *mut c_void {
     match hooks()[0] {
         0 => XMemAllocDefault(size, attributes),
         hook => {
@@ -1119,6 +1152,20 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    let mapping = !pages.is_null();
+    let p = map_physical_pages(address, n, pages);
+    // GameBuild Step 1 (SCARLETT_MEM_STATS=1): measurement only.
+    if mapping && !p.is_null() && victory_gpu::scarlett_mem::on() {
+        victory_gpu::scarlett_mem::note(p as usize, n * PAGE, format_args!("XMemMapPhysicalPages"));
+    }
+    p
+}
+
+fn map_physical_pages(
+    address: *mut c_void,
+    n: usize,
+    pages: *const usize,
+) -> *mut c_void {
     let base = address as usize;
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
@@ -1171,6 +1218,37 @@ pub extern "system" fn XMemMapPhysicalPages(
 /// One page at each address; null `pages`, or a page number 0, unmaps
 /// (the title passes 0 for addresses to clear).
 pub extern "system" fn XMemMapPhysicalPagesScatter(
+    addresses: *const *mut c_void,
+    n: usize,
+    pages: *const usize,
+) -> BOOL {
+    let ok = map_physical_pages_scatter(addresses, n, pages);
+    // GameBuild Step 1 (SCARLETT_MEM_STATS=1): each run of adjacent mapped
+    // addresses, measurement only.
+    if ok != 0 && !pages.is_null() && !addresses.is_null() && victory_gpu::scarlett_mem::on() {
+        // SAFETY: the title passed `n` addresses.
+        let list = unsafe { std::slice::from_raw_parts(addresses, n) };
+        let mut run: Option<(usize, usize)> = None;
+        for &a in list {
+            let a = a as usize;
+            match run {
+                Some((s, e)) if a == e => run = Some((s, e + PAGE)),
+                _ => {
+                    if let Some((s, e)) = run {
+                        victory_gpu::scarlett_mem::note(s, e - s, format_args!("XMemMapPhysicalPagesScatter"));
+                    }
+                    run = (a != 0).then_some((a, a + PAGE));
+                }
+            }
+        }
+        if let Some((s, e)) = run {
+            victory_gpu::scarlett_mem::note(s, e - s, format_args!("XMemMapPhysicalPagesScatter"));
+        }
+    }
+    ok
+}
+
+fn map_physical_pages_scatter(
     addresses: *const *mut c_void,
     n: usize,
     pages: *const usize,
