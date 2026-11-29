@@ -80,6 +80,7 @@ fn build() -> [u8; 32] {
             "VICTORY_EXPORT_CLAMP",
             "VICTORY_EARLY_DEPTH",
             "VICTORY_FILTER_3D",
+            "VICTORY_SAMPLER_BFM64",
             "VICTORY_WAVE_PAIRS_ONLY",
             "VICTORY_WAVE_PAIRS_ADD",
             "VICTORY_LOOPS_WAVE",
