@@ -219,7 +219,27 @@ pub(crate) fn set_specular_alpha_live(on: bool) {
 /// Whether a stand-in is on (for the diffuse light or for reflections):
 /// set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
+    (set() != Set::Off || specular().is_some()) && (!crate::pipeline::builder_runs() || rt_partial())
+}
+
+/// `VICTORY_RT_PARTIAL=1` (off by default; with `VICTORY_BVH_BUILDER=1` only):
+/// the title's rays are traced for reflections and shadows, and the diffuse
+/// light stays the stand-in's. The screen probes' BVH tracers are left out
+/// (`pipeline::make`: their 6-10 ms of the card's time is most of what the
+/// diffuse light costs with rays, VIctory-NVIDIA-RT's timing light-13), the
+/// diffuse stand-in keeps running while the builder does, and the
+/// reflection stand-ins ([`Role::Miss`], [`Role::Reflect`]) stand aside, as
+/// rays now hit. Without the builder (or with it held off) nothing changes.
+pub(crate) fn rt_partial() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_RT_PARTIAL").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("rays for reflections and shadows only; the diffuse light is the stand-in's (VICTORY_RT_PARTIAL)");
+        }
+        on
+    })
 }
 
 /// `VICTORY_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
@@ -827,6 +847,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
+    // With rays for reflections (`VICTORY_RT_PARTIAL`), what they found stays.
+    if matches!(role, Role::Miss | Role::Reflect) && crate::pipeline::builder_runs() {
+        return false;
+    }
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept); the keep runs for either stand-in.
     let (level, constant) = match (role, set(), specular()) {

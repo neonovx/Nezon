@@ -143,8 +143,9 @@ fn for_structures(shaders: &[Arc<Shader>]) -> bool {
         let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
         std::env::var_os("VICTORY_BVH_PASSES").is_none_or(|v| v != "1") && !builder
     });
-    out && (named(shaders, b"CSComputeSkinning")
-        || named(shaders, b"CS_ScreenProbes_TraceRays") && named(shaders, b"_BVH_"))
+    let probes = named(shaders, b"CS_ScreenProbes_TraceRays") && named(shaders, b"_BVH_");
+    // (with rays for reflections and shadows only, the diffuse probes' tracers stay out)
+    out && (named(shaders, b"CSComputeSkinning") || probes) || probes && crate::ambient::rt_partial()
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
