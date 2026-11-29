@@ -576,6 +576,23 @@ pub fn wave_pairs_only(hash: &str) -> bool {
         ),
         _ => Some(DEFAULT_WAVE_PAIRS_HASHES.iter().map(|s| (*s).to_owned()).collect()),
     });
+    // `VICTORY_WAVE_PAIRS_ADD`: more programs on top of the list (comma-
+    // separated hashes), for trying one without naming all the others.
+    static ADD: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let add = ADD.get_or_init(|| {
+        std::env::var("VICTORY_WAVE_PAIRS_ADD")
+            .map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    if add.iter().any(|c| c.eq_ignore_ascii_case(hash)) {
+        return true;
+    }
     list.as_ref().is_some_and(|l| l.iter().any(|c| c.eq_ignore_ascii_case(hash)))
 }
 
