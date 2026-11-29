@@ -2967,8 +2967,10 @@ impl HostHeap {
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
         self.write_stride(index, stride.unwrap_or(0) | kind);
-        // (Where its view lies is known once it is made: none till then.)
-        self.write_pieces(index, 0);
+        // (Where its view lies is written where it is made. Not made none
+        // here: a slot written again with the record it was made from is not
+        // made again, and its writes were marked at piece 0 + offset, run
+        // a3b4d6f's 289 unmarked pieces.)
         let was = if stride.is_some() {
             self.buffers.put(index);
             true
