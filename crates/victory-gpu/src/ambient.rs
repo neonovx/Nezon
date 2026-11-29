@@ -355,6 +355,25 @@ pub(crate) fn set_reflect_live(spec: &str) {
     tracing::info!(val, spec, "ambient reflect cap: updated live from F1 menu");
 }
 
+/// The most of the title's own resolved light kept where the estimate is
+/// lower, as a multiple of the estimate (`VICTORY_AMBIENT_MOST`, 4 unset).
+/// Without rays the title resolves the sky's light outdoors and nothing
+/// indoors: that sky light is the only sky visibility there is, and held to
+/// 4x a screen estimate that sees only what is on screen, surfaces in shade
+/// that face open sky (a truck's side, a police car) stayed about 3x darker
+/// than the console's. A higher multiple keeps more of it outdoors; indoors
+/// the title leaves nothing to keep, and the garbage filters still run.
+fn most() -> f32 {
+    static MOST: OnceLock<f32> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(4.0)
+    })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -972,7 +991,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = most().to_bits();
     words[10] = air_cap.to_bits();
     // (the miss program's pass takes the kept sky's most there)
     let sky_most = specular().map_or(1.0, |s| s.sky_most);
