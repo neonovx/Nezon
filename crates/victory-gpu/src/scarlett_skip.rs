@@ -127,6 +127,11 @@ const READ: usize = 5; // bytes the runtime read through the section view
 const WRITTEN: usize = 6; // bytes the runtime wrote through it
 const DROPPED: usize = 7; // deferred ranges unmapped again without a fault
 
+/// Whether any range is deferred now (one atomic load: the flags-off cost).
+pub fn any() -> bool {
+    NOW.load(Ordering::Acquire) != 0
+}
+
 /// `xmem` left `len` bytes unmapped.
 pub fn deferred(len: usize) {
     NOW.fetch_add(1, Ordering::AcqRel);

@@ -1848,6 +1848,10 @@ fn defer(physical: &mut Physical, base: usize, len: usize, slice: &Slice) -> boo
 /// The view at `at` is being unmapped: whether it was a deferred one (then
 /// no view of the host's is there to unmap).
 fn undefer(at: usize) -> bool {
+    // (Every unmapping asks: with nothing deferred, one atomic load.)
+    if !victory_gpu::scarlett_skip::any() {
+        return false;
+    }
     let gone = deferred_lock().remove(&at).is_some();
     if gone {
         victory_gpu::scarlett_skip::undeferred(false);
