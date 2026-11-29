@@ -512,6 +512,42 @@ struct Physical {
 }
 
 impl Physical {
+    /// `[base, base + len)` widened to the whole of each view it touches: a
+    /// view cut there is taken away whole and what stays of it mapped again
+    /// ([`unmap`]), so a read anywhere in it must wait.
+    fn extent(&self, base: usize, len: usize) -> (usize, usize) {
+        let end = base.saturating_add(len);
+        let (mut lo, mut hi) = (base, end);
+        if let Some((at, (size, _))) = self.views.range(..=base).next_back()
+            && at + size > base
+        {
+            lo = lo.min(*at);
+            hi = hi.max(at + size);
+        }
+        if base < end {
+            for (at, (size, _)) in self.views.range(base + 1..end) {
+                hi = hi.max(at + size);
+            }
+        }
+        (lo, hi - lo)
+    }
+
+    /// What a change of mapping of `ranges` holds while it is under way
+    /// (`victory_gpu::title_memory_remapping`): with
+    /// `VICTORY_REMAP_RANGES=1` only the shards of the views it touches
+    /// ([`Physical::extent`]); every shard otherwise, or with none given.
+    fn remapping(&self, ranges: &[(usize, usize)]) -> victory_gpu::Remapping {
+        let wide: Vec<(usize, usize)> = if victory_gpu::remap_ranges() {
+            ranges.iter().filter(|r| r.1 > 0).map(|&(base, len)| self.extent(base, len)).collect()
+        } else {
+            Vec::new()
+        };
+        if wide.is_empty() {
+            return victory_gpu::title_memory_remapping();
+        }
+        victory_gpu::title_memory_remapping_ranges(&wide)
+    }
+
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
         self.views
@@ -1099,7 +1135,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = physical.remapping(&[(base, n * PAGE)]);
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
         return address;
@@ -1183,7 +1219,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _busy = Busy::begin();
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = physical.remapping(&[(to, len)]);
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -1236,7 +1272,8 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        let touched: Vec<(usize, usize)> = ops.iter().map(|op| (op.at, PAGE)).collect();
+        let _changing = physical.remapping(&touched);
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1274,7 +1311,8 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        let touched: Vec<(usize, usize)> = ops.iter().map(|op| (op.at, PAGE)).collect();
+        let _changing = physical.remapping(&touched);
         ok &= change(&mut physical, ops);
     }
     ok

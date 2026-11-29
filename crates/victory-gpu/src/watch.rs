@@ -3826,6 +3826,23 @@ pub fn title_memory_remapping_ranges(ranges: &[(usize, usize)]) -> Remapping {
     Remapping(changing)
 }
 
+/// Whether changes of mapping and the reads in place that wait for them take
+/// only the 16 MiB shards of the memory they touch (`VICTORY_REMAP_RANGES=1`;
+/// off by default: the runtime's page mappings and the texture fills take
+/// every shard, as before).
+///
+/// The page-mapping calls of the title's streaming (`CopyPageMappings`,
+/// `XMemMapPhysicalPages`) took every shard: each waited for every read in
+/// place under way anywhere (a texture fill, a texel copy back), and every
+/// read meanwhile waited for it. On the boat save those calls were most of the
+/// frames of 150 ms and more (up to 910 ms in one call), with next to nothing
+/// inside them but the wait. With this the runtime takes the shards of the
+/// views it changes (the whole of a view it cuts), and the texture fills
+/// those of the texture they read.
+pub fn remap_ranges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_RANGES").is_some_and(|v| v == "1"))
+}
 /// [`title_memory_remapping_ranges`] for one `[at, at + len)` range.
 pub fn title_memory_remapping_range(at: usize, len: usize) -> Remapping {
     title_memory_remapping_ranges(&[(at, len)])

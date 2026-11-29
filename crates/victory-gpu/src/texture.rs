@@ -970,7 +970,12 @@ fn fill_plane(
     bytes: usize,
     pitch: usize,
 ) {
-    let _pin = crate::watch::title_memory_reading();
+    // (Only the shards of what it reads: `crate::watch::remap_ranges`.)
+    let _pin = if crate::watch::remap_ranges() && len > 0 {
+        crate::watch::title_memory_reading_range(at, len)
+    } else {
+        crate::watch::title_memory_reading()
+    };
     // SAFETY: the list owns this full upload allocation until its GPU work completes.
     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
     let mip = &layout.mips[0];
