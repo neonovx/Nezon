@@ -163,7 +163,12 @@ fn parse(set: &str) -> Set {
 
 fn set_cell() -> &'static Mutex<Set> {
     static SET: OnceLock<Mutex<Set>> = OnceLock::new();
-    SET.get_or_init(|| Mutex::new(parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default())))
+    // Unset: on, at 0.8 (the launchers' value): with no rays the title's
+    // diffuse light and the caps on its reflections come from the stand-in,
+    // and a launch without them (play-nezon -Preset none, Neon's test 2) had
+    // dark exteriors, black white paint, and mirror glasses and eyes.
+    // `0` or `off`: off.
+    SET.get_or_init(|| Mutex::new(parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_else(|_| "0.8".to_owned()))))
 }
 
 fn set() -> Set {
@@ -292,7 +297,8 @@ fn parse_air(spec: &str) -> f32 {
 
 fn air_cell() -> &'static Mutex<f32> {
     static SET: OnceLock<Mutex<f32>> = OnceLock::new();
-    SET.get_or_init(|| Mutex::new(parse_air(&std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default())))
+    // Unset: 1.5, the launchers' value (`0`: what the title has).
+    SET.get_or_init(|| Mutex::new(parse_air(&std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_else(|_| "1.5".to_owned()))))
 }
 
 /// The most the air scatters, as a multiple of the light around
