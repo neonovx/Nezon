@@ -150,7 +150,7 @@ static NOW: AtomicUsize = AtomicUsize::new(0);
 
 // ------------------------------------------------------------------ counters
 
-static C: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static C: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 const DEFERRED: usize = 0; // ranges left unmapped
 const DEFERRED_PAGES: usize = 1; // their 64 KiB pages
 const FALLBACK: usize = 2; // wanted, but mapped (no section view)
@@ -161,6 +161,7 @@ const WRITTEN: usize = 6; // bytes the runtime wrote through it
 const DROPPED: usize = 7; // deferred ranges unmapped again without a fault
 const KERNEL_VIEW: usize = 8; // kernel file reads sent to the section's view whole
 const KERNEL_MAPPED: usize = 9; // deferred ranges mapped for a kernel file read
+const COPY_READ: usize = 10; // of READ, bytes read by copy_mapped (copies at submission)
 
 /// A kernel file read into deferred memory: sent to the section's own view
 /// (`view`), or the ranges under it were mapped first (`mapped` of them).
@@ -218,12 +219,14 @@ pub(crate) fn tick() {
         mapped_runtime_fault = v[BY_RUNTIME],
         read_mib = v[READ] >> 20,
         written_mib = v[WRITTEN] >> 20,
+        read_by_copies_mib = v[COPY_READ] >> 20,
         kernel_reads_to_view = v[KERNEL_VIEW],
         kernel_reads_mapped = v[KERNEL_MAPPED],
         texture_pages = TEXTURES.read().map_or(0, |t| t.len()),
         aliases = aliases(),
         "scarlett skip (texture maps deferred)"
     );
+    tracing::info!("scarlett skip: deferred blocks in the guards since the last line: {}", crate::watch::deferred_stats());
     // Audit: the runtime's mapping faults are what is left to route.
     if frame.is_multiple_of(if aliases() { 600 } else { 1200 }) {
         log_stacks();
@@ -250,6 +253,9 @@ pub(crate) fn copy(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) ->
         let k = (h.copy)((buf + (at - title)) as *mut u8, at, end - at, title_dst);
         if k > 0 {
             C[if title_dst { WRITTEN } else { READ }].fetch_add(k as u64, Ordering::Relaxed);
+            if !title_dst {
+                C[COPY_READ].fetch_add(k as u64, Ordering::Relaxed);
+            }
             at += k;
             continue;
         }

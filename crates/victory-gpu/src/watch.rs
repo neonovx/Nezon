@@ -2966,6 +2966,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
+    deferred_note_written(&g, &written);
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
@@ -3035,6 +3036,7 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
         let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
+    deferred_note_written(&g, &written);
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
@@ -3224,12 +3226,53 @@ fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) ->
         for other in others {
             covered &= protect_alias(g, other / BLOCK, claims.as_deref_mut());
         }
+        if g.deferred.contains(block) {
+            deferred_count(if covered { 3 } else { 4 }, 1);
+        }
         if !covered {
             all = false;
             g.clean.remove(block);
         }
     }
     all
+}
+
+/// Deferred blocks (texture skip, deferred aliases), for the log: noted
+/// guarded as they stand; told written at an asking, while not guarded, and
+/// while guarded but not clean; covers of them whose other views were all
+/// made read-only, and not; and opened (by a write elsewhere, or a change).
+static DEFERRED_STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+fn deferred_count(i: usize, n: u64) {
+    DEFERRED_STATS[i].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn deferred_note_written(g: &Guards, written: &[usize]) {
+    if !crate::scarlett_skip::any() {
+        return;
+    }
+    let (mut bare, mut dirty) = (0, 0);
+    for &block in written {
+        if g.deferred.contains(block) {
+            if g.protected.contains(block) {
+                dirty += 1;
+            } else {
+                bare += 1;
+            }
+        }
+    }
+    deferred_count(1, bare);
+    deferred_count(2, dirty);
+}
+
+/// [`DEFERRED_STATS`] since the last asking, one line.
+pub(crate) fn deferred_stats() -> String {
+    let n: Vec<u64> = DEFERRED_STATS.iter().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+    format!(
+        "noted_guarded={} written_unguarded={} written_dirty={} cover_ok={} cover_failed={} opened={} other_view_refused={} deferred_now_blocks={}",
+        n[0], n[1], n[2], n[3], n[4], n[5], n[6],
+        guards().deferred.range(..).count()
+    )
 }
 
 /// Makes `block` read-only: another view of a page a copy is about to take
@@ -3249,6 +3292,16 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     }
     g.aliased.insert(block);
     if g.protected.contains(block) {
+        return true;
+    }
+    // Another deferred alias of the page (the GPU's page copies and the
+    // Scatter often show one pool page at two placeholders): nothing writes
+    // through it without mapping it first, so it is as read-only as can be.
+    // Its protection change fails on a placeholder; counting that as not
+    // covered left every deferred block written at every asking (2-3 fps).
+    if g.deferred.contains(block) || crate::scarlett_skip::any_deferred(block * BLOCK, BLOCK) {
+        g.deferred.insert(block);
+        g.protected.insert(block);
         return true;
     }
     if g.left_alone(block) || g.rests(block, rest()) {
@@ -3278,6 +3331,9 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
     }
     PROTECTED.clear(block);
+    if crate::scarlett_skip::any() {
+        deferred_count(6, 1);
+    }
     false
 }
 
@@ -3347,6 +3403,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             g.deferred.insert(block);
             g.protected.insert(block);
             g.clean.insert(block);
+            deferred_count(0, 1);
             continue;
         }
         if block < uncommitted_until {
@@ -3404,6 +3461,9 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
             };
             for other in others {
                 if one {
+                    if g.deferred.contains(other) {
+                        deferred_count(5, 1);
+                    }
                     // Before the first can be written.
                     g.clean.remove(other);
                     PUBLISHED.clear(other);
@@ -3430,6 +3490,9 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     // All of them before the first can be written: a write through one is a
     // write of the others' bytes.
     for &block in blocks {
+        if g.deferred.contains(block) {
+            deferred_count(5, 1);
+        }
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
