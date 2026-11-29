@@ -1964,15 +1964,22 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
-    if let Some(s) = map.get(&(resource as usize))
-        && s.first <= first.max(copy.base)
-        && s.serial == copy.serial
+    let mut held = Some(STAGING.lock().unwrap_or_else(|e| e.into_inner()));
     {
-        return Some(s.clone());
+        let map = held.as_mut().map(|h| h.get_or_insert_with(HashMap::new)).expect("held");
+        if let Some(s) = map.get(&(resource as usize))
+            && s.first <= first.max(copy.base)
+            && s.serial == copy.serial
+        {
+            return Some(s.clone());
+        }
     }
-    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    // With `VICTORY_STAGING_UNLOCKED=1` the new staging is made with the table
+    // let go (its footprints, and a buffer made: milliseconds each), and put in
+    // after; one another thread put in meanwhile wins.
+    if staging_unlocked() {
+        held = None;
+    }    let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
     else {
         once!(
@@ -2066,8 +2073,31 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
-    map.insert(resource as usize, s.clone());
+    let Some(mut held) = held else {
+        let mut held = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let map = held.get_or_insert_with(HashMap::new);
+        if let Some(other) = map.get(&(resource as usize))
+            && other.first <= s.first
+            && other.serial == s.serial
+        {
+            return Some(other.clone());
+        }
+        map.insert(resource as usize, s.clone());
+        return Some(s);
+    };
+    held.get_or_insert_with(HashMap::new).insert(resource as usize, s.clone());
     Some(s)
+}
+
+/// Whether a texture's staging buffer is made without the staging table held
+/// (`VICTORY_STAGING_UNLOCKED=1`; off by default). The table is one lock for
+/// every list thread: turning the camera in the open world brings ~9,500
+/// textures due, and each new staging made its footprints and an upload
+/// buffer under it while the other threads waited (texture::staging was a
+/// contended lock in the spin profile).
+fn staging_unlocked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_UNLOCKED").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]
