@@ -108,6 +108,12 @@ pub(crate) struct Shadow {
     /// Its last "nothing new" answers (`VICTORY_REFRESH_MEMO=1`, ported from
     /// victory-ayu `refmemo`), bumped wherever what they rest on changes.
     memo: crate::refmemo::Memo,
+    /// `VICTORY_CARD_ONLY_UAV` (from victory-ayu `cardonly`): 0 not known
+    /// yet, 1 no, 2 a buffer kept on the card; whether it was seeded; the
+    /// refreshes left out since.
+    card_only: AtomicU8,
+    seeded: std::sync::atomic::AtomicBool,
+    skips: AtomicU64,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3024,6 +3030,18 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        // A buffer kept on the card: the whole of it once, then never.
+        #[cfg(windows)]
+        if crate::cardonly::on() && self.card_only() {
+            if self.card_only_skips(len) {
+                return;
+            }
+            if !self.seeded.swap(true, Ordering::AcqRel) {
+                crate::cardonly::seeded(self.start);
+                list.defer_refresh(self, self.start as usize, self.len as usize);
+                return;
+            }
+        }
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -3069,7 +3087,36 @@ impl Shadow {
             mapped: false,
             place: None,
             memo: Default::default(),
+            card_only: AtomicU8::new(0),
+            seeded: Default::default(),
+            skips: AtomicU64::new(0),
         }
+    }
+
+    /// Whether the copy is of a buffer kept on the card (`crate::cardonly`).
+    #[cfg(windows)]
+    pub(crate) fn card_only(&self) -> bool {
+        match self.card_only.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let yes = !self.window && self.place.is_none() && crate::cardonly::holds(self.start, self.len);
+                self.card_only.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+                yes
+            }
+        }
+    }
+
+    /// Whether a refresh of the copy's `len` bytes is left out: a buffer
+    /// kept on the card, once seeded.
+    #[cfg(windows)]
+    fn card_only_skips(&self, len: u64) -> bool {
+        if !crate::cardonly::on() || !self.card_only() || !self.seeded.load(Ordering::Acquire) {
+            return false;
+        }
+        let skips = self.skips.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::cardonly::skipped_refresh(self.start, len, skips);
+        true
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -3095,6 +3142,14 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            return;
+        }
+        // A buffer kept on the card (`crate::cardonly`): its shader writes
+        // stay there.
+        #[cfg(windows)]
+        if crate::cardonly::on() && self.card_only() {
+            self.written.store(true, Ordering::Relaxed);
+            crate::cardonly::skipped_back(len.min(self.left(address)));
             return;
         }
         self.written.store(true, Ordering::Relaxed);

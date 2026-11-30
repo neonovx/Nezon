@@ -2888,6 +2888,8 @@ impl Drop for Resource {
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
+            #[cfg(windows)]
+            crate::cardonly::released(self.data() as u64);
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
                 self.data() as u64,
@@ -2924,7 +2926,9 @@ pub(crate) extern "system" fn create_committed(
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
-    hand_out_resource(
+    #[cfg(windows)]
+    let at = memory.address();
+    let hr = hand_out_resource(
         desc,
         heap,
         heap_flags,
@@ -2933,7 +2937,14 @@ pub(crate) extern "system" fn create_committed(
         clear,
         iid,
         out,
-    )
+    );
+    // `VICTORY_CARD_ONLY_UAV` (from victory-ayu): a DEFAULT-heap UAV buffer
+    // kept on the card.
+    #[cfg(windows)]
+    if hr == S_OK {
+        crate::cardonly::made(at, desc.width, heap.kind, desc.flags, desc.dimension);
+    }
+    hr
 }
 
 /// Device method 0x3f8, inferred from the title's calls
