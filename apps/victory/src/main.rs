@@ -133,6 +133,26 @@ enum Command {
         #[arg(long, hide = true)]
         these: Option<String>,
     },
+    /// Preload (after Whiplash NVIDIA's): `shaders` over the title's folder,
+    /// then `warm` of the pipelines earlier runs drew with, each said as it
+    /// goes, so that a run does not stop to translate shaders or make
+    /// pipelines while it plays. Run it with the run's own switches (the
+    /// translations depend on them); what is done is kept, so it is quick
+    /// when nothing changed, and goes on where it was when stopped. A change
+    /// of the translator or the driver needs it again.
+    #[cfg(windows)]
+    Preload {
+        /// The title's folder (default: the configured game folder).
+        paths: Vec<PathBuf>,
+        /// Threads to translate with, processes to make pipelines in
+        /// (default: every logical core, then two thirds of them).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Every pipeline earlier runs created, not only those they drew with
+        /// (a long while: tens of thousands).
+        #[arg(long)]
+        all: bool,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -233,6 +253,24 @@ fn main() -> Result<()> {
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        #[cfg(windows)]
+        Command::Preload { paths, jobs, all } => {
+            let began = std::time::Instant::now();
+            println!();
+            println!("Preloading shaders: every shader of the title is translated into the cache, then the");
+            println!("pipelines earlier runs {} are made, so that the game does not stop", if all { "created" } else { "drew with" });
+            println!("to make them while you play. What is done is kept: closed now, the next preload goes on");
+            println!("from there; with nothing new it takes seconds.");
+            println!();
+            println!("Step 1 of 2: translating shaders");
+            translate::precompile(paths, jobs)?;
+            println!();
+            println!("Step 2 of 2: making pipelines");
+            warm::run(jobs, None, false, !all, None)?;
+            println!();
+            println!("Shaders preloaded in {:.1} min.", began.elapsed().as_secs_f64() / 60.0);
+            Ok(())
+        }
         Command::Run {
             exe,
             unimplemented,
@@ -241,12 +279,60 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            #[cfg(windows)]
+            if execute && std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1") {
+                preload_first(&exe);
+            }
             victory_hle::runtime::set_title_args(title_args);
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+    }
+}
+
+/// `VICTORY_PRELOAD=1` with `run --execute`: `victory preload` over the
+/// title's folder first, in a process of its own with this run's switches
+/// (the translations depend on them), then the run goes on whatever came of
+/// it (after Whiplash NVIDIA's `play --preload`). Its lines go to the
+/// console window even when this run's output goes to a log (the launcher's
+/// runs pipe it to one), so the player sees it work before the game starts.
+#[cfg(windows)]
+fn preload_first(exe: &std::path::Path) {
+    let folder = std::fs::canonicalize(exe)
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_else(|| exe.parent().map(std::path::Path::to_path_buf).unwrap_or_default());
+    let console = std::fs::OpenOptions::new().write(true).open("CONOUT$").ok();
+    let say = |line: &str| {
+        println!("{line}");
+        if let Some(mut c) = console.as_ref().and_then(|c| c.try_clone().ok()) {
+            use std::io::Write;
+            let _ = writeln!(c, "{line}");
+        }
+    };
+    say("VICTORY_PRELOAD=1: preloading shaders before the game starts (victory preload)...");
+    let began = std::time::Instant::now();
+    let mut command = match std::env::current_exe() {
+        Ok(program) => std::process::Command::new(program),
+        Err(e) => {
+            say(&format!("The preload did not start ({e}). Starting the game."));
+            return;
+        }
+    };
+    command.arg("preload").arg(&folder).env_remove("VICTORY_PRELOAD").stdin(std::process::Stdio::null());
+    if let Some(c) = console.as_ref() {
+        if let (Ok(out), Ok(err)) = (c.try_clone(), c.try_clone()) {
+            command.stdout(out).stderr(err);
+        }
+    }
+    let done = command.status();
+    let minutes = began.elapsed().as_secs_f64() / 60.0;
+    match done {
+        Ok(s) if s.success() => say(&format!("Shaders preloaded in {minutes:.1} min. Starting the game.")),
+        Ok(s) => say(&format!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game.")),
+        Err(e) => say(&format!("The preload did not start ({e}). Starting the game.")),
     }
 }
 
