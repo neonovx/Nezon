@@ -53,7 +53,7 @@ pub(crate) struct Pending {
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
     shaders
         .iter()
-        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+        .any(|s| s.stage == "compute" && s.has_name(name))
 }
 
 /// The water's tiled volume light (`water_shading:CS_TransmissionVolumetrics_Tiled` and
@@ -69,7 +69,7 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     *ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "0"))
         && victory_shader::emit::host_settings()[0] == 32
-        && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
+        && shaders.iter().any(|s| WATER_LIGHT.iter().any(|h| s.is(h)))
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -115,15 +115,17 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 /// launch so cutscene lighting, tiling, and bakes never miss their first frame.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| {
-        matches!(
-            s.hash.as_str(),
-            "970c4fbb3b017c0e"
-                | "068c90badc86f1fd"
-                | "e4a7e088c7780ce8"
-                | "ebe4e53f031f5249"
-                | "2cc4c197ee29e291"
-                | "369cbe906ea72764"
-        ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+        [
+            "970c4fbb3b017c0e",
+            "068c90badc86f1fd",
+            "e4a7e088c7780ce8",
+            "ebe4e53f031f5249",
+            "2cc4c197ee29e291",
+            "369cbe906ea72764",
+        ]
+        .iter()
+        .chain(crate::draw::BAKE_PIXEL_SHADERS.iter())
+        .any(|h| s.is(h))
     })
 }
 

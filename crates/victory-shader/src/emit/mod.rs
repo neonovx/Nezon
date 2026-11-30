@@ -445,10 +445,9 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
-        .part(FourCC::DXIL)
-        .or(c.part(FourCC::ACCC))
+        .native_part()
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -464,7 +463,17 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+    let mut res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok());
+    // a program made from pieces that does not trace may have its heap's base
+    // one SGPR lower than guessed: try the code's placement, and keep the
+    // first error when that does not trace either. A program that traces is
+    // never touched.
+    if res.is_err() && crate::pieces::place_heap(&mut native, &p) {
+        if let Ok(moved) = resource::track(&p, &native.layout, native.stage, st.as_ref().ok()) {
+            res = Ok(moved);
+        }
+    }
+    let res = res?;
     let io = io::raise(&p, &native)?;
     let st = st?;
     let r = emit(&c, &native, &p, &st, &io, &res);
@@ -602,7 +611,7 @@ pub(crate) fn mesh_all_outputs() -> Option<Vec<container::SigElement>> {
 pub fn mesh_over_limit(container: &[u8]) -> bool {
     (|| -> Option<bool> {
         let c = Container::parse(container).ok()?;
-        let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+        let part = c.native_part()?;
         let native = crate::native_programs(part.data).ok()?;
         let ms = native.iter().find_map(|p| match &p.io {
             crate::native::StageIo::Ms(ms) => Some(ms.clone()),
@@ -749,6 +758,17 @@ fn emit_paired(
     let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
     // (the plain form: the loop-branch retry of `emit_program` is not part of this one)
     lower::with_paired(|| emit_program_plain(c, native, p, &st, &io, &res))
+}
+
+/// Runs `f` as on a host whose widest wave has `lanes` lanes, on this
+/// thread only (tests outside this module that translate for both kinds of
+/// host).
+#[cfg(test)]
+pub(crate) fn with_test_host_wave<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
+    let was = lower::TEST_HOST_WAVE.replace(Some(lanes));
+    let r = f();
+    lower::TEST_HOST_WAVE.set(was);
+    r
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -3087,11 +3107,34 @@ mod barycentric_tests {
     }
 
     fn pixel_with_inputs(words: &[u32], input_addr: u32, inputs: &[container::SigElement]) -> Result<HostShader, ShaderError> {
+        pixel_in(words, input_addr, inputs, false, vec![])
+    }
+
+    /// The marker a program made from pieces carries in its layout.
+    fn pieces_mark() -> crate::native::RootParam {
+        crate::native::RootParam {
+            root: crate::native::RootType::Other(crate::native::PIXEL_PIECES),
+            table_offset_dwords: 0,
+            sgprs: 0,
+            base_register: 0,
+            user_data: 0,
+            slot: u8::MAX,
+        }
+    }
+
+    /// [`pixel_with_inputs`] in waves of `wave64` lanes, with `layout`.
+    fn pixel_in(
+        words: &[u32],
+        input_addr: u32,
+        inputs: &[container::SigElement],
+        wave64: bool,
+        layout: Vec<crate::native::RootParam>,
+    ) -> Result<HostShader, ShaderError> {
         let native = NativeProgram {
             stage: HwStage::Ps,
-            wave64: false,
+            wave64,
             vgprs: 8,
-            layout: vec![],
+            layout,
             used: vec![],
             io: StageIo::Ps {
                 inputs: vec![PsInput {
@@ -3167,6 +3210,27 @@ mod barycentric_tests {
         .unwrap();
         validate(&shader);
     }
+    /// The fixed-point position (bit 15) is the pixel's x and y as two 16-bit halves, made
+    /// from the position's floats; only a program made from pieces gets it.
+    #[test]
+    fn a_fixed_point_position_is_made_from_the_position() {
+        let [e0, e1] = exp_mrt0(1);
+        // line stipple in v0, the fixed-point position in v1
+        let words = [e0, e1, 0xBF81_0000];
+        let position = element("SV_Position", 3, 1);
+        let shader = pixel_in(&words, 0x8080, &[position.clone()], false, vec![pieces_mark()]).unwrap();
+        // x and y are read: the read-write mask of the position's row in the signature
+        let c = Container::parse(&shader.dxil).unwrap();
+        let isg1 = c.part(FourCC::ISG1).unwrap().data;
+        assert_eq!(isg1[8 + 25], 0b11, "{isg1:?}");
+        validate(&shader);
+        let refused = pixel_in(&words, 0x8080, &[position], false, vec![]).unwrap_err();
+        assert!(
+            matches!(refused, ShaderError::Unsupported { what: "a pixel system input", .. }),
+            "{refused:?}"
+        );
+    }
+
 
     /// The translation's `SFI0` features and `ISG1` rows.
     fn parts(shader: &HostShader) -> (u64, Vec<SigElement>) {
