@@ -747,6 +747,10 @@ mod heap_range_tests {
 pub(crate) static HEAP_TEXTURES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
+/// Of [`HEAP_TEXTURE_BYTES`]: uploads of a texture not all mapped yet, and
+/// uploads of a slot uploaded before (more of it mapped, or changed).
+pub(crate) static HEAP_TEXTURE_BYTES_PARTLY: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HEAP_TEXTURE_BYTES_AGAIN: AtomicU64 = AtomicU64::new(0);
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
@@ -2941,6 +2945,7 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
+            let was_mapped = host.texture_slot_mapped(index);
             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
@@ -3256,6 +3261,12 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            if partly.is_some() {
+                HEAP_TEXTURE_BYTES_PARTLY.fetch_add(bytes, Ordering::Relaxed);
+            }
+            if was_mapped > 0 {
+                HEAP_TEXTURE_BYTES_AGAIN.fetch_add(bytes, Ordering::Relaxed);
+            }
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {

@@ -69,6 +69,39 @@ static SLOTS: AtomicPtr<Slot> = AtomicPtr::new(std::ptr::null_mut());
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static STACK: AtomicPtr<[usize; DEPTH]> = AtomicPtr::new(std::ptr::null_mut());
 static NEXT_STACK: AtomicUsize = AtomicUsize::new(0);
+/// The buffers go round (VICTORY_TIMELINE_ON_SLOW): the oldest is written
+/// over, and the last seconds are taken out whenever a frame is slow.
+static RING: AtomicBool = AtomicBool::new(false);
+/// While set, nothing is written: the buffers are being read.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+/// Writes under way.
+static WRITING: AtomicUsize = AtomicUsize::new(0);
+
+/// A write may go on while it lives (none while the buffers are read).
+struct Writing(());
+
+fn writing() -> Option<Writing> {
+    WRITING.fetch_add(1, Ordering::SeqCst);
+    if PAUSED.load(Ordering::SeqCst) {
+        WRITING.fetch_sub(1, Ordering::SeqCst);
+        return None;
+    }
+    Some(Writing(()))
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The place in a buffer of `n` for the `at`th write (`None`: no room).
+fn place_of(at: usize, n: usize) -> Option<usize> {
+    match RING.load(Ordering::Relaxed) {
+        true => Some(at % n),
+        false => (at < n).then_some(at),
+    }
+}
 
 /// [`ticks`] per second.
 pub(super) fn frequency() -> u64 {
@@ -121,10 +154,12 @@ fn put_of(thread: u32, kind: Kind, name: &'static str, (t0, t1): (u64, u64), a: 
     if slots.is_null() {
         return;
     }
-    let at = NEXT.fetch_add(1, Ordering::Relaxed);
-    if at >= EVENTS {
+    let Some(_writing) = writing() else {
         return;
-    }
+    };
+    let Some(at) = place_of(NEXT.fetch_add(1, Ordering::Relaxed), EVENTS) else {
+        return;
+    };
     // SAFETY: a plain query.
     let cpu = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessorNumber() } as u16;
     let event = Event { t0, t1, a, b, name, thread, stack, cpu, kind };
@@ -142,10 +177,13 @@ fn stack() -> u32 {
     if stacks.is_null() {
         return 0;
     }
-    let at = NEXT_STACK.fetch_add(1, Ordering::Relaxed);
-    if at >= STACKS {
+    let Some(_writing) = writing() else {
         return 0;
-    }
+    };
+    let taken = NEXT_STACK.fetch_add(1, Ordering::Relaxed);
+    let Some(at) = place_of(taken, STACKS) else {
+        return 0;
+    };
     let mut frames = [0usize; DEPTH];
     // SAFETY: room for `DEPTH` return addresses; the place was given to this
     // call alone.
@@ -158,7 +196,9 @@ fn stack() -> u32 {
         );
         stacks.add(at).write(frames);
     }
-    at as u32 + 1
+    // Going round, the count itself: whether it was written over is known
+    // when read.
+    taken as u32 + 1
 }
 
 /// Shorter spans of ours are not kept (microseconds).
@@ -427,13 +467,19 @@ fn sample() {
 /// `frames` among the stacks: its place, plus one.
 fn keep(frames: [usize; DEPTH]) -> u32 {
     let stacks = STACK.load(Ordering::Acquire);
-    let at = NEXT_STACK.fetch_add(1, Ordering::Relaxed);
-    if stacks.is_null() || at >= STACKS {
+    if stacks.is_null() {
         return 0;
     }
+    let Some(_writing) = writing() else {
+        return 0;
+    };
+    let taken = NEXT_STACK.fetch_add(1, Ordering::Relaxed);
+    let Some(at) = place_of(taken, STACKS) else {
+        return 0;
+    };
     // SAFETY: the place was given to this call alone.
     unsafe { stacks.add(at).write(frames) };
-    at as u32 + 1
+    taken as u32 + 1
 }
 
 /// What was asked for.
@@ -443,6 +489,9 @@ struct Asked {
     after: Vec<f64>,
     frames: u64,
     started: std::time::Instant,
+    /// Frames this long (milliseconds) are recorded with the seconds before
+    /// them: VICTORY_TIMELINE_ON_SLOW.
+    slow: Option<u64>,
 }
 
 /// `<from s>[+<from s>..],<frames>,<file>`, or a file alone.
@@ -479,6 +528,7 @@ fn asked() -> Option<&'static Asked> {
                 after,
                 frames: frames.clamp(1, 60),
                 started: std::time::Instant::now(),
+                slow: number("VICTORY_TIMELINE_ON_SLOW").filter(|ms| *ms > 0.0).map(|ms| ms as u64),
             })
         })
         .as_ref()
@@ -505,6 +555,9 @@ pub(crate) fn presented() {
     let Some(asked) = asked() else {
         return;
     };
+    if let Some(slow) = asked.slow {
+        return slow::presented(asked, slow);
+    }
     static STAGE: Mutex<Stage> = Mutex::new(Stage {
         ready: false,
         began: false,
@@ -560,7 +613,7 @@ pub(crate) fn presented() {
         // The spans under way at the last present end first.
         std::thread::sleep(std::time::Duration::from_millis(250));
         let data = end();
-        super::report::write(&file, data, &before, &after, crate::host::timeline_stamps());
+        super::report::write(&file, data, &before, &after, crate::host::timeline_stamps(), true);
         crate::host::timeline_restart();
         let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
         (stage.began, stage.frames, stage.writing) = (false, 0, false);
@@ -662,6 +715,159 @@ impl Drop for Standing {
 /// Whether a thread may wait for `object`.
 pub(super) fn stood_at(object: u64) -> bool {
     place(object).load(Ordering::SeqCst) != 0
+}
+
+/// The freeze recorder (VICTORY_TIMELINE_ON_SLOW=<ms>): the buffers go round
+/// from VICTORY_TIMELINE_AT on, and each frame at least that long is written
+/// out with the second before it, a summary each (`<file>.slowNN.txt`), the
+/// trace too for the first few.
+mod slow {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+
+    use super::super::report::Threads;
+    use super::*;
+
+    /// Recordings written at most, and with a trace.
+    const MOST: usize = 150;
+    const TRACED: usize = 4;
+    /// How much before the slow frame is kept (microseconds).
+    const BEFORE: u64 = 1_000_000;
+
+    struct State {
+        started: bool,
+        writing: bool,
+        made: usize,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State { started: false, writing: false, made: 0 });
+    /// When the last present came back.
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    /// The threads, every quarter of a second: how long each ran, between two.
+    static TAKEN: Mutex<VecDeque<Threads>> = Mutex::new(VecDeque::new());
+
+    pub(super) fn presented(asked: &'static Asked, slow: u64) {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.started {
+            if asked.started.elapsed().as_secs_f64() < asked.after.first().copied().unwrap_or(60.0) {
+                return;
+            }
+            state.started = true;
+            make_room();
+            RING.store(true, Ordering::SeqCst);
+            tracing::info!(file = %asked.file.display(), slow_ms = slow, "the freeze recorder begins (VICTORY_TIMELINE_ON_SLOW)");
+            begin();
+            if std::thread::Builder::new().name("victory-sample".into()).spawn(sample).is_err() {
+                tracing::warn!("the freeze recorder is without samples of the title's threads");
+            }
+            let _ = std::thread::Builder::new().name("victory-threads".into()).spawn(|| {
+                while on() {
+                    let now = Threads::now();
+                    let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+                    taken.push_back(now);
+                    while taken.len() > 40 {
+                        taken.pop_front();
+                    }
+                    drop(taken);
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            });
+            frame();
+            LAST.store(ticks(), Ordering::Relaxed);
+            return;
+        }
+        frame();
+        let now = ticks();
+        let was = LAST.swap(now, Ordering::Relaxed);
+        let took = micros(now.saturating_sub(was)) / 1000;
+        if took < slow || state.writing || state.made >= MOST {
+            return;
+        }
+        state.writing = true;
+        let n = state.made;
+        drop(state);
+        let end = asked.file.extension().map_or("json".into(), |e| e.to_string_lossy().into_owned());
+        let file = asked.file.with_extension(format!("slow{n:02}.{end}"));
+        let write = move || {
+            // The frames after it, and the spans under way, end first.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let want = was.saturating_sub(BEFORE * frequency() / 1_000_000);
+            // The newest look at the threads from before the recording.
+            let before = {
+                let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+                match taken.iter().rposition(|t| t.ticks() <= want) {
+                    Some(i) => taken.drain(..=i).next_back().unwrap_or_default(),
+                    None => taken.pop_front().unwrap_or_default(),
+                }
+            };
+            let from = if before.ticks() != 0 { before.ticks().min(want) } else { want };
+            let data = take(from);
+            let after = Threads::now();
+            tracing::warn!(
+                frame_ms = took,
+                events = data.events.len(),
+                file = %file.with_extension("txt").display(),
+                "a slow frame is recorded (VICTORY_TIMELINE_ON_SLOW)"
+            );
+            super::super::report::write(&file, data, &before, &after, Vec::new(), n < TRACED);
+            let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            state.writing = false;
+            state.made += 1;
+        };
+        if std::thread::Builder::new().name("victory-timeline".into()).spawn(write).is_err() {
+            STATE.lock().unwrap_or_else(|e| e.into_inner()).writing = false;
+        }
+    }
+
+    /// The events from `from` (ticks) on, with their stacks, the buffers going
+    /// round; nothing is written meanwhile.
+    fn take(from: u64) -> Data {
+        PAUSED.store(true, Ordering::SeqCst);
+        while WRITING.load(Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+        let slots = SLOTS.load(Ordering::Acquire);
+        let stacks = STACK.load(Ordering::Acquire);
+        let stacks_taken = NEXT_STACK.load(Ordering::SeqCst);
+        let mut events = Vec::new();
+        let mut kept: Vec<[usize; DEPTH]> = Vec::new();
+        let mut moved: HashMap<u32, u32> = HashMap::new();
+        let mut oldest = u64::MAX;
+        for at in 0..EVENTS {
+            // SAFETY: within the buffer; nothing writes while paused, and a
+            // place marked written holds a whole event.
+            let mut event = unsafe {
+                let slot = &*slots.add(at);
+                if !slot.written.load(Ordering::Acquire) {
+                    continue;
+                }
+                (*slot.event.get()).assume_init()
+            };
+            oldest = oldest.min(event.t1);
+            if event.t1 < from {
+                continue;
+            }
+            if event.stack != 0 {
+                let taken = event.stack as usize - 1;
+                event.stack = match stacks_taken.saturating_sub(taken) <= STACKS && !stacks.is_null() {
+                    // Written over since.
+                    false => 0,
+                    true => *moved.entry(event.stack).or_insert_with(|| {
+                        // SAFETY: within the buffer; nothing writes while paused.
+                        kept.push(unsafe { stacks.add(taken % STACKS).read() });
+                        kept.len() as u32
+                    }),
+                };
+            }
+            events.push(event);
+        }
+        PAUSED.store(false, Ordering::SeqCst);
+        if oldest > from && oldest != u64::MAX {
+            tracing::warn!(missing_ms = micros(oldest - from) / 1000, "the freeze recorder's buffer did not reach back far enough");
+        }
+        Data { events, stacks: kept, lost: 0 }
+    }
 }
 
 #[cfg(test)]

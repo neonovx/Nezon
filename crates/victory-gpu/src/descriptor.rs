@@ -1032,7 +1032,7 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
+                    let known = if shape_cache() { cached_shape_id(&shape) } else { views_read().shape_index.get(&shape).copied() };
                     let shape = known.or_else(|| views_write().shape(shape));
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
@@ -1257,9 +1257,88 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
+        PLACED if shape_cache() => {
+            let payload = payload(i, generation);
+            let shape = cached_shape((payload >> PLACED_ADDRESS_BITS) as u32)?;
+            Some(placed_from(&shape, payload))
+        }
         PLACED => views_read().placed_of(i, generation),
         _ => None,
     }
+}
+
+/// Shapes each thread keeps of the placed-view shapes, by number and by
+/// shape: a slot each, taken over by whichever comes to it next.
+const CACHED: usize = 1024;
+
+thread_local! {
+    /// Shape number and shape, in the slot of the number.
+    static SHAPES_BY_NUMBER: std::cell::RefCell<Vec<Option<(u32, Shape)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Shape and its number, in the slot of the shape's hash.
+    static NUMBERS_BY_SHAPE: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `VICTORY_SHAPE_CACHE=1` (off by default; from victory-ayu): the shapes of
+/// placed views are looked up in the thread's own copies first, the shared
+/// table and its lock only when a copy does not have them. The shapes only
+/// ever grow and keep their numbers, so a copy is never stale. ayu measured
+/// the lock at 8-11% of the list translators' time, and an in-run A/B at
+/// -9.1% median frame time (13 of 21 phases faster).
+fn shape_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHAPE_CACHE").is_some_and(|v| v == "1"))
+}
+
+/// The number of `shape`, if it has one: the thread's copy first, else the
+/// table (and the copy keeps it).
+fn cached_shape_id(shape: &Shape) -> Option<u32> {
+    use std::hash::BuildHasher;
+    let slot = std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().hash_one(shape) as usize % CACHED;
+    NUMBERS_BY_SHAPE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_empty() {
+            cache.resize(CACHED, None);
+        }
+        if let Some((kept, number)) = &cache[slot]
+            && kept == shape
+        {
+            return Some(*number);
+        }
+        let number = views_read().shape_index.get(shape).copied()?;
+        cache[slot] = Some((*shape, number));
+        Some(number)
+    })
+}
+
+/// Shape number `number`, if there is one: the thread's copy first, else the
+/// table (and the copy keeps it).
+fn cached_shape(number: u32) -> Option<Shape> {
+    let slot = number as usize % CACHED;
+    SHAPES_BY_NUMBER.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_empty() {
+            cache.resize(CACHED, None);
+        }
+        if let Some((kept, shape)) = &cache[slot]
+            && *kept == number
+        {
+            return Some(*shape);
+        }
+        let shape = *views_read().shapes.get(number as usize)?;
+        cache[slot] = Some((number, shape));
+        Some(shape)
+    })
+}
+
+/// The view of placed memory the record payload names, from its shape.
+fn placed_from(shape: &Shape, payload: u64) -> View {
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let &(unordered, resource, rest) = shape;
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
 }
 
 /// The words of the record at `handle`, if they are a view's.

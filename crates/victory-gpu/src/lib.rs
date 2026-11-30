@@ -63,6 +63,9 @@ mod popwatch;
 mod primitive;
 pub mod query;
 pub mod queue;
+mod refmemo;
+#[cfg(windows)]
+mod cardonly;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
 #[cfg(windows)]
@@ -75,6 +78,8 @@ mod safecopy;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+#[cfg(windows)]
+mod shader_status;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

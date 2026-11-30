@@ -105,6 +105,15 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Its last "nothing new" answers (`VICTORY_REFRESH_MEMO=1`, ported from
+    /// victory-ayu `refmemo`), bumped wherever what they rest on changes.
+    memo: crate::refmemo::Memo,
+    /// `VICTORY_CARD_ONLY_UAV` (from victory-ayu `cardonly`): 0 not known
+    /// yet, 1 no, 2 a buffer kept on the card; whether it was seeded; the
+    /// refreshes left out since.
+    card_only: AtomicU8,
+    seeded: std::sync::atomic::AtomicBool,
+    skips: AtomicU64,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -172,11 +181,11 @@ pub(crate) fn cards() -> bool {
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
 /// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
 ///
-/// - Unknown (`None`, e.g. WARP) or `<= 12 GiB` (8–12 GB cards, whose WDDM
+/// - Unknown (`None`, e.g. WARP) or `<= 12 GiB` (8â€“12 GB cards, whose WDDM
 ///   budget is below 12 GiB): `(16, 512)` MiB, matching the 12 GB baseline.
 /// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
-///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
-/// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
+///   ~13.5â€“15.2 GiB): `(4, 2048)` MiB.
+/// - `>= 20 GiB` (24â€“32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
 ///   capping at 25% of local budget (at most 8 GiB) so "before" twins (up to 2x)
 ///   still leave headroom for textures and render targets.
 fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
@@ -3021,6 +3030,18 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        // A buffer kept on the card: the whole of it once, then never.
+        #[cfg(windows)]
+        if crate::cardonly::on() && self.card_only() {
+            if self.card_only_skips(len) {
+                return;
+            }
+            if !self.seeded.swap(true, Ordering::AcqRel) {
+                crate::cardonly::seeded(self.start);
+                list.defer_refresh(self, self.start as usize, self.len as usize);
+                return;
+            }
+        }
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -3065,7 +3086,37 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            memo: Default::default(),
+            card_only: AtomicU8::new(0),
+            seeded: Default::default(),
+            skips: AtomicU64::new(0),
         }
+    }
+
+    /// Whether the copy is of a buffer kept on the card (`crate::cardonly`).
+    #[cfg(windows)]
+    pub(crate) fn card_only(&self) -> bool {
+        match self.card_only.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let yes = !self.window && self.place.is_none() && crate::cardonly::holds(self.start, self.len);
+                self.card_only.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+                yes
+            }
+        }
+    }
+
+    /// Whether a refresh of the copy's `len` bytes is left out: a buffer
+    /// kept on the card, once seeded.
+    #[cfg(windows)]
+    fn card_only_skips(&self, len: u64) -> bool {
+        if !crate::cardonly::on() || !self.card_only() || !self.seeded.load(Ordering::Acquire) {
+            return false;
+        }
+        let skips = self.skips.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::cardonly::skipped_refresh(self.start, len, skips);
+        true
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -3093,6 +3144,14 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // A buffer kept on the card (`crate::cardonly`): its shader writes
+        // stay there.
+        #[cfg(windows)]
+        if crate::cardonly::on() && self.card_only() {
+            self.written.store(true, Ordering::Relaxed);
+            crate::cardonly::skipped_back(len.min(self.left(address)));
+            return;
+        }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
@@ -3112,6 +3171,7 @@ impl Shadow {
         }
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.memo.bump();
         // With the copy-back on its own thread: counted for this submission
         // (once), whether or not an earlier one still holds the range.
         if relay() {
@@ -3433,6 +3493,7 @@ impl Shadow {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.memo.bump();
         if relay() {
             let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
             pending.retain(|r| free.binary_search(r).is_err());
@@ -3674,6 +3735,7 @@ impl Shadow {
             drop(merging);
             {
                 let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                self.memo.bump();
                 for page in taken {
                     if let Some(at) = copied.get_mut(page - base) {
                         *at = now;
@@ -3794,6 +3856,29 @@ impl Shadow {
         if self.place.is_some() {
             return true;
         }
+        crate::refmemo::asked();
+        // Read before the answer is found (see `crate::refmemo`).
+        let stamp = self.memo.stamp(address, len);
+        if crate::refmemo::on() && self.memo.holds(address, len, stamp) {
+            crate::refmemo::hit();
+            return true;
+        }
+        let started = std::time::Instant::now();
+        let same = self.nothing_new_found(address, len);
+        crate::refmemo::found(same, started.elapsed().as_nanos() as u64, (len / PAGE) as u64);
+        if same && crate::refmemo::on() {
+            // Known from the guards' bits alone: not resting on what was asked
+            // ahead, which changes at every asking.
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            let (from, to) = (address.max(start), (address + len).min(end));
+            let stamp = if from < to && crate::watch::published_range(from, to) { (0, stamp.1, stamp.2) } else { stamp };
+            self.memo.keep(address, len, stamp);
+        }
+        same
+    }
+
+    /// [`Shadow::nothing_new`], found the long way.
+    fn nothing_new_found(&self, address: usize, len: usize) -> bool {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -3832,6 +3917,7 @@ impl Shadow {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                self.memo.bump();
                 let copied = self.copy_stale(from, to, now, &written);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
@@ -3843,6 +3929,7 @@ impl Shadow {
                 return copied;
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            self.memo.bump();
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
@@ -3917,6 +4004,7 @@ impl Shadow {
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        self.memo.bump();
         let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
@@ -3970,6 +4058,7 @@ impl Shadow {
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+            self.memo.bump();
             ranged[0] = (from, to, now);
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
@@ -4624,6 +4713,7 @@ impl Shadow {
             return false;
         };
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        self.memo.bump();
         let Some(at) = copied.get_mut(page) else {
             return false;
         };
@@ -5533,13 +5623,13 @@ mod window_tests {
         assert_eq!(default_card_limits_mb(Some(11 * GIB)), (16, 512));
         assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 512));
 
-        // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
+        // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5â€“15 GiB.
         assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 2048));
         assert_eq!(default_card_limits_mb(Some(14 * GIB)), (4, 2048));
         assert_eq!(default_card_limits_mb(Some(15 * GIB)), (4, 2048));
         assert_eq!(default_card_limits_mb(Some(16 * GIB)), (4, 2048));
 
-        // 24–32+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
+        // 24â€“32+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
         assert_eq!(default_card_limits_mb(Some(20 * GIB)), (1, 5120));
         assert_eq!(default_card_limits_mb(Some(24 * GIB)), (1, 6144));
         assert_eq!(default_card_limits_mb(Some(32 * GIB)), (1, 8192));

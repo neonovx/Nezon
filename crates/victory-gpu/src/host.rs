@@ -469,10 +469,72 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
+    retire_queued((started, Retired::Any(Box::new(object))));
+}
+
+/// `VICTORY_RETIRE_BATCH=1` (off by default; from victory-ayu, upstream
+/// #3565): a thread keeps up to this many retirements before it takes the
+/// queue's lock once for all of them. ayu counted 21,000-35,000 retirements a
+/// frame taking the one lock, from the listing threads' descriptor slots.
+const RETIRE_BATCH: usize = 256;
+
+fn retire_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RETIRE_BATCH").is_some_and(|v| v == "1"))
+}
+
+/// A thread's retirements not yet in [`RETIRED`]. What it still holds when
+/// the thread ends goes to the queue, not dropped there: an object may be in
+/// use by a running submission.
+struct ToRetire(Vec<(u64, Retired)>);
+
+impl Drop for ToRetire {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(self.0.drain(..));
+        }
+    }
+}
+
+thread_local! {
+    static TO_RETIRE: std::cell::RefCell<ToRetire> = const { std::cell::RefCell::new(ToRetire(Vec::new())) };
+}
+
+/// Moves this thread's retirements into the queue (where a listing job's
+/// work ends, and before [`bury`]).
+pub(crate) fn flush_retired() {
+    if !retire_batch() {
+        return;
+    }
+    let _ = TO_RETIRE.try_with(|batch| {
+        let mut batch = batch.borrow_mut();
+        if !batch.0.is_empty() {
+            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(batch.0.drain(..));
+        }
+    });
+}
+
+/// Queues one retirement: in the thread's batch with
+/// `VICTORY_RETIRE_BATCH=1`, else straight into [`RETIRED`].
+fn retire_queued(entry: (u64, Retired)) {
+    if !retire_batch() {
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back(entry);
+        return;
+    }
+    let mut entry = Some(entry);
+    let full = TO_RETIRE
+        .try_with(|batch| {
+            let mut batch = batch.borrow_mut();
+            batch.0.push(entry.take().expect("an entry"));
+            batch.0.len() >= RETIRE_BATCH
+        })
+        .unwrap_or(false);
+    match entry {
+        // (The thread's storage is gone: straight in.)
+        Some(entry) => RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back(entry),
+        None if full => flush_retired(),
+        None => {}
+    }
 }
 
 /// [`retire`] for a resource.
@@ -485,7 +547,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    retire_queued((started, Retired::Resource(object)));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -506,6 +568,8 @@ fn bury_lag() -> u64 {
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
+    // This thread's batch first: what it holds may be older than `finished`.
+    flush_retired();
     let finished = finished.saturating_sub(bury_lag());
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -4006,6 +4070,7 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        tracing::info!("{}", crate::refmemo::line(frames));
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -9189,6 +9254,10 @@ impl Host {
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        // (cut from a block, if it is small enough: `crate::pool::cpu_buffer`)
+        if let Some(cut) = crate::pool::cpu_buffer(&self.device, crate::pool::CpuBuffer::Upload, size) {
+            return Some(cut);
+        }
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -9620,11 +9689,13 @@ impl Meter {
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
                  {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
-                 textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
+                 textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB: {picked_partly_mb} of textures not all mapped, {picked_again_mb} after an upload in part), \
                  {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; \
                  raw view clamp (past end, shortened, sub-dword, unaligned) since start: SRV {raw_srv:?}, UAV {raw_uav:?}",
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                 picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
+                picked_partly_mb = crate::draw::HEAP_TEXTURE_BYTES_PARTLY.load(Ordering::Relaxed) >> 20,
+                picked_again_mb = crate::draw::HEAP_TEXTURE_BYTES_AGAIN.load(Ordering::Relaxed) >> 20,
                 picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
                 picked_away = crate::draw::HEAP_TEXTURES_AWAY.load(Ordering::Relaxed),
                 du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
@@ -9673,7 +9744,13 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let mut text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        // Whiplash's shader status: "PREPARING SHADERS (n left)" while a wave of
+        // pipelines is being made, then "SHADERS READY" (`VICTORY_SHADER_STATUS=0`: not).
+        if let Some(status) = crate::shader_status::line() {
+            text.push_str(" | ");
+            text.push_str(&status);
+        }
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -10184,6 +10261,10 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        // (cut from a block, if it is small enough: `crate::pool::cpu_buffer`)
+        if let Some(cut) = crate::pool::cpu_buffer(&self.device, crate::pool::CpuBuffer::Shared, size) {
+            return Some(cut);
+        }
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {

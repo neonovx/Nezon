@@ -67,6 +67,9 @@ impl Shard {
     /// (renderer port #7) another asking with a higher number may have
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        // A page noted written: a refresh's "nothing new" over its part may be
+        // wrong now (`crate::refmemo`; noted here, held alone or by its part).
+        crate::refmemo::news_page(page);
         let before = self.written.get(&page).copied().unwrap_or(0);
         self.written.insert(page, before.max(now));
         if parts == WHOLE || !parts_on() {
@@ -407,15 +410,40 @@ fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
     j
 }
 
-fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
+fn journal_mut() -> JournalMut {
     port7_count(P7_ALONE, 1);
     if let Ok(j) = JOURNAL.try_write() {
-        return j;
+        return JournalMut(j);
     }
     let began = std::time::Instant::now();
     let j = waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()));
     port7_waited(P7_ALONE_WAITS, began);
-    j
+    JournalMut(j)
+}
+
+/// The journal held alone: whatever changed in it (what was asked ahead, the
+/// notes) counts as news for the memo of refreshes known to copy nothing
+/// (`crate::refmemo`), when let go (from victory-ayu).
+struct JournalMut(std::sync::RwLockWriteGuard<'static, Journal>);
+
+impl std::ops::Deref for JournalMut {
+    type Target = Journal;
+    fn deref(&self) -> &Journal {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for JournalMut {
+    fn deref_mut(&mut self) -> &mut Journal {
+        &mut self.0
+    }
+}
+
+impl Drop for JournalMut {
+    fn drop(&mut self) {
+        // Still held: who reads it next reads what changed.
+        crate::refmemo::news();
+    }
 }
 
 /// Renderer port #7 (`VICTORY_PORT_JOURNAL=1`, off by default; read here,
@@ -1863,6 +1891,17 @@ impl Bits {
         if let Some(piece) = self.piece(word) {
             piece[word % Bits::WORDS].fetch_or(1 << (block % 64), SeqCst);
         }
+        self.news(true, block);
+    }
+
+    /// For the memo of refreshes known to copy nothing (`crate::refmemo`):
+    /// a block's "put in beside" bit set, or its "nothing written since"
+    /// bit cleared, can turn such an answer wrong.
+    fn news(&self, set: bool, block: usize) {
+        if (set && std::ptr::eq(self, &BESIDE)) || (!set && std::ptr::eq(self, &PUBLISHED)) {
+            // (A block is a page.)
+            crate::refmemo::news_page(block);
+        }
     }
 
     /// Sets it if it was not set: whether it was not.
@@ -1884,15 +1923,20 @@ impl Bits {
             }
         }
         let bit = 1 << (block % 64);
-        self.piece(word).map(|piece| piece[word % Bits::WORDS].fetch_or(bit, SeqCst) & bit != 0)
+        let was = self.piece(word).map(|piece| piece[word % Bits::WORDS].fetch_or(bit, SeqCst) & bit != 0);
+        self.news(true, block);
+        was
     }
 
     /// Whether it was set; it is not now.
     fn clear_was(&self, block: usize) -> bool {
         let word = block / 64;
         let bit = 1 << (block % 64);
-        self.piece(word)
-            .is_some_and(|piece| piece[word % Bits::WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0)
+        let was = self
+            .piece(word)
+            .is_some_and(|piece| piece[word % Bits::WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0);
+        self.news(false, block);
+        was
     }
 
     /// Those set of `[first, last)`, in order (`last` at most the address
@@ -1942,11 +1986,15 @@ impl Bits {
 
     /// Whether it was set, and is no more.
     fn take(&self, block: usize) -> bool {
-        self.any(block, block + 1) && {
+        let taken = self.any(block, block + 1) && {
             let (word, bit) = (block / 64, 1 << (block % 64));
             self.piece(word)
                 .is_some_and(|piece| piece[word % Bits::WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0)
+        };
+        if taken {
+            self.news(false, block);
         }
+        taken
     }
 
     fn clear(&self, block: usize) {
@@ -1956,6 +2004,7 @@ impl Bits {
             // writer tells of its write.
             piece[word % Bits::WORDS].fetch_and(!(1 << (block % 64)), std::sync::atomic::Ordering::SeqCst);
         }
+        self.news(false, block);
     }
 
     /// Whether a bit of `[first, last)` is set.
@@ -2311,6 +2360,11 @@ pub(crate) fn guarded(start: usize, end: usize) -> bool {
 
 /// Whether nothing of `[start, end)` can have been written since an asking
 /// noted it in the journal ([`PUBLISHED`]).
+/// [`published`], for the memo of refreshes (`crate::refmemo`).
+pub(crate) fn published_range(start: usize, end: usize) -> bool {
+    published(start, end)
+}
+
 fn published(start: usize, end: usize) -> bool {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     // (In this order: who puts something in beside a guard sets the one bit,
