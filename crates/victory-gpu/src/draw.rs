@@ -755,6 +755,23 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// Frames between the looks at an uploaded texture picked by index whose
+/// pages the title shows at other addresses too, after its first looks
+/// (`VICTORY_RECHECK_ALIASED_FRAMES`; unset: the last of
+/// [`RECHECK_FRAMES`], 400, as before). A write through the other address
+/// (the title's pool) tells this one nothing, so the look is all that finds
+/// it: on the open-world save stain decals and wall albedo stayed black, and
+/// skin showed purple and green squares, 165 frames and more after upload.
+fn recheck_aliased_frames() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("VICTORY_RECHECK_ALIASED_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(RECHECK_FRAMES[RECHECK_FRAMES.len() - 1], |n| n.max(1))
+    })
+}
+
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -2787,7 +2804,16 @@ impl State {
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => {
+                        Some(&wait) => {
+                            // Shown elsewhere too: no longer apart than the
+                            // aliased wait from the start.
+                            let wait = if recheck_aliased_frames() < wait
+                                && !crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize).is_empty()
+                            {
+                                recheck_aliased_frames()
+                            } else {
+                                wait
+                            };
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
                         }
                         // Pages the title shows at other addresses too: a
@@ -2800,7 +2826,7 @@ impl State {
                             && !crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize)
                                 .is_empty() =>
                         {
-                            let wait = RECHECK_FRAMES[RECHECK_FRAMES.len() - 1];
+                            let wait = recheck_aliased_frames();
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, uploaded)
                         }
                         None => host.texture_slot_done(index, write, None),
