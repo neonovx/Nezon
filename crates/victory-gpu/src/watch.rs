@@ -67,9 +67,9 @@ impl Shard {
     /// (renderer port #7) another asking with a higher number may have
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        // A page noted written: any refresh's "nothing new" may be wrong now
-        // (`crate::refmemo`; noted here, held alone or by its part).
-        crate::refmemo::news();
+        // A page noted written: a refresh's "nothing new" over its part may be
+        // wrong now (`crate::refmemo`; noted here, held alone or by its part).
+        crate::refmemo::news_page(page);
         let before = self.written.get(&page).copied().unwrap_or(0);
         self.written.insert(page, before.max(now));
         if parts == WHOLE || !parts_on() {
@@ -1891,15 +1891,16 @@ impl Bits {
         if let Some(piece) = self.piece(word) {
             piece[word % Bits::WORDS].fetch_or(1 << (block % 64), SeqCst);
         }
-        self.news(true);
+        self.news(true, block);
     }
 
     /// For the memo of refreshes known to copy nothing (`crate::refmemo`):
     /// a block's "put in beside" bit set, or its "nothing written since"
     /// bit cleared, can turn such an answer wrong.
-    fn news(&self, set: bool) {
+    fn news(&self, set: bool, block: usize) {
         if (set && std::ptr::eq(self, &BESIDE)) || (!set && std::ptr::eq(self, &PUBLISHED)) {
-            crate::refmemo::news();
+            // (A block is a page.)
+            crate::refmemo::news_page(block);
         }
     }
 
@@ -1923,7 +1924,7 @@ impl Bits {
         }
         let bit = 1 << (block % 64);
         let was = self.piece(word).map(|piece| piece[word % Bits::WORDS].fetch_or(bit, SeqCst) & bit != 0);
-        self.news(true);
+        self.news(true, block);
         was
     }
 
@@ -1934,7 +1935,7 @@ impl Bits {
         let was = self
             .piece(word)
             .is_some_and(|piece| piece[word % Bits::WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0);
-        self.news(false);
+        self.news(false, block);
         was
     }
 
@@ -1991,7 +1992,7 @@ impl Bits {
                 .is_some_and(|piece| piece[word % Bits::WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0)
         };
         if taken {
-            self.news(false);
+            self.news(false, block);
         }
         taken
     }
@@ -2003,7 +2004,7 @@ impl Bits {
             // writer tells of its write.
             piece[word % Bits::WORDS].fetch_and(!(1 << (block % 64)), std::sync::atomic::Ordering::SeqCst);
         }
-        self.news(false);
+        self.news(false, block);
     }
 
     /// Whether a bit of `[first, last)` is set.
@@ -2359,6 +2360,11 @@ pub(crate) fn guarded(start: usize, end: usize) -> bool {
 
 /// Whether nothing of `[start, end)` can have been written since an asking
 /// noted it in the journal ([`PUBLISHED`]).
+/// [`published`], for the memo of refreshes (`crate::refmemo`).
+pub(crate) fn published_range(start: usize, end: usize) -> bool {
+    published(start, end)
+}
+
 fn published(start: usize, end: usize) -> bool {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     // (In this order: who puts something in beside a guard sets the one bit,

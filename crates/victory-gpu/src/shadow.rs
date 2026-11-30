@@ -3858,7 +3858,7 @@ impl Shadow {
         }
         crate::refmemo::asked();
         // Read before the answer is found (see `crate::refmemo`).
-        let stamp = self.memo.stamp();
+        let stamp = self.memo.stamp(address, len);
         if crate::refmemo::on() && self.memo.holds(address, len, stamp) {
             crate::refmemo::hit();
             return true;
@@ -3867,6 +3867,11 @@ impl Shadow {
         let same = self.nothing_new_found(address, len);
         crate::refmemo::found(same, started.elapsed().as_nanos() as u64, (len / PAGE) as u64);
         if same && crate::refmemo::on() {
+            // Known from the guards' bits alone: not resting on what was asked
+            // ahead, which changes at every asking.
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            let (from, to) = (address.max(start), (address + len).min(end));
+            let stamp = if from < to && crate::watch::published_range(from, to) { (0, stamp.1, stamp.2) } else { stamp };
             self.memo.keep(address, len, stamp);
         }
         same

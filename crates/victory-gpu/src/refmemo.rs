@@ -37,6 +37,45 @@ pub(crate) fn news() {
     NEWS.fetch_add(1, Ordering::Release);
 }
 
+/// Nezon: news by part of title memory, as the journal's parts are cut
+/// (pieces of 1,024 pages of 64 KiB, every 64th piece in one part): a page
+/// noted written, or a block's bits changed, is news for answers over its
+/// part alone. With one number for all, the journal's notes (every asking)
+/// changed it between any two refreshes and the memo never answered (0 of
+/// 6,500 a frame on the open-world save).
+static PART_NEWS: [AtomicU64; 64] = [const { AtomicU64::new(1) }; 64];
+
+fn part_of(page: usize) -> usize {
+    (page >> 10) % 64
+}
+
+/// News for the part holding 64 KiB page `page`.
+pub(crate) fn news_page(page: usize) {
+    PART_NEWS[part_of(page)].fetch_add(1, Ordering::Release);
+}
+
+/// The news of the parts holding `[at, at + len)`, summed (their numbers only
+/// grow, so a change of any changes the sum).
+fn part_news(at: usize, len: usize) -> u64 {
+    const PAGE: usize = 64 << 10;
+    let (first, last) = (at / PAGE, (at + len.max(1)).div_ceil(PAGE));
+    let (a, b) = (first >> 10, (last - 1) >> 10);
+    if b - a + 1 >= 64 {
+        return PART_NEWS.iter().map(|n| n.load(Ordering::Acquire)).sum();
+    }
+    let mut mask = 0u64;
+    for piece in a..=b {
+        mask |= 1 << (piece % 64);
+    }
+    let mut sum = 0u64;
+    while mask != 0 {
+        let part = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        sum = sum.wrapping_add(PART_NEWS[part].load(Ordering::Acquire));
+    }
+    sum
+}
+
 /// Answers asked, answered from the memo, found "nothing new" the long way,
 /// nanoseconds in the long way, pages walked the long way.
 static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -74,7 +113,7 @@ pub(crate) fn line(frames: f64) -> String {
 /// [`NEWS`] and the copy's number as they were before it was found.
 #[derive(Default)]
 pub(crate) struct Memo {
-    slots: std::sync::Mutex<[(usize, usize, u64, u64); 4]>,
+    slots: std::sync::Mutex<[(usize, usize, u64, u64, u64); 4]>,
     next: std::sync::atomic::AtomicUsize,
     version: AtomicU64,
 }
@@ -85,30 +124,33 @@ impl Memo {
         self.version.fetch_add(1, Ordering::Release);
     }
 
-    /// The numbers to keep with an answer: read before it is found.
-    pub(crate) fn stamp(&self) -> (u64, u64) {
-        (NEWS.load(Ordering::Acquire), self.version.load(Ordering::Acquire))
+    /// The numbers to keep with an answer over `[at, at + len)`: read before
+    /// it is found.
+    pub(crate) fn stamp(&self, at: usize, len: usize) -> (u64, u64, u64) {
+        (NEWS.load(Ordering::Acquire), part_news(at, len), self.version.load(Ordering::Acquire))
     }
 
     /// Whether `[from, to)` was found to hold nothing new, and nothing has
     /// changed since.
-    pub(crate) fn holds(&self, from: usize, to: usize, stamp: (u64, u64)) -> bool {
+    pub(crate) fn holds(&self, from: usize, to: usize, stamp: (u64, u64, u64)) -> bool {
         let Ok(slots) = self.slots.try_lock() else {
             return false;
         };
-        slots.iter().any(|&(a, b, n, v)| a == from && b == to && (n, v) == stamp)
+        // An answer from the guards' bits alone (kept with 0) rests on nothing
+        // the journal's asking ahead holds: its parts' news says it all.
+        slots.iter().any(|&(a, b, n, p, v)| a == from && b == to && (n == 0 || n == stamp.0) && (p, v) == (stamp.1, stamp.2))
     }
 
     /// `[from, to)` holds nothing new, as of `stamp`.
-    pub(crate) fn keep(&self, from: usize, to: usize, stamp: (u64, u64)) {
+    pub(crate) fn keep(&self, from: usize, to: usize, stamp: (u64, u64, u64)) {
         let Ok(mut slots) = self.slots.try_lock() else {
             return;
         };
         if let Some(slot) = slots.iter_mut().find(|s| s.0 == from && s.1 == to) {
-            *slot = (from, to, stamp.0, stamp.1);
+            *slot = (from, to, stamp.0, stamp.1, stamp.2);
             return;
         }
         let at = self.next.fetch_add(1, Ordering::Relaxed) % 4;
-        slots[at] = (from, to, stamp.0, stamp.1);
+        slots[at] = (from, to, stamp.0, stamp.1, stamp.2);
     }
 }
