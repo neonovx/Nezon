@@ -255,12 +255,15 @@ fn main() -> Result<()> {
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
         Command::Preload { paths, jobs, all } => {
+            if std::env::var_os("VICTORY_PRELOAD_WINDOW").is_some() {
+                write_to_own_console();
+            }
             let began = std::time::Instant::now();
             println!();
             println!("Preloading shaders: every shader of the title is translated into the cache, then the");
             println!("pipelines earlier runs {} are made, so that the game does not stop", if all { "created" } else { "drew with" });
             println!("to make them while you play. What is done is kept: closed now, the next preload goes on");
-            println!("from there; with nothing new it takes seconds.");
+            println!("from there. The first time takes a minute or two; with nothing new, about half a minute.");
             println!();
             println!("Step 1 of 2: translating shaders");
             translate::precompile(paths, jobs)?;
@@ -304,7 +307,23 @@ fn preload_first(exe: &std::path::Path) {
         .ok()
         .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
         .unwrap_or_else(|| exe.parent().map(std::path::Path::to_path_buf).unwrap_or_default());
-    let console = std::fs::OpenOptions::new().write(true).open("CONOUT$").ok();
+    // The console window this run has, if one shows: started without a window
+    // (CREATE_NO_WINDOW, as the launcher starts its runs) a process still has a
+    // console, but nobody sees it.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleWindow() -> *mut std::ffi::c_void;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsWindowVisible(window: *mut std::ffi::c_void) -> i32;
+    }
+    // SAFETY: plain queries.
+    let shown = unsafe {
+        let window = GetConsoleWindow();
+        !window.is_null() && IsWindowVisible(window) != 0
+    };
+    let console = shown.then(|| std::fs::OpenOptions::new().write(true).open("CONOUT$").ok()).flatten();
     let say = |line: &str| {
         println!("{line}");
         if let Some(mut c) = console.as_ref().and_then(|c| c.try_clone().ok()) {
@@ -322,9 +341,18 @@ fn preload_first(exe: &std::path::Path) {
         }
     };
     command.arg("preload").arg(&folder).env_remove("VICTORY_PRELOAD").stdin(std::process::Stdio::null());
-    if let Some(c) = console.as_ref() {
-        if let (Ok(out), Ok(err)) = (c.try_clone(), c.try_clone()) {
-            command.stdout(out).stderr(err);
+    match console.as_ref() {
+        Some(c) => {
+            if let (Ok(out), Ok(err)) = (c.try_clone(), c.try_clone()) {
+                command.stdout(out).stderr(err);
+            }
+        }
+        // No console at all (the launcher starts its runs without a window):
+        // the preload gets a window of its own, which it writes to.
+        None => {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x10;
+            command.creation_flags(CREATE_NEW_CONSOLE).env("VICTORY_PRELOAD_WINDOW", "1");
         }
     }
     let done = command.status();
@@ -334,6 +362,32 @@ fn preload_first(exe: &std::path::Path) {
         Ok(s) => say(&format!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game.")),
         Err(e) => say(&format!("The preload did not start ({e}). Starting the game.")),
     }
+}
+
+/// The preload [`preload_first`] started in a window of its own: its output
+/// and error output go to that window (a child is handed its parent's
+/// handles, here the run's log), and the window says what it is.
+#[cfg(windows)]
+fn write_to_own_console() {
+    use std::os::windows::io::IntoRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
+        fn SetConsoleTitleW(title: *const u16) -> i32;
+    }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    if let Ok(out) = std::fs::OpenOptions::new().read(true).write(true).open("CONOUT$") {
+        let handle = out.into_raw_handle();
+        // SAFETY: a console handle of ours, kept open for the process's life.
+        unsafe {
+            SetStdHandle(STD_OUTPUT_HANDLE, handle);
+            SetStdHandle(STD_ERROR_HANDLE, handle);
+        }
+    }
+    let title: Vec<u16> = "Nezon: preloading shaders before the game starts".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a NUL-terminated title.
+    unsafe { SetConsoleTitleW(title.as_ptr()) };
 }
 
 fn show_config() -> Result<()> {
