@@ -1054,7 +1054,14 @@ impl Shader {
             inputs: &self.inputs,
             outputs: &self.outputs,
             prims: &self.prims,
-            mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
+            // The group-shared bytes the module declares: the LDS array with
+            // its spare dword (`lds`), none if nothing made it. Counting
+            // `lds_dwords` alone, PSV0 said 4 bytes fewer than the module and
+            // the validator refused the PN-triangle mesh programs.
+            mesh: self.mesh.map(|m| {
+                let declared = if self.lds.is_some() { self.lds_dwords + u32::from(self.lds_spare()) } else { 0 };
+                (m, declared * 4)
+            }),
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.threads.unwrap_or_default(),
