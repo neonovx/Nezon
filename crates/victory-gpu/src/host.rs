@@ -1358,6 +1358,9 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// The mirrors of the title's ray-tracing structures the list left to
+    /// its submission (`crate::rays`).
+    rays: Mutex<crate::rays::AtSubmission>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
@@ -4547,6 +4550,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                rays: Mutex::default(),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -6914,6 +6918,7 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.rays() = Default::default();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7491,6 +7496,12 @@ impl HostList {
             deferred.kept.push(root.clone().into());
         }
         self.used_pipeline(name);
+    }
+
+    /// What the list leaves to its submission of the mirrors of ray-tracing
+    /// structures (`crate::rays`).
+    pub(crate) fn rays(&self) -> std::sync::MutexGuard<'_, crate::rays::AtSubmission> {
+        self.rays.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {

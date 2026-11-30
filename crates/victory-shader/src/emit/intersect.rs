@@ -23,9 +23,14 @@
 //! ```
 //!
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
-//! box node, 16 for a 16-bit one, 10 for a triangle.
+//! box node, 16 for a 16-bit one, 10 for a triangle. In compute programs
+//! (`Lower::serving`) a node in title memory is read instead before the
+//! kind's branch, all 64 bytes of it by four loads of 16 bytes, for the lanes
+//! of a wave copy by copy (`Lower::served`), and the second half of a 32-bit
+//! box node likewise in its branch: what the kinds read are the same dwords
+//! of the same views, a triangle's vertices picked among them by value.
 
-use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
+use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred, walk};
 use crate::bvh;
 use crate::resource::BvhNodes;
 
@@ -49,14 +54,28 @@ enum NodeAt {
     /// the node's address, for the second half of a 128-byte node, and
     /// whether there is a copy.
     Memory { handle: V, byte: V, low: V, high: V, mapped: V },
+    /// In title memory, read already: the 64 bytes (16 dwords; 12 of a
+    /// 128-byte node's second half) as [`Lower::served`] read them, copy by
+    /// copy; the node's address and whether there is a copy, as for `Memory`.
+    Words { words: [V; 16], low: V, high: V, mapped: V },
+}
+
+impl NodeAt {
+    /// Whether the node's copy is there (title memory only).
+    fn mapped(self) -> Option<V> {
+        match self {
+            NodeAt::Buffer { .. } => None,
+            NodeAt::Memory { mapped, .. } | NodeAt::Words { mapped, .. } => Some(mapped),
+        }
+    }
 }
 
 /// The ray operands, as floats.
-struct Ray {
-    extent: V,
-    origin: [V; 3],
-    direction: [V; 3],
-    inverse: [V; 3],
+pub(super) struct Ray {
+    pub(super) extent: V,
+    pub(super) origin: [V; 3],
+    pub(super) direction: [V; 3],
+    pub(super) inverse: [V; 3],
 }
 
 impl<'a> Lower<'a> {
@@ -135,6 +154,10 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        // With `serve`, the node's 64 bytes are read up front for the lanes
+        // that run, copy by copy (`Lower::served`): the heap slot of each
+        // lane's copy and the node's byte in it.
+        let mut serve = None;
         let at = match nodes {
             BvhNodes::Resource => {
                 let src = self
@@ -143,10 +166,19 @@ impl<'a> Lower<'a> {
                     .copied()
                     .ok_or("an untracked ray-tracing structure")?;
                 let handle = self.handle(site, src, false, (11, 0))?;
-                // (pointer >> 3) << 6 from the buffer's start.
-                let (kind_bits, k3) = (self.s.m.i32(!7), self.s.m.i32(3));
-                let byte = self.s.m.bin(c, Bin::And, pointer, kind_bits);
-                let byte = self.s.m.bin(c, Bin::Shl, byte, k3);
+                // (pointer >> 3) << 6 from the buffer's start. (With `serve`
+                // in that form, which is `(pointer & !7) << 3` bit for bit:
+                // dxil-spirv sees a multiple of 64 in it and reads the node by
+                // vectors of 16 bytes.)
+                let byte = if self.serving() {
+                    let (k3, k6) = (self.s.m.i32(3), self.s.m.i32(6));
+                    let index = self.s.m.bin(c, Bin::LShr, pointer, k3);
+                    self.s.m.bin(c, Bin::Shl, index, k6)
+                } else {
+                    let (kind_bits, k3) = (self.s.m.i32(!7), self.s.m.i32(3));
+                    let byte = self.s.m.bin(c, Bin::And, pointer, kind_bits);
+                    self.s.m.bin(c, Bin::Shl, byte, k3)
+                };
                 NodeAt::Buffer { handle, byte }
             }
             BvhNodes::Memory { .. } => {
@@ -164,18 +196,63 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, guard);
-                NodeAt::Memory {
-                    handle,
-                    byte,
-                    low,
-                    high,
-                    mapped,
+                let (slot, byte, mapped) = self.bvh_memory(low, high, guard);
+                if self.serving() {
+                    serve = Some((slot, byte));
+                    let zero = self.s.m.i32(0);
+                    NodeAt::Words {
+                        words: [zero; 16],
+                        low,
+                        high,
+                        mapped,
+                    }
+                } else {
+                    let handle = self.bvh_handle(slot, true);
+                    NodeAt::Memory {
+                        handle,
+                        byte,
+                        low,
+                        high,
+                        mapped,
+                    }
                 }
             }
         };
         let zero = self.s.m.i32(0);
         let gate = self.begin_guarded(guard);
+        // What the host's ray-tracing hardware does of a walk in title
+        // memory ([`walk`]). Only of the loop that tests every node by its
+        // 64-bit pointer (the console kit's short-stack traverse): the
+        // other loop the title has (the kit's hybrid one, with the 32-bit
+        // form) walks the top level for all lanes of a wave at once, reads
+        // the box nodes' children itself and takes the test's answer only
+        // as a vote among them; it is left as it stands.
+        let walked = match at {
+            NodeAt::Memory { low, high, .. } | NodeAt::Words { low, high, .. } => {
+                (wide && self.walk_mode() != 0).then_some((low, high))
+            }
+            NodeAt::Buffer { .. } => None,
+        };
+        let mode = if walked.is_some() { self.walk_mode() } else { 0 };
+        // All 64 bytes whatever the node's kind: one round of the loop
+        // for every lane, four loads of 16 bytes in it, where a lane
+        // reading only what its kind needs is a round per kind (and the
+        // triangle's vertices, at bytes its id dword names, a round of
+        // their own after it). Each dword is the one the kind's own
+        // load would read: the same view, the same byte.
+        let read = |l: &mut Self, at: NodeAt| match (at, serve) {
+            (NodeAt::Words { low, high, mapped, .. }, Some((slot, byte))) => NodeAt::Words {
+                words: l.bvh_served(slot, byte, 16),
+                low,
+                high,
+                mapped,
+            },
+            (at, _) => at,
+        };
+        // A hardware walk answers most box tests without the node: it is
+        // read where a test proper runs, in the kind's branch.
+        let late = mode & walk::HARDWARE != 0;
+        let at = if late { at } else { read(self, at) };
         let head = self.cur;
         let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
         let kind = self.s.m.bin(head, Bin::And, pointer, k7);
@@ -187,15 +264,49 @@ impl<'a> Lower<'a> {
         self.s
             .m
             .terminate(head, Term::CondBr(is_box, box_block, leaf_block));
+        if let (Some((low, high)), true) = (walked, mode & walk::VERIFY != 0) {
+            self.cur = leaf_block;
+            self.walk_notes_instance(kind, low, high);
+        }
         self.s
             .m
             .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
         self.cur = box_block;
-        let boxes = self.bvh_boxes(at, kind, &ray, sort);
+        let boxes = match walked {
+            Some((low, high)) if late => {
+                // The answer of the host's hardware, or the test proper.
+                let (answered, answer) = self.walk_boxes(pointer, low, high, &ray);
+                let from = self.cur;
+                let (proper, both) = (self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(from, Term::CondBr(answered, both, proper));
+                self.cur = proper;
+                let at = read(self, at);
+                let tested = self.bvh_boxes(at, kind, &ray, sort);
+                let proper_end = self.cur;
+                self.s.m.terminate(proper_end, Term::Br(both));
+                self.cur = both;
+                let i32t = self.s.t.i32;
+                std::array::from_fn(|k| {
+                    let phi = self.s.m.phi(both, i32t);
+                    self.s.m.set_phi(phi, vec![(answer[k], from), (tested[k], proper_end)]);
+                    phi
+                })
+            }
+            _ => {
+                if let (Some((low, high)), true) = (walked, mode & walk::VERIFY != 0) {
+                    self.walk_notes_root(pointer, low, high, &ray);
+                }
+                self.bvh_boxes(at, kind, &ray, sort)
+            }
+        };
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
+        let at = if late { read(self, at) } else { at };
         let triangle = self.bvh_triangle(at, kind, &ray);
+        if let (Some((low, high)), true) = (walked, mode & walk::VERIFY != 0) {
+            self.walk_checks(&triangle, pointer, low, high, &ray);
+        }
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;
@@ -223,10 +334,11 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Title memory at `low`/`high` for a node's bytes: the raw view of the
-    /// host copy holding the address and the byte in that view
-    /// ([`Lower::memory`]: a page the host has no copy of reads zeros and
-    /// is left for the host to fetch, for lanes that run).
+    /// Title memory at `low`/`high` for a node's bytes: the view-heap slot
+    /// of the host copy holding the address, the byte in that view and
+    /// whether there is a copy ([`Lower::memory_look`]: a page the host has
+    /// no copy of reads zeros and is left for the host to fetch, for lanes
+    /// that run).
     fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V) {
         #[cfg(test)]
         if let Some((slot, base)) = TEST_MEMORY.get() {
@@ -235,7 +347,6 @@ impl<'a> Lower<'a> {
             // which is zeros.
             let c = self.cur;
             let slot = self.s.m.i32(slot);
-            let handle = self.s.heap_handle(c, slot, false, false, (11, 0));
             let (base_low, base_high) =
                 (self.s.m.i32(base as u32), self.s.m.i32((base >> 32) as u32));
             let at = self.s.m.bin(c, Bin::Sub, low, base_low);
@@ -244,11 +355,35 @@ impl<'a> Lower<'a> {
             let inside = self.s.m.bin(c, Bin::And, in_low, in_high);
             let outside = self.s.m.i32(0xffff_ff00);
             let at = self.s.m.select(c, inside, at, outside);
-            return (handle, at, inside);
+            return (slot, at, inside);
         }
-        let (handle, byte) = self.memory(low, high, guard, false);
-        let mapped = self.page_there.expect("memory says");
-        (handle, byte, mapped)
+        let (slot, byte) = self.memory_look(low, high, guard, false);
+        let mapped = self.page_there.expect("memory_look says");
+        (slot, byte, mapped)
+    }
+
+    /// The raw view at heap slot `slot` of [`Lower::bvh_memory`]'s;
+    /// `nonuniform` when lanes may name different slots.
+    fn bvh_handle(&mut self, slot: V, nonuniform: bool) -> V {
+        #[cfg(test)]
+        if TEST_MEMORY.get().is_some() {
+            // (The tests' stand-in: a buffer SRV, the same for every lane.)
+            return self.s.heap_handle(self.cur, slot, false, false, (11, 0));
+        }
+        self.copy_handle(slot, nonuniform)
+    }
+
+    /// `count` dwords of a node from byte `byte` of the copy at heap slot
+    /// `slot` (each lane its own), read copy by copy ([`Lower::served`]), and
+    /// zeros after them up to 16. Goes on in another block.
+    fn bvh_served(&mut self, slot: V, byte: V, count: u32) -> [V; 16] {
+        let words = self.served(slot, None, &[], |l, first| {
+            let handle = l.bvh_handle(first, false);
+            // By vectors of 16 bytes where the copy has the node on 16.
+            l.aligned_words(handle, byte, count)
+        });
+        let zero = self.s.m.i32(0);
+        std::array::from_fn(|k| words.get(k).copied().unwrap_or(zero))
     }
 
     /// The second 64 bytes of a 128-byte node: in a page, and in a copy, of
@@ -263,10 +398,23 @@ impl<'a> Lower<'a> {
             NodeAt::Memory { low, high, .. } => {
                 let (low, high) = self.address_plus(low, high, 64);
                 // Every lane in this block runs the instruction.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, None);
+                let (slot, byte, mapped) = self.bvh_memory(low, high, None);
+                let handle = self.bvh_handle(slot, true);
                 NodeAt::Memory {
                     handle,
                     byte,
+                    low,
+                    high,
+                    mapped,
+                }
+            }
+            NodeAt::Words { low, high, .. } => {
+                let (low, high) = self.address_plus(low, high, 64);
+                // Every lane in this block runs the instruction. The 12
+                // dwords the box node has there, copy by copy.
+                let (slot, byte, mapped) = self.bvh_memory(low, high, None);
+                NodeAt::Words {
+                    words: self.bvh_served(slot, byte, 12),
                     low,
                     high,
                     mapped,
@@ -276,12 +424,45 @@ impl<'a> Lower<'a> {
     }
 
     /// `count` dwords of 64 bytes of a node from their byte `base` + `offset`
-    /// (`base` computed, `offset` fixed), read four at a time.
+    /// (`base` computed, `offset` fixed): read four at a time, or with the
+    /// node's dwords read already ([`NodeAt::Words`], no `base`) those.
     fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
-        let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let (handle, start_byte) = match at {
             NodeAt::Buffer { handle, byte } | NodeAt::Memory { handle, byte, .. } => (handle, byte),
+            NodeAt::Words { words, .. } => {
+                debug_assert!(base.is_none());
+                return words[(offset / 4) as usize..][..count as usize].to_vec();
+            }
         };
+        self.bvh_load(handle, start_byte, base, offset, count)
+    }
+
+    /// The three coordinates of the node's vertex `vertex` (0 to 4, computed):
+    /// the dwords at byte `12 * vertex`. Of dwords read already, picked by
+    /// value (each of the five vertices compared): the same dwords.
+    fn bvh_vertex(&mut self, at: NodeAt, vertex: V) -> Vec<V> {
+        let NodeAt::Words { words, .. } = at else {
+            let k12 = self.s.m.i32(12);
+            let byte = self.s.m.bin(self.cur, Bin::Mul, vertex, k12);
+            return self.bvh_node_words(at, Some(byte), 0, 3);
+        };
+        let c = self.cur;
+        // Vertex 4 unless it is one of the others.
+        let mut out = [words[12], words[13], words[14]];
+        for v in (0..4).rev() {
+            let k = self.s.m.i32(v as u32);
+            let is = self.s.m.cmp(c, pred::EQ, vertex, k);
+            for (a, w) in out.iter_mut().enumerate() {
+                *w = self.s.m.select(c, is, words[3 * v + a], *w);
+            }
+        }
+        out.to_vec()
+    }
+
+    /// `count` dwords of the raw view `handle` from its byte `start_byte` +
+    /// `base` + `offset`, read four at a time.
+    fn bvh_load(&mut self, handle: V, start_byte: V, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
+        let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let mut out = Vec::with_capacity(count as usize);
         for start in (0..count).step_by(4) {
             let n = (count - start).min(4);
@@ -378,8 +559,8 @@ impl<'a> Lower<'a> {
         // A page that is not there reads zeros, which are a child and a box:
         // no child of it is hit. (The last two boxes of a 128-byte node are in
         // its second half.)
-        let there = match (at, second) {
-            (NodeAt::Memory { mapped: first, .. }, NodeAt::Memory { mapped: last, .. }) => {
+        let there = match (at.mapped(), second.mapped()) {
+            (Some(first), Some(last)) => {
                 let i1t = self.s.m.type_of(first);
                 let mapped = self.s.m.phi(join, i1t);
                 self.s
@@ -435,10 +616,19 @@ impl<'a> Lower<'a> {
             let through = self.s.m.cmp(c, pred::OGE, leave, from);
             let before = self.s.m.cmp(c, pred::OLT, enter, ray.extent);
             let off = self.is_nan_f32(bx[0]);
-            let on = self.s.m.bool(true);
-            let on = self.s.m.bin(c, Bin::Xor, off, on);
+            let on_const = self.s.m.bool(true);
+            let on = self.s.m.bin(c, Bin::Xor, off, on_const);
             let hit = self.s.m.bin(c, Bin::And, through, before);
-            let hit = self.s.m.bin(c, Bin::And, hit, on);
+            let mut hit = self.s.m.bin(c, Bin::And, hit, on);
+            // A box whose minimum is above its maximum on an axis is
+            // entered by no ray where that is asked for
+            // ([`bvh::upside_down_misses`]; ordered: a NaN is neither).
+            let axes = if bvh::upside_down_misses() { 3 } else { 0 };
+            for a in 0..axes {
+                let inverted = self.s.m.cmp(c, pred::OGT, bx[a], bx[3 + a]);
+                let upright = self.s.m.bin(c, Bin::Xor, inverted, on_const);
+                hit = self.s.m.bin(c, Bin::And, hit, upright);
+            }
             let child = self.s.m.cmp(c, pred::NE, children[n], none);
             let hit = self.s.m.bin(c, Bin::And, hit, child);
             let hit = match there {
@@ -470,7 +660,7 @@ impl<'a> Lower<'a> {
         // The triangle's byte of the dword at byte 60: which of its
         // vertices barycentric I and J weigh.
         let id = self.bvh_node_words(at, None, 60, 1)[0];
-        let (k2, k3, k12, k15) = (k(self, 2), k(self, 3), k(self, 12), k(self, 15));
+        let (k2, k3, k15) = (k(self, 2), k(self, 3), k(self, 15));
         let shift = self.s.m.bin(c, Bin::Shl, kind, k3);
         let id = self.s.m.bin(c, Bin::LShr, id, shift);
         let i = self.s.m.bin(c, Bin::And, id, k3);
@@ -495,8 +685,7 @@ impl<'a> Lower<'a> {
             let nibble = self.s.m.bin(c, Bin::Shl, n, k2);
             let vertex = self.s.m.bin(c, Bin::LShr, map, nibble);
             let vertex = self.s.m.bin(c, Bin::And, vertex, k15);
-            let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
-            let words = self.bvh_node_words(at, Some(byte), 0, 3);
+            let words = self.bvh_vertex(at, vertex);
             // Relative to the ray's origin.
             let r: Vec<V> = (0..3)
                 .map(|a| {

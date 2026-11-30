@@ -456,6 +456,11 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
+    /// The host's ray-tracing structures this host list has made since its
+    /// last dispatch that stores by address, and what the dispatch last
+    /// bound asks them by (`crate::rays`, linux-hwrt fork).
+    rays_mirrored: crate::rays::Mirrored,
+    rays: crate::rays::Ready,
     /// Tables made afresh in this list: (table, slot count, contents) â†’ first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -1411,6 +1416,7 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.rays_mirrored = Default::default();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -1480,6 +1486,9 @@ impl State {
         use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        if kind == victory_shader::emit::USER_RAY_VIEWS {
+            return self.rays.views;
         }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
@@ -1581,6 +1590,36 @@ impl State {
             }
         }
         crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
+    }
+
+    /// Before a dispatch of a program that asks the host's ray-tracing
+    /// structures where the nearest hit is (crate::rays): the structures
+    /// it may walk (the views whose addresses it takes) are mirrored in
+    /// list. Whether a pass of ours was recorded.
+    fn rays_ready(&mut self, list: &HostList, t: &crate::pipeline::Translated) -> bool {
+        let Some(heap) = (match self.heaps[0] {
+            0 => None,
+            h => crate::descriptor::heap(h as This).host(),
+        }) else {
+            return false;
+        };
+        let Some(memory) = self.memory_ready(list, t, true, crate::memory::Use::Reads) else {
+            return false;
+        };
+        let candidates: Vec<u64> = t
+            .host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS))
+            .map(|u| self.view_address(true, u.slot, u.dword))
+            .collect();
+        let asks = t.host.root_srvs.contains(&victory_shader::emit::SLOT_RAY_ROOTS);
+        if candidates.iter().all(|&c| c == 0) && !asks {
+            return false;
+        }
+        let (ready, recorded) = crate::rays::before(list, heap, &memory, &candidates, asks, &mut self.rays_mirrored, &mut list.rays());
+        self.rays = ready;
+        recorded
     }
 
     /// The bound heap holding `handle`.
@@ -1751,6 +1790,22 @@ impl State {
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
         }
+        // A program that asks the host's ray-tracing structures: they are
+        // made ahead of it, with a pass of ours (linux-hwrt fork, crate::rays).
+        if compute && crate::rays::on() {
+            self.rays = Default::default();
+            if let Some(t) = p.stages.first().map(|s| s.translated())
+                && t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY)
+                && t.walks
+                && !t.stores_by_address
+                && !crate::pipeline::is_builder(self.pipeline as This)
+                && (crate::rays::culls() || t.host.root_srvs.contains(&victory_shader::emit::SLOT_RAY_ROOTS))
+                && self.rays_ready(list, t)
+            {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
+        }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
         let tested = if !compute && self.depth_state == DEPTH_READ {
@@ -1783,6 +1838,12 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
+            // A program of the structure builder, or one that stores by
+            // address: the mirrors of the title's structures made before
+            // this list do not hold after it (`crate::rays`).
+            if crate::rays::on() && (t.stores_by_address || crate::pipeline::is_builder(self.pipeline as This)) {
+                list.rays().spoil();
+            }
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
@@ -1819,6 +1880,14 @@ impl State {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
+                // What it stores may be a structure: the host's mirrors of
+                // them are made again for the walks after it.
+                if use_ != crate::memory::Use::Reads {
+                    self.rays_mirrored = Default::default();
+                    if crate::rays::on() {
+                        list.rays().spoil();
+                    }
+                }
                 Some(ready)
             } else {
                 None
@@ -1877,6 +1946,16 @@ impl State {
                                 }
                             }
                         }
+                        continue;
+                    }
+                    if srv && slot == victory_shader::emit::SLOT_RAY_ROOTS {
+                        // Ours: where the walks' roots lie (crate::rays).
+                        if self.rays.roots == 0 {
+                            once!("a program that asks the host's ray-tracing structures, which are not there: the dispatch is dropped");
+                            return false;
+                        }
+                        // SAFETY: an open list; the buffer lives as long as the process.
+                        unsafe { l.SetComputeRootShaderResourceView(param, self.rays.roots) };
                         continue;
                     }
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
@@ -1960,6 +2039,16 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_RAY_COUNTS {
+                    // Ours: the walks' counts (VICTORY_HW_RT_COUNT, crate::rays).
+                    if self.rays.counts == 0 {
+                        once!("a program that counts its walks without the host's ray-tracing structures: the dispatch is dropped");
+                        return false;
+                    }
+                    // SAFETY: an open list; the buffer lives as long as the process.
+                    unsafe { l.SetComputeRootUnorderedAccessView(param, self.rays.counts) };
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_MARKS {
                     // Ours: where shaders mark the pieces they write
                     // (`crate::marks`).

@@ -411,6 +411,19 @@ impl Module {
         Some((bits, *x as u64 & mask(bits)))
     }
 
+    /// Whether `a` and `b` are one value: the same, or casts of one value to
+    /// the same type (each read of a register as a float is a cast of its own).
+    pub(crate) fn same_value(&self, a: V, b: V) -> bool {
+        let source = |v: V| match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x) => (x, Some(self.insts[i as usize].ty)),
+                _ => (v, None),
+            },
+            _ => (v, None),
+        };
+        a == b || source(a) == source(b) && source(a).1.is_some()
+    }
+
     /// The bits of a 32-bit float that is a constant, given as one or as a
     /// cast of an integer constant.
     pub(crate) fn float_k(&self, v: V) -> Option<f32> {
@@ -713,7 +726,9 @@ impl Module {
                     _ => *p,
                 };
                 match base {
-                    V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
+                    V::Global(g) if self.globals[g as usize].init.is_some() && !self.globals[g as usize].variable => {
+                        Effect::Pure
+                    }
                     _ => Effect::Reads,
                 }
             }

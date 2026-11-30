@@ -171,6 +171,9 @@ struct Memory {
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
     faulted: usize,
+    /// The last frame a dispatch that stores by address named each address
+    /// (`built_last`, for `crate::rays`).
+    built: std::collections::BTreeMap<u64, u64>,
     /// Per host view heap (by address): the first slot of its run, and how
     /// many copies have their view there.
     heaps: HashMap<usize, (u32, u32)>,
@@ -250,6 +253,7 @@ impl Memory {
             free: Vec::new(),
             open: Default::default(),
             faulted: 0,
+            built: std::collections::BTreeMap::new(),
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
@@ -875,7 +879,30 @@ pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool
     asked
 }
 
-/// [`fill`] of a page stores by address do not reach.
+/// The frame the structure builder last came to the packed structure at
+/// ddress, if it has and the structure is still there.
+pub(crate) fn packed_last(address: u64) -> Option<u64> {
+    MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.packed.get(&address).map(|p| p.frame)
+}
+
+/// The last frame a dispatch that stores by address (the structure builder's)
+/// named an address in the len bytes from ddress, in its constants or
+/// as a view it writes: what is there may have been built or changed then.
+pub(crate) fn built_last(address: u64, len: u64) -> Option<u64> {
+    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref()?.built.range(address..address.saturating_add(len.max(1))).map(|(_, &frame)| frame).max()
+}
+
+/// Asks for the len bytes of title memory from ddress on the card: the
+/// lists that read title memory by address from now on bring them. (For the
+/// host's own passes that read a whole structure, `crate::rays`.)
+pub(crate) fn want(address: u64, len: u64) {
+    if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.ready(address, len);
+    }
+}
+
+/// [ill] of a page stores by address do not reach.
 fn close(entry: *mut u32, n: usize, offset: u64) {
     fill(entry, n | MEMORY_READ_ONLY as usize, offset);
 }
@@ -977,18 +1004,31 @@ pub(crate) fn ready(
             && c >= 0x1_0000
         {
             let at = u64::from(c) | u64::from(high) << 32;
+            if builds {
+                m.built.insert(at, frame);
+            }
             if named(1, at) {
                 m.ready(at, 1);
             }
         }
         if builds && (0x0100_0000..0x2000_0000).contains(&c) {
             let at = u64::from(c) << 8;
+            m.built.insert(at, frame);
             if named(1, at) {
                 m.ready(at, 1);
             }
         }
     }
     let mut came = [held(m) - before, 0, 0, 0];
+    if builds {
+        for &at in written.iter().filter(|&&a| a >= 1 << 32) {
+            m.built.insert(at, frame);
+        }
+        // (What was named long ago says nothing any more.)
+        if m.built.len() > 200_000 {
+            m.built.retain(|_, &mut last| last + 600 > frame);
+        }
+    }
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
         // (Several structures to a page.)
         let mut packed = false;

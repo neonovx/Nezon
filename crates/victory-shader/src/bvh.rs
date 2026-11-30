@@ -174,6 +174,37 @@ pub fn triangle_vertices(words: &[u32; 28], k: u32) -> [[f32; 3]; 3] {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`upside_down_misses`], for its thread only.
+    pub(crate) static TEST_UPSIDE_DOWN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a box whose minimum is above its maximum on any axis is entered
+/// by no ray (`VICTORY_BVH_UPSIDE_DOWN=miss`), or by the rays that enter the
+/// box with the corners swapped (unset: as this layer always had it).
+///
+/// The console kit's own model of the instruction says no ray enters it
+/// (`XDXRStandaloneTraverseShortStackCPU.hlsli`, `RayBoxTest`), and that is
+/// surely what the console does. But the title's top levels as they are
+/// built *here* give some 500 instances of the opening the box "from the
+/// largest number to the smallest", and those instances hold things: with
+/// the kit's rule the opening loses a quarter of its light and its shaded
+/// sides go black (runs hw-off1 and hw-off3). Why the title's builder gives
+/// them that box here is not known (what it reads of their bottom levels
+/// when it builds, most likely); until it is, entering them stands in for
+/// the boxes they should have. The host's own structures give such an
+/// instance the box of the node its walk begins at (`victory-gpu`,
+/// `rays.rs`), so a hardware walk does not pay for it with every ray.
+pub fn upside_down_misses() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_UPSIDE_DOWN.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_UPSIDE_DOWN").is_some_and(|v| v == "miss"))
+}
+
 /// The box test: child pointers of the boxes the ray enters, `NONE` for
 /// the others; sorted by entry distance when `sort`, in child order
 /// otherwise.
@@ -197,10 +228,14 @@ pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) 
         let enter = near[0].max(near[1]).max(near[2]);
         let leave = far[0].min(far[1]).min(far[2]);
         // A box whose minimum x is NaN is switched off. A child that is not
-        // there may have inverted infinite bounds, which every ray enters at
-        // minus infinity: it would be first of the sorted children and end
-        // the walk before them (DexNom/VIctory bc3cd4b0).
-        if children[n] != NONE && !b[0].is_nan() && leave >= enter.max(0.0) && enter < ray.extent {
+        // there may have inverted infinite bounds, which every ray would
+        // enter at minus infinity: it would be first of the sorted children
+        // and end the walk before them (DexNom/VIctory bc3cd4b0).
+        //
+        // A box whose minimum is above its maximum on an axis: see
+        // [`upside_down_misses`].
+        let inverted = upside_down_misses() && (b[0] > b[3] || b[1] > b[4] || b[2] > b[5]);
+        if children[n] != NONE && !b[0].is_nan() && !inverted && leave >= enter.max(0.0) && enter < ray.extent {
             ids[n] = children[n];
             distances[n] = enter;
         }

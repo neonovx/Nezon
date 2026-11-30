@@ -82,6 +82,7 @@ pub mod shader_cache;
 mod shader_status;
 #[cfg(windows)]
 mod memory;
+mod rays;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]

@@ -476,3 +476,10 @@ mod tests {
         assert_eq!(decode(b"VSH0"), None);
     }
 }
+
+/// Whether a console program has the node test of ray-tracing structures
+/// (`victory_shader::bvh`) in it (linux-hwrt fork, `crate::rays`).
+pub(crate) fn program_walks(program: &victory_shader::NativeProgram) -> bool {
+    victory_shader::gfx10::decode(&program.code)
+        .is_ok_and(|code| code.iter().any(|i| i.name().is_some_and(|n| n.contains("bvh"))))
+}

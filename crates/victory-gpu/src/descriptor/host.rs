@@ -3363,6 +3363,20 @@ impl HostHeap {
         self.keep(index, Some(buffer.clone()));
     }
 
+    /// Makes slot `index` (a dynamic one) the view of a ray-tracing
+    /// structure of the host's in `buffer` (none: a structure that holds
+    /// nothing). (linux-hwrt fork, `crate::rays`.)
+    pub(crate) fn structure_at(&self, index: u32, buffer: Option<&ID3D12Resource>) {
+        let Some(host) = host() else { return };
+        // SAFETY: a live buffer.
+        let desc = crate::rays::view(buffer.map_or(0, |b| unsafe { b.GetGPUVirtualAddress() }));
+        // SAFETY: a description without a resource, and a slot of ours.
+        unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
+        self.put(index);
+        self.clear_twin(index);
+        self.keep(index, buffer.cloned());
+    }
+
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {

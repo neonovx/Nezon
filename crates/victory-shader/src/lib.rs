@@ -18,6 +18,17 @@ pub mod resource;
 pub mod spill;
 pub mod structure;
 
+/// The version of what the translator makes, part of the key of every
+/// cached translation (`victory-gpu`'s `shader_cache`) beside the hash of
+/// the translator's sources: **bump it with any change that changes the
+/// translation of a shader** (its DXIL or what the host binds for it) from
+/// outside this crate's sources, which the hash does not see (a changed
+/// setting the translator is told by `victory-gpu`, a changed default of
+/// a switch read there). Vice-Tay keys by this number alone and stood at
+/// 15 when its fixes were ported; ours starts above it so that no entry
+/// of either lineage is ever served for the other's.
+pub const TRANSLATOR_VERSION: u32 = 100;
+
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{

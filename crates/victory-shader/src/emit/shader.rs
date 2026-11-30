@@ -108,6 +108,28 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
+/// The host's own ray-tracing structures under the title's walks
+/// (walk.rs, from the linux-hwrt fork): the host keeps, for a top-level
+/// structure of the title's, a structure of its own, and a program that walks
+/// the title's asks it.
+///
+/// RootType::Other code of a user-data dword the host computes: the view
+/// heap slot of the host's structure for the first of [RAY_ROOTS] top-level
+/// structures (the others follow it), 0 while it has none for one of the
+/// structures the dispatch may walk (no query then).
+pub const USER_RAY_VIEWS: u32 = 0x108;
+/// The root SRV 	<SLOT_RAY_ROOTS> in [ROOT_CBV_SPACE] of a program that
+/// asks: for each of [RAY_ROOTS] top-level structures what the walk needs
+/// of it (walk.rs, ROOT_DWORDS), first the title address of its root
+/// node in 64-byte units (0: none). (250 in the fork; 250 is SLOT_MARKS here.)
+pub const SLOT_RAY_ROOTS: u8 = 248;
+/// Top-level structures a dispatch can ask of.
+pub const RAY_ROOTS: u32 = 4;
+/// The root UAV u<SLOT_RAY_COUNTS> in [ROOT_CBV_SPACE] of a program
+/// translated to count or check what its walks do (walk.rs): counts, and
+/// records after them.
+pub const SLOT_RAY_COUNTS: u8 = 249;
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
@@ -124,6 +146,7 @@ pub(crate) mod flags {
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
+    pub const RAY_QUERIES: u64 = 1 << 25;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
 }
@@ -1027,6 +1050,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::RAY_QUERIES != 0 {
+            features |= 0x10_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

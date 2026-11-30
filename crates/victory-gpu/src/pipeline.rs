@@ -136,6 +136,9 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    /// Whether it has the ray-tracing node test (`victory_shader::bvh`,
+    /// `crate::shader_cache::program_walks`): a program that walks them.
+    pub(crate) walks: bool,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
@@ -273,6 +276,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let walks = crate::rays::on() && programs.iter().any(crate::shader_cache::program_walks);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -291,6 +295,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
+        walks,
         picks: Default::default(),
     })
 }

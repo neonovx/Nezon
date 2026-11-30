@@ -25,19 +25,19 @@ use crate::resource::BvhNodes;
 use crate::{ShaderError, io, ir, resource, structure};
 
 /// Threads of one group, each with its own record.
-const THREADS: u32 = 32;
+pub(super) const THREADS: u32 = 32;
 /// Bytes of a thread's record: the node pointer (two dwords), the ray's
 /// extent, origin, direction and inverse direction, and whether the
 /// thread runs the instruction.
-const RECORD: u32 = 64;
+pub(super) const RECORD: u32 = 64;
 /// Where the nodes start in the buffer.
 const NODES: u32 = THREADS * RECORD;
 /// What the result registers hold before the instruction.
-const BEFORE: [u32; 4] = [1, 2, 3, 4];
+pub(super) const BEFORE: [u32; 4] = [1, 2, 3, 4];
 
 /// How the program names the nodes' memory.
 #[derive(Clone, Copy, PartialEq)]
-enum Descriptor {
+pub(super) enum Descriptor {
     /// The buffer's descriptor from the table.
     Table,
     /// Numbers, as the title builds it: dwords 0 and 1 (the base address
@@ -48,12 +48,12 @@ enum Descriptor {
 
 /// The descriptor the title builds for the 64-bit form: the whole address
 /// space, sorted boxes, barycentrics returned.
-const WHOLE: Descriptor = Descriptor::Numbers(0, bvh::BOX_SORT);
+pub(super) const WHOLE: Descriptor = Descriptor::Numbers(0, bvh::BOX_SORT);
 
 /// The program: per thread, the record's twelve operand dwords in v1-v12,
 /// the instruction's result in v13-v16 (under a lane mask of the threads
 /// whose record says so), stored to the UAV at 16 bytes a thread.
-fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
+pub(super) fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
     let mut w = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202,
@@ -115,7 +115,7 @@ fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
     w
 }
 
-fn native(words: &[u32]) -> NativeProgram {
+pub(super) fn native(words: &[u32]) -> NativeProgram {
     let table = |kind, at| UsedResource {
         kind,
         root: RootType::Table,
@@ -206,13 +206,13 @@ pub(super) fn build_compute_shader(
 
 /// One thread's test: a node (by its index in the node list), the kind its
 /// pointer carries, and the ray; `None` leaves the thread masked out.
-type Case = Option<(usize, u32, Ray)>;
+pub(super) type Case = Option<(usize, u32, Ray)>;
 
 /// The scene: node dwords (a 32-bit box node takes 32, the others 16) and
 /// where each node starts, in dwords from the first node.
-struct Scene {
-    words: Vec<u32>,
-    starts: Vec<usize>,
+pub(super) struct Scene {
+    pub(super) words: Vec<u32>,
+    pub(super) starts: Vec<usize>,
 }
 
 impl Scene {
@@ -243,7 +243,7 @@ impl Scene {
     }
 
     /// What the instruction reads of node `n`.
-    fn node(&self, n: usize) -> [u32; 28] {
+    pub(super) fn node(&self, n: usize) -> [u32; 28] {
         std::array::from_fn(|k| self.words.get(self.starts[n] + k).copied().unwrap_or(0))
     }
 }
@@ -275,7 +275,7 @@ impl Numbers {
 }
 
 /// The scene and batches of cases over it.
-fn scene() -> (Scene, Vec<Vec<Case>>) {
+pub(super) fn scene() -> (Scene, Vec<Vec<Case>>) {
     let mut s = Scene::new();
     let mut g = Numbers(0x5eed);
     const UNIT: [f32; 6] = [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
@@ -700,5 +700,419 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
             assert_eq!(what, "a ray-tracing structure that returns triangle ids");
         }
         other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+/// A buffer view picked from the table at an index the program computes,
+/// whose dwords 0 and 1 the program reads as numbers (the tracer takes its
+/// structure's address so, by an index from a constant buffer): they are
+/// the view's title address from the host's table by view heap slot, after
+/// the strides in the same root view.
+#[test]
+fn a_picked_views_address_comes_from_the_hosts_table() {
+    use super::{SLOT_STRIDES, SLOT_STRIDES_BYTES, VIEW_ADDRESSES};
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x8F06_8500, // s_lshl_b32 s6, s0, 5
+        0xF408_0202,
+        0x0C00_0000, // s_load_dwordx4 s[8:11], s[4:5], s6
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E02_0208, // v_mov_b32 v1, s8
+        0x7E04_0209, // v_mov_b32 v2, s9
+        0x342A_0083, // v_lshlrev_b32 v21, 3, v0
+        0xE074_1000,
+        0x8003_0115, // buffer_store_dwordx2 v[1:2], v21, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let (shader, _) = build_compute_shader(&native(&words)).expect("the program lowers");
+    assert!(shader.root_srvs.contains(&SLOT_STRIDES), "{:?}", shader.root_srvs);
+    assert!(
+        !shader.user_data.iter().any(|u| u.root == RootType::Other(super::USER_VIEW_ADDRESS)),
+        "no host word for a fixed place"
+    );
+    let mut table = vec![0u32; SLOT_STRIDES_BYTES as usize / 4];
+    let at = VIEW_ADDRESSES as usize / 4;
+    // Slot 2, the one picked; slot 0 as a decoy.
+    table[at..at + 2].copy_from_slice(&[0xdead_0000, 0xdd]);
+    table[at + 4..at + 6].copy_from_slice(&[0x1234_5600, 0x42]);
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let decoy = [7u32; 4];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    // s0: the picked view's place in the table (slot 2).
+                    roots: vec![
+                        (0, Root::Constants(vec![2, 0, 0, 0, 0])),
+                        (1, Root::View { srv: true, data: table.clone() }),
+                    ],
+                    views: &[
+                        View::Buffer { data: &decoy, stride: Stride::Raw },
+                        View::RawUav(8 * THREADS),
+                        View::Buffer { data: &decoy, stride: Stride::Raw },
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        for t in 0..THREADS as usize {
+            assert_eq!(out[0][2 * t..2 * t + 2], [0x1234_5600, 0x42], "{label} thread {t}");
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}
+
+/// A register that holds a lane mask on one path and a number on the other
+/// (the ray tracer's SGPRs reused between saved masks and constant-buffer
+/// fields), joined where the wave takes one edge, then cut with mask
+/// operations and read as a number: the mask operations compute on the
+/// numbers (`sop`), and the read is the console's register.
+#[test]
+fn mask_operations_on_a_joined_number_give_the_number() {
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0x7D88_0098, // v_cmp_gt_u32 vcc_lo, 24, v0
+        0x8706_7E6A, // s_and_b32 s6, vcc_lo, exec_lo (lanes 0-23)
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF85_0001, // s_cbranch_scc1 +1
+        0x8106_8101, // s_add_i32 s6, s1, 1 (a number)
+        0x8707_FF06,
+        0x00FF_00FF, // s_and_b32 s7, s6, 0x00ff00ff
+        0x8808_0207, // s_or_b32 s8, s7, s2
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E02_0208, // v_mov_b32 v1, s8
+        0x342A_0082, // v_lshlrev_b32 v21, 2, v0
+        0xE070_1000,
+        0x8003_0115, // buffer_store_dword v1, v21, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    // On the first try refused, as before (programs that translate so do
+    // not change); `translate` tries such a program once more with mask
+    // operations on numbers read as numbers.
+    match build_compute_shader(&native(&words)) {
+        Err(ShaderError::Unsupported { what, .. }) => assert_eq!(what, lower::MASK_ELSEWHERE),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    let (shader, _) = lower::with_mask_ops_on_numbers(|| build_compute_shader(&native(&words)))
+        .expect("the program lowers");
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // The hardware device only: the program declares the console's 32
+    // lanes (its wave operations), which WARP does not take.
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = match host.compute_pipeline(&shader) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("the {label} device does not take this program (waves of 64?): {e}; not run");
+                continue;
+            }
+        };
+        let unused = [0u32; 4];
+        for (constants, want) in [
+            // The mask's path: lanes 0-23 as the number.
+            ([0, 0x1234_5678, 0x0100_0000], 0x01FF_00FF),
+            // The number's path.
+            ([1, 0x1234_5678, 0x0100_0000], 0x0134_0079),
+        ] {
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants([&constants[..], &[0, 0]].concat()))],
+                        views: &[View::Buffer { data: &unused, stride: Stride::Raw }, View::RawUav(4 * THREADS)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            for t in 0..THREADS as usize {
+                assert_eq!(out[0][t], want, "{label} {constants:x?} thread {t}");
+            }
+        }
+        ran += 1;
+    }
+    if ran == 0 {
+        eprintln!("not run on a device; lowered only");
+    }
+}
+
+/// Steps of a thread in [`program_steps`]'s tests.
+const STEPS: u32 = 4;
+
+/// Like [`program`] (the 64-bit form, the descriptor the title makes), but
+/// each thread runs the instruction `n` times one after the other: step
+/// `s` loads its 13 operand dwords from the record at `64 * (thread * n +
+/// s)` and stores its 4 result dwords at `16 * (thread * n + s)`. `n` is a
+/// power of two (the records' addresses are shifts of the thread's number).
+fn program_steps(n: u32) -> Vec<u32> {
+    assert!(n.is_power_of_two() && 64 * n <= 4096, "{n} steps");
+    let shift = n.trailing_zeros();
+    let mut w = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0x3428_0080 | (6 + shift), // v_lshlrev_b32 v20, 6 + shift, v0
+        0x342A_0080 | (4 + shift), // v_lshlrev_b32 v21, 4 + shift, v0
+        0xBE98_0380, // s_mov_b32 s24, 0
+        0xBE99_0B81, // s_brev_b32 s25, 1
+        0xBE9A_03C1, // s_mov_b32 s26, -1
+        0xBE9B_03FF,
+        0x8900_03FF, // s_mov_b32 s27, 0x890003ff
+    ];
+    for s in 0..n {
+        let at = 64 * s;
+        w.extend([
+            0xE038_1000 | at,
+            0x8002_0114, // buffer_load_dwordx4 v[1:4], v20, s[8:11], 0 offen offset:at
+            0xE038_1000 | (at + 16),
+            0x8002_0514, // buffer_load_dwordx4 v[5:8], v20, s[8:11], 0 offen offset:at+16
+            0xE038_1000 | (at + 32),
+            0x8002_0914, // buffer_load_dwordx4 v[9:12], v20, s[8:11], 0 offen offset:at+32
+            0xE030_1000 | (at + 48),
+            0x8002_1114, // buffer_load_dword v17, v20, s[8:11], 0 offen offset:at+48
+        ]);
+        for k in 0..4u32 {
+            // v_mov_b32 v13+k, 1+k
+            w.push(0x7E00_0200 | (13 + k) << 17 | (0x81 + k));
+        }
+        w.extend([
+            0xBE94_037E, // s_mov_b32 s20, exec_lo
+            0x7DAA_2280, // v_cmpx_ne_u32 exec_lo, 0, v17
+            // image_bvh64_intersect_ray v[13:16], [v1 .. v12], s[24:27]
+            0xF19C_9F07,
+            0x0006_0D01,
+            0x0504_0302,
+            0x0908_0706,
+            0x000C_0B0A,
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0xE078_1000 | (16 * s),
+            0x8003_0D15, // buffer_store_dwordx4 v[13:16], v21, s[12:15], 0 offen offset:16*s
+        ]);
+    }
+    w.push(0xBF81_0000); // s_endpgm
+    w
+}
+
+#[test]
+fn the_stepped_program_decodes_as_meant() {
+    let words = program_steps(STEPS);
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let decoded = crate::gfx10::decode(&bytes).expect("decodes");
+    let names: Vec<&str> = decoded.iter().map(|i| i.name().unwrap_or("?")).collect();
+    let mut want = vec!["s_mov_b32", "s_load_dwordx4", "s_load_dwordx4", "v_lshlrev_b32", "v_lshlrev_b32"];
+    want.extend(["s_mov_b32", "s_brev_b32", "s_mov_b32", "s_mov_b32"]);
+    for _ in 0..STEPS {
+        want.extend(["buffer_load_dwordx4"; 3]);
+        want.push("buffer_load_dword");
+        want.extend(["v_mov_b32"; 4]);
+        want.extend(["s_mov_b32", "v_cmpx_ne_u32", "image_bvh64_intersect_ray", "s_mov_b32", "buffer_store_dwordx4"]);
+    }
+    want.push("s_endpgm");
+    assert_eq!(names, want);
+    // The steps' offsets: 64 bytes a step in, 16 out.
+    let offsets: Vec<u32> = decoded
+        .iter()
+        .filter(|i| i.name().is_some_and(|n| n.starts_with("buffer_")))
+        .map(|i| i.words[0] & 0xfff)
+        .collect();
+    let mut at = Vec::new();
+    for s in 0..STEPS {
+        at.extend([64 * s, 64 * s + 16, 64 * s + 32, 64 * s + 48, 16 * s]);
+    }
+    assert_eq!(offsets, at);
+}
+
+/// Sets the tests' choice of [`lower::walk::mode`] for this thread until
+/// dropped.
+struct WalkMode;
+
+impl WalkMode {
+    fn set(mode: u32) -> Self {
+        lower::walk::TEST_MODE.set(Some(mode));
+        Self
+    }
+}
+
+impl Drop for WalkMode {
+    fn drop(&mut self) {
+        lower::walk::TEST_MODE.set(None);
+    }
+}
+
+/// The hardware walk ([`lower::walk::HARDWARE`]) answering the title's loop,
+/// step by step in one thread. The host's structure: instance 0, three
+/// triangles (the first two far off at y = 50, the third across the x axis
+/// at 20.5), and instance 1, a cube from (24, 4, -1) to (26, 6, 1). Both
+/// carry InstanceID 0 (the harness's instances). Title memory: a top
+/// level's root (a box node; root 1 of the roots' buffer) and a box node
+/// after it, outside the top level's range.
+#[test]
+fn the_hardware_walks_for_the_loop() {
+    use super::shader::{RAY_ROOTS, SLOT_RAY_ROOTS, USER_RAY_VIEWS};
+    use lower::walk::ROOT_DWORDS;
+    let _memory = Memory::at(BASE);
+    let words = program_steps(STEPS);
+    let (plain, _) = build_compute_shader(&native(&words)).expect("the program lowers");
+    assert!(!plain.root_srvs.contains(&SLOT_RAY_ROOTS));
+    let _mode = WalkMode::set(lower::walk::HARDWARE);
+    let (shader, _) = build_compute_shader(&native(&words)).expect("the program lowers");
+    assert!(shader.root_srvs.contains(&SLOT_RAY_ROOTS));
+    assert_eq!(shader.root_srvs, vec![SLOT_RAY_ROOTS]);
+    assert!(shader.root_uavs.is_empty(), "nothing counted");
+
+    const UNIT: [f32; 6] = [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+    let moved = |by: [f32; 3]| -> [f32; 6] { std::array::from_fn(|k| UNIT[k] + by[k % 3]) };
+    let lined = [moved([30.0, 0.0, 0.0]), moved([10.0, 0.0, 0.0]), moved([10.0, 5.0, 0.0]), moved([20.0, 0.0, 0.0])];
+    let ids = [0x105, 0x20c, 0x304, 0x400];
+    let mut scene = Scene::new();
+    let root = scene.add(nodes::box32(ids, lined), 32);
+    let inner = scene.add(nodes::box16(ids, lined), 16);
+    // The nodes after the records; a node's 64-bit pointer is its address
+    // in 8-byte units with its kind.
+    let nodes_at = BASE + u64::from(THREADS * STEPS * RECORD);
+    let address = |n: usize| nodes_at + 4 * scene.starts[n] as u64;
+    let pointer = |n: usize, kind: u32| address(n) >> 3 | u64::from(kind);
+    let root_pointer = pointer(root, 5);
+    let rest_pointer = root_pointer ^ 1;
+    // Root 1: the root's address (64-byte units), its pointer, the first
+    // instance's node index, the header two nodes before the root: the top
+    // level is [header, root), so the node after the root is outside it.
+    const FIRST: u32 = 0x40;
+    let key = (address(root) >> 6) as u32;
+    let mut roots = vec![0u32; (RAY_ROOTS * ROOT_DWORDS) as usize];
+    roots[ROOT_DWORDS as usize..][..ROOT_DWORDS as usize].copy_from_slice(&[key, root_pointer as u32, FIRST, key - 2]);
+    assert!((address(inner) >> 6) as u32 >= key);
+
+    let along = |y: f32| Ray::new([0.0, y, 0.0], [1.0, 0.0, 0.0], 1000.0);
+    let (on_triangle, on_cube, on_nothing) = (along(0.0), along(5.0), along(-30.0));
+    let none = [bvh::NONE; 4];
+    let reference = |n: usize, kind: u32, ray: &Ray| bvh::intersect(&scene.node(n), kind, ray, true);
+    let instance = |index: u32| (FIRST + 2 * index) << 3 | 6;
+    let rest = root_pointer as u32 ^ 1;
+    // Each thread's steps: the node pointer, the ray, what the card answers.
+    type Step = (u64, Ray, [u32; 4]);
+    let threads: [Vec<Step>; 4] = [
+        vec![
+            // The root: the triangle's instance (0), and the rest.
+            (root_pointer, on_triangle, [instance(0), rest, bvh::NONE, bvh::NONE]),
+            // The instance's first node: the triangle node found, InstanceID 0
+            // and PrimitiveIndex 2, two triangles a node: (0 + 1) << 3.
+            (pointer(inner, 4), on_triangle, [8, bvh::NONE, bvh::NONE, bvh::NONE]),
+            // The rest: the ray meets nothing else of the host's (the cube
+            // lies at y 4..6, the other triangles at y 50), so no child.
+            (rest_pointer, on_triangle, none),
+        ],
+        vec![
+            // The root: the cube's instance (1), and the rest.
+            (root_pointer, on_cube, [instance(1), rest, bvh::NONE, bvh::NONE]),
+            // A box candidate: the title's walk of that bottom level runs
+            // as it stands, the node test proper.
+            (pointer(inner, 4), on_cube, reference(inner, 4, &on_cube)),
+            // The rest: nothing more.
+            (rest_pointer, on_cube, none),
+        ],
+        // The root, and the ray meets nothing: no child.
+        vec![(root_pointer, on_nothing, none)],
+        // No walk begun: the node test proper.
+        vec![(pointer(inner, 4), on_triangle, reference(inner, 4, &on_triangle))],
+    ];
+    // The node test proper must have something to say here.
+    assert_ne!(reference(inner, 4, &on_cube), none);
+    assert_ne!(reference(inner, 4, &on_triangle), reference(inner, 4, &on_cube));
+
+    let mut data = vec![0u32; (THREADS * STEPS * RECORD / 4) as usize];
+    for (t, steps) in threads.iter().enumerate() {
+        for (s, (p, ray, _)) in steps.iter().enumerate() {
+            let r = &mut data[(t * STEPS as usize + s) * (RECORD / 4) as usize..][..13];
+            (r[0], r[1]) = (*p as u32, (*p >> 32) as u32);
+            r[2] = ray.extent.to_bits();
+            for a in 0..3 {
+                r[3 + a] = ray.origin[a].to_bits();
+                r[6 + a] = ray.direction[a].to_bits();
+                r[9 + a] = ray.inverse[a].to_bits();
+            }
+            r[12] = 1;
+        }
+    }
+    data.extend(&scene.words);
+
+    // The user data: the heap slot ahead of the host's structures (root 1's
+    // is heap slot 2).
+    let mut constants = vec![0u32; shader.user_data_dwords().max(5) as usize];
+    let mut asked = 0;
+    for u in &shader.user_data {
+        if u.root == RootType::Other(USER_RAY_VIEWS) {
+            constants[u.index as usize] = 1;
+            asked += 1;
+        }
+    }
+    assert_eq!(asked, 1);
+    let triangles = [
+        [[50.0, 50.25, -0.25], [50.0, 49.75, -0.25], [50.0, 50.0, 0.25]],
+        [[60.0, 50.25, -0.25], [60.0, 49.75, -0.25], [60.0, 50.0, 0.25]],
+        [[20.5, 0.25, -0.25], [20.5, -0.25, -0.25], [20.5, 0.0, 0.25]],
+    ];
+    let cube = [[2.0, 0.0, 0.0, 24.0, 0.0, 2.0, 0.0, 4.0, 0.0, 0.0, 2.0, -1.0]];
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    let (root_signature, pso) = host.compute_pipeline(&shader).expect("compute_pipeline");
+    let out = match host.dispatch(
+        &root_signature,
+        &pso,
+        &Dispatch {
+            roots: vec![(0, Root::Constants(constants)), (1, Root::View { srv: true, data: roots })],
+            views: &[
+                View::Buffer { data: &data, stride: Stride::Raw },
+                View::RawUav(4 * THREADS * STEPS),
+                View::Structure { triangles: &triangles, boxes: &cube },
+            ],
+            samplers: &[],
+            groups: [1, 1, 1],
+        },
+    ) {
+        Ok(out) => out,
+        Err(e) if e.contains("builds no ray-tracing structures") => {
+            eprintln!("the host builds no ray-tracing structures; skipped");
+            return;
+        }
+        Err(e) => panic!("dispatch failed: {e}"),
+    };
+    for t in 0..THREADS as usize {
+        for s in 0..STEPS as usize {
+            let want = threads.get(t).and_then(|steps| steps.get(s)).map_or(BEFORE, |step| step.2);
+            let at = 4 * (t * STEPS as usize + s);
+            let got = &out[0][at..at + 4];
+            assert_eq!(got, want, "thread {t}, step {s}: got {got:x?}, want {want:x?}");
+        }
     }
 }

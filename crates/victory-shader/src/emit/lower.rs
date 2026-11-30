@@ -24,6 +24,8 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+#[path = "walk.rs"]
+pub(crate) mod walk;
 
 type Why = &'static str;
 
@@ -288,6 +290,9 @@ struct Lower<'a> {
     root_copy: Option<V>,
     /// Whether the page [`Lower::memory`] last looked for has a copy.
     page_there: Option<V>,
+    /// What a program that walks ray-tracing structures keeps of its walk
+    /// ([`walk`]).
+    walk: Option<walk::Walk>,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
@@ -406,6 +411,11 @@ struct Lower<'a> {
 /// program as killed (a pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+
+/// Rounds of [`Lower::served`]'s loop after which a lane still waiting is
+/// served anyway: never reached (a round serves at least one lane, and a host
+/// wave has at most 128), the limit only keeps a broken card from hanging.
+const SERVE_ROUNDS: u32 = 1 << 10;
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -1291,8 +1301,43 @@ pub fn host_settings() -> [u32; 6] {
         super::shader::raw_views(),
         host_rdna(),
         u32::from(super::shader::view_rebase()),
-        u32::from(super::shader::write_marks()) | u32::from(super::shader::write_marks_wave()) << 1,
+        u32::from(super::shader::write_marks())
+            | u32::from(super::shader::write_marks_wave()) << 1
+            // (linux-hwrt fork ports, 0 when off so caches made without them keep their keys)
+            | u32::from(memory_serve()) << 2
+            | ray_settings() << 3,
     ]
+}
+
+/// What the translation of a program with the ray-tracing node test
+/// depends on beside the rest of [host_settings] ([walk::mode], and
+/// whether upside-down boxes miss): 0 with both off.
+pub fn ray_settings() -> u32 {
+    walk::mode() | u32::from(crate::bvh::upside_down_misses()) << 8
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [memory_serve], for its thread only.
+    pub(super) static TEST_MEMORY_SERVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a compute program's accesses to title memory by address serve the
+/// lanes of a wave copy by copy (Lower::served): one loop the translation
+/// makes around all the loads (or the store, or the atomic) of an access, in
+/// which the lanes of one host copy read through a handle the same for all of
+/// them. Otherwise each access reads through one handle per lane
+/// (NonUniformResourceIndex). From the linux-hwrt fork, where RADV made a
+/// loop of its own per dword loaded (740 loops in one trace program); on by
+/// default there, VICTORY_MEMORY_SERVE=1 here (NVIDIA indexes descriptors
+/// per lane natively; to be measured).
+pub(super) fn memory_serve() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MEMORY_SERVE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_SERVE").is_some_and(|v| v == "1"))
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1845,6 +1890,7 @@ impl<'a> Lower<'a> {
             coherent: HashSet::new(),
             root_copy: None,
             page_there: None,
+            walk: None,
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
             } else {
@@ -3343,6 +3389,131 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+        let (slot, byte) = self.memory_look(lo, hi, guard, store);
+        (self.copy_handle(slot, true), byte)
+    }
+
+    /// The raw view of the host copy at view-heap slot `slot` ([`Lower::memory_look`]);
+    /// `nonuniform` when lanes may name different slots.
+    fn copy_handle(&mut self, slot: V, nonuniform: bool) -> V {
+        // The builder's threads read what others of the dispatch wrote (a
+        // refit climbs from children to parents): globally coherent.
+        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        self.s
+            .heap_handle(self.cur, slot, false, nonuniform, (11 | 0x1000 | coherent, 0))
+    }
+
+    /// Whether this program serves accesses to title memory by address copy by
+    /// copy ([`memory_serve`], [`Lower::served`]): a compute program (not a mesh
+    /// or pixel program), where wave operations are allowed and nothing else
+    /// runs in the wave's lanes.
+    fn serving(&self) -> bool {
+        memory_serve() && self.s.threads.is_some() && self.s.mesh.is_none() && !self.s.pixel
+    }
+
+    /// Runs `body` for the lanes here (those where `guard` holds) once per host
+    /// copy they name: `slot` is each lane's heap slot of its copy
+    /// ([`Lower::memory_look`]), and `body` gets a slot that is the same for every
+    /// lane it runs in, and is that lane's own. Each value `body` returns comes
+    /// back as the lane's value from its round; a lane where `guard` does not
+    /// hold gets the value at the same place in `outside` and runs nothing.
+    ///
+    /// ```text
+    /// head:
+    ///    first = WaveReadLaneFirst(slot)       ; uniform over the lanes still in the loop
+    ///    mine = slot == first                  ; those lanes are served now
+    ///    if mine:
+    ///        body(first)                       ; a handle of a uniform index: one descriptor
+    ///                                          ;   fetch, no loop of the driver's per load
+    /// check:
+    ///    if mine: break                        ; the others go round again
+    /// ```
+    ///
+    /// The body joins the loop again before the lanes it served leave: a body
+    /// that ended in the break would lie outside the loop (it cannot reach the
+    /// loop's head), and dxil-spirv puts such a block after the loop, where
+    /// every lane comes with the `first` of its own last round, and the handle
+    /// (declared uniform) is the first lane's (seen in RADV's code of the
+    /// `served` tests: every lane read through one copy).
+    ///
+    /// The same values as one handle per lane (`NonUniformResourceIndex`): a
+    /// lane reads and writes through its own copy's view either way, and which
+    /// lanes share a round changes nothing a lane computes. That is all the loop
+    /// relies on, whatever the host groups or orders: each round serves the lane
+    /// whose slot `WaveReadLaneFirst` read (it is among the lanes that read it),
+    /// so it ends after at most as many rounds as the wave has lanes, and in a
+    /// round the lanes in `body` are those of one slot. (vkd3d-proton asks for
+    /// maximal reconvergence where the host has it, which makes the lanes in
+    /// `body` exactly those that read `first` together and matched.) The round
+    /// limit only keeps a broken card from hanging: a lane still there after it
+    /// is served with the round's slot.
+    fn served(
+        &mut self,
+        slot: V,
+        guard: Option<V>,
+        outside: &[V],
+        body: impl FnOnce(&mut Self, V) -> Vec<V>,
+    ) -> Vec<V> {
+        let gate = self.begin_guarded(guard);
+        let before = self.cur;
+        let i32t = self.s.t.i32;
+        let (head, serve, check, done) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        self.s.m.terminate(before, Term::Br(head));
+        let round = self.s.m.phi(head, i32t);
+        let first = self
+            .s
+            .op(head, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[slot]);
+        self.s.flags |= flags::WAVE_OPS;
+        let mine = self.s.m.cmp(head, pred::EQ, slot, first);
+        let (zero, one, limit) = (self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(SERVE_ROUNDS));
+        let next = self.s.m.bin(head, Bin::Add, round, one);
+        let tired = self.s.m.cmp(head, pred::IUGE, next, limit);
+        let go = self.s.m.bin(head, Bin::Or, mine, tired);
+        self.s.m.terminate(head, Term::CondBr(go, serve, check));
+        self.cur = serve;
+        let values = body(self, first);
+        let end = self.cur;
+        self.s.m.terminate(end, Term::Br(check));
+        // In `check` a lane that was not served has a value that is never
+        // read (it goes round again): a zero of the type.
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let values: Vec<V> = values
+            .into_iter()
+            .map(|v| {
+                let ty = self.s.m.type_of(v);
+                let none = if ty == i32t {
+                    self.s.m.i32(0)
+                } else if ty == f32t {
+                    self.s.m.f32(0)
+                } else {
+                    self.s.m.undef(ty)
+                };
+                let phi = self.s.m.phi(check, ty);
+                self.s.m.set_phi(phi, vec![(v, end), (none, head)]);
+                phi
+            })
+            .collect();
+        self.s.m.terminate(check, Term::CondBr(go, done, head));
+        self.s.m.set_phi(round, vec![(zero, before), (next, check)]);
+        self.cur = done;
+        debug_assert!(guard.is_none() || outside.len() == values.len());
+        let values: Vec<(V, V)> = values
+            .into_iter()
+            .enumerate()
+            .map(|(k, v)| (v, outside.get(k).copied().unwrap_or(v)))
+            .collect();
+        self.end_guarded(gate, &values)
+    }
+
+    /// [`Lower::memory`] up to the copy: the view-heap slot of the copy holding
+    /// the address (each lane its own) and the byte in that view, for
+    /// [`Lower::copy_handle`] or [`Lower::served`]. Goes on in another block.
+    fn memory_look(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
@@ -3417,14 +3588,10 @@ impl<'a> Lower<'a> {
         };
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
-        // The builder's threads read what others of the dispatch wrote (a
-        // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
-        (h, byte)
+        (slot, byte)
     }
 
     /// The title address in the root view `src` is built around, in a program
@@ -3593,7 +3760,7 @@ impl<'a> Lower<'a> {
         let (lo, hi) = (word(self, 0)?, word(self, 1)?);
         let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
         let guard = self.guard(b, i)?;
-        let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
+        let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let iu = self.s.m.undef(i32t);
         let align = self.s.m.i32(4);
         let name = inst.name();
@@ -3609,21 +3776,21 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
-                self.write(inst, Reg::V(reg + k), x, guard);
+            let words = if self.serving() {
+                // The lanes that run, copy by copy (`served`): the loads of a
+                // copy's lanes through one handle.
+                let (slot, byte) = self.memory_look(lo, hi, guard, false);
+                let zero = self.s.m.i32(0);
+                self.served(slot, guard, &vec![zero; usize::from(n)], |l, first| {
+                    let h = l.copy_handle(first, false);
+                    l.aligned_words(h, byte, u32::from(n))
+                })
+            } else {
+                let (h, byte) = self.memory(lo, hi, guard, false);
+                self.memory_words(h, byte, n)
+            };
+            for (k, &x) in words.iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
         }
@@ -3631,16 +3798,27 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard, true);
-            let mut args = vec![h, byte, iu];
-            args.extend(&vals);
-            args.resize(3 + 4, iu);
-            args.push(self.s.m.i8((1u8 << n) - 1));
-            args.push(align);
-            let at = self.begin_guarded(guard);
-            self.s
-                .op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
-            self.end_guarded(at, &[]);
+            let store = |l: &mut Self, h: V, byte: V| {
+                let mut args = vec![h, byte, iu];
+                args.extend(&vals);
+                args.resize(3 + 4, iu);
+                args.push(l.s.m.i8((1u8 << n) - 1));
+                args.push(align);
+                l.s.op(l.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+            };
+            if self.serving() {
+                let (slot, byte) = self.memory_look(lo, hi, guard, true);
+                self.served(slot, guard, &[], |l, first| {
+                    let h = l.copy_handle(first, false);
+                    store(l, h, byte);
+                    Vec::new()
+                });
+            } else {
+                let (h, byte) = self.memory(lo, hi, guard, true);
+                let at = self.begin_guarded(guard);
+                store(self, h, byte);
+                self.end_guarded(at, &[]);
+            }
             return Ok(());
         }
         let Some(op) = name.strip_prefix("global_atomic_") else {
@@ -3658,29 +3836,148 @@ impl<'a> Lower<'a> {
             Some(x) => self.i32_of(x)?,
             None => self.s.m.i32(0),
         };
-        let (h, byte) = self.memory(lo, hi, guard, true);
-        let c = self.cur;
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
-        // minimum 4 and maximum 5, unsigned 6 and 7, exchange 8.
+        // minimum 4 and maximum 5, unsigned 6 and 7, exchange 8 (a
+        // subtraction adds the negated value).
         let simple = match op {
-            "add" => Some((0, v)),
-            "sub" => {
-                let zero = self.s.m.i32(0);
-                Some((0, self.s.m.bin(c, Bin::Sub, zero, v)))
-            }
-            "and" => Some((1, v)),
-            "or" => Some((2, v)),
-            "xor" => Some((3, v)),
-            "smin" => Some((4, v)),
-            "smax" => Some((5, v)),
-            "umin" => Some((6, v)),
-            "umax" => Some((7, v)),
-            "swap" => Some((8, v)),
+            "add" | "sub" => Some(0),
+            "and" => Some(1),
+            "or" => Some(2),
+            "xor" => Some(3),
+            "smin" => Some(4),
+            "smax" => Some(5),
+            "umin" => Some(6),
+            "umax" => Some(7),
+            "swap" => Some(8),
             "fmin" | "fmax" => None,
             _ => return Err(name),
         };
-        let at = self.begin_guarded(guard);
-        let was = match simple {
+        let was = if self.serving() {
+            let (slot, byte) = self.memory_look(lo, hi, guard, true);
+            self.served(slot, guard, &[old], |l, first| {
+                let h = l.copy_handle(first, false);
+                vec![l.memory_atomic(op, simple, h, byte, v)]
+            })[0]
+        } else {
+            let (h, byte) = self.memory(lo, hi, guard, true);
+            let at = self.begin_guarded(guard);
+            let was = self.memory_atomic(op, simple, h, byte, v);
+            self.end_guarded(at, &[(was, old)])[0]
+        };
+        if let Some(reg) = back {
+            self.write(inst, Reg::V(reg), was, None);
+        }
+        Ok(())
+    }
+
+    /// `count` dwords of the raw view `h` from its byte `byte` (on 4 bytes),
+    /// four at a time (two for two or three), in loads the host makes one
+    /// vector load each where `byte` is on as many bytes as they read.
+    ///
+    /// dxil-spirv reads a raw buffer by vectors only where it can see from the
+    /// offset's form that it is on the vector's size (`x << 4` plus a multiple
+    /// of 16, `raw_access_byte_address_can_vectorize`); otherwise each dword
+    /// is a load of its own, and RADV does not join them (it cannot know the
+    /// alignment either). A copy's page lies anywhere in it (a title buffer
+    /// begins where the title put it), so the byte of even a 64-byte node is
+    /// not on 16 bytes for every copy: where it is (`byte & 15 == 0`) the loads
+    /// read at `((byte >> 4) << 4) + 16 k`, which is `byte + 16 k`; elsewhere
+    /// they read at `byte + 16 k` as before. The same bytes either way. In a
+    /// round of [`Lower::served`] every lane has the same answer for a node
+    /// (its byte is the copy's page offset plus a multiple of 64), so the
+    /// branch costs one test.
+    fn aligned_words(&mut self, h: V, byte: V, count: u32) -> Vec<V> {
+        let (unit, shift) = match count {
+            0 | 1 => return self.words_at(h, byte, count, 0),
+            2 | 3 => (8u32, 3u32),
+            _ => (16, 4),
+        };
+        let c = self.cur;
+        let (low, zero) = (self.s.m.i32(unit - 1), self.s.m.i32(0));
+        let off = self.s.m.bin(c, Bin::And, byte, low);
+        let aligned = self.s.m.cmp(c, pred::EQ, off, zero);
+        let (vector, scalar, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(aligned, vector, scalar));
+        self.cur = vector;
+        let k = self.s.m.i32(shift);
+        let q = self.s.m.bin(vector, Bin::LShr, byte, k);
+        let on = self.s.m.bin(vector, Bin::Shl, q, k);
+        let wide = self.words_at(h, on, count, unit / 4);
+        let vector_end = self.cur;
+        self.s.m.terminate(vector_end, Term::Br(join));
+        self.cur = scalar;
+        let narrow = self.words_at(h, byte, count, 0);
+        let scalar_end = self.cur;
+        self.s.m.terminate(scalar_end, Term::Br(join));
+        self.cur = join;
+        let i32t = self.s.t.i32;
+        wide.into_iter()
+            .zip(narrow)
+            .map(|(w, n)| {
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, vec![(w, vector_end), (n, scalar_end)]);
+                phi
+            })
+            .collect()
+    }
+
+    /// `count` dwords of the raw view `h` from its byte `byte`, by loads of
+    /// `per` dwords (0: four, and the last as many as are left).
+    fn words_at(&mut self, h: V, byte: V, count: u32, per: u32) -> Vec<V> {
+        let per = if per == 0 { 4 } else { per };
+        let mut out = Vec::with_capacity(count as usize);
+        for start in (0..count).step_by(per as usize) {
+            let n = (count - start).min(per);
+            let at = if start == 0 {
+                byte
+            } else {
+                let k = self.s.m.i32(4 * start);
+                self.s.m.bin(self.cur, Bin::Add, byte, k)
+            };
+            out.extend(self.memory_words(h, at, n as u8));
+        }
+        out
+    }
+
+    /// `n` dwords of the raw view `h` from its byte `byte`, by one load.
+    fn memory_words(&mut self, h: V, byte: V, n: u8) -> Vec<V> {
+        let c = self.cur;
+        let (iu, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mask = self.s.m.i8((1u8 << n) - 1);
+        let res = self.s.t.res_ret;
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        (0..n)
+            .map(|k| {
+                let x = self.s.m.extract(c, r, u32::from(k));
+                self.as_int(x)
+            })
+            .collect()
+    }
+
+    /// `global_atomic_<op>` of `v` on the dword at `byte` of the raw view `h`
+    /// (`simple`: DXIL's operation for it, none for a float minimum or
+    /// maximum): the dword from before. Leaves `self.cur` at the block it ends
+    /// in.
+    fn memory_atomic(&mut self, op: &str, simple: Option<u32>, h: V, byte: V, v: V) -> V {
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
+        let simple = simple.map(|code| {
+            let x = if op == "sub" {
+                let zero = self.s.m.i32(0);
+                self.s.m.bin(self.cur, Bin::Sub, zero, v)
+            } else {
+                v
+            };
+            (code, x)
+        });
+        match simple {
             Some((code, x)) => {
                 let code = self.s.m.i32(code);
                 self.s.op(
@@ -3744,12 +4041,7 @@ impl<'a> Lower<'a> {
                 self.cur = done;
                 found
             }
-        };
-        let was = self.end_guarded(at, &[(was, old)])[0];
-        if let Some(reg) = back {
-            self.write(inst, Reg::V(reg), was, None);
         }
-        Ok(())
     }
 
     /// `s_load_dword*` from title memory by address (`resource::MEMORY`):
@@ -3779,7 +4071,7 @@ impl<'a> Lower<'a> {
         };
         let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
         let c = self.cur;
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let i32t = self.s.t.i32;
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             // An offset register counts up from the address.
             let so = self.operand(inst, &soffset)?;
@@ -3789,25 +4081,22 @@ impl<'a> Lower<'a> {
             hi = self.s.m.bin(c, Bin::Add, hi, carry);
             lo = sum;
         }
-        let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None, false);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + first + k), x, None);
+            let words = if self.serving() {
+                // (The address is the wave's, so one round serves every lane.)
+                let (slot, byte) = self.memory_look(lo, hi, None, false);
+                self.served(slot, None, &[], |l, first| {
+                    let h = l.copy_handle(first, false);
+                    l.aligned_words(h, byte, u32::from(n))
+                })
+            } else {
+                let (h, byte) = self.memory(lo, hi, None, false);
+                self.memory_words(h, byte, n)
+            };
+            for (k, &x) in words.iter().enumerate() {
+                self.write(inst, Reg::S(code + first + k as u8), x, None);
             }
         }
         Ok(())
