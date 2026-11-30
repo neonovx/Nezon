@@ -1304,8 +1304,7 @@ pub fn host_settings() -> [u32; 6] {
         u32::from(super::shader::write_marks())
             | u32::from(super::shader::write_marks_wave()) << 1
             // (linux-hwrt fork ports, 0 when off so caches made without them keep their keys)
-            | u32::from(memory_serve()) << 2
-            | ray_settings() << 3,
+            | u32::from(memory_serve()) << 2,
     ]
 }
 

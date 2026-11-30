@@ -132,7 +132,11 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     // GameBuild Phase 4a: the offline pack first (SCARLETT_AOT_SHADERS=1; off by default).
-    let packed = crate::scarlett_aot::lookup(container);
+    // A program with the ray-tracing node test is keyed by how rays are
+    // traced too (`crate::rays`, linux-hwrt fork): only when that is on, so
+    // other choices keep every other translation, and no pack serves it.
+    let walks = victory_shader::emit::ray_settings() != 0 && walks(container);
+    let packed = if walks { None } else { crate::scarlett_aot::lookup(container) };
     let translate = |c: &[u8]| {
         // (the programs the paired Wave64 form is for, by hash: `wave_pairs_only`)
         let pairs = victory_shader::emit::wave_pairs_only(&blake3::hash(c).to_hex()[..16]);
@@ -140,7 +144,11 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     };
     let shader = match (packed, CACHE.get()) {
         (Some(shader), _) => Ok(shader),
-        (None, Some(cache)) => cached(cache, &build(), container, translate),
+        (None, Some(cache)) => {
+            let build = build();
+            let key = if walks { rays(&build) } else { build };
+            cached(cache, &key, container, translate)
+        }
         (None, None) => translate(container),
     }?;
     // Its static samplers into the list every process makes them from.
@@ -482,4 +490,25 @@ mod tests {
 pub(crate) fn program_walks(program: &victory_shader::NativeProgram) -> bool {
     victory_shader::gfx10::decode(&program.code)
         .is_ok_and(|code| code.iter().any(|i| i.name().is_some_and(|n| n.contains("bvh"))))
+}
+/// What identifies the translation of a program with the ray-tracing node
+/// test beside [`build`]: how rays are traced ([`victory_shader::emit::ray_settings`]).
+fn rays(build: &[u8; 32]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(build);
+    hash.update(b"rays");
+    hash.update(&victory_shader::emit::ray_settings().to_le_bytes());
+    *hash.finalize().as_bytes()
+}
+
+/// Whether any program of a console container has the node test.
+fn walks(container: &[u8]) -> bool {
+    use victory_shader::{Container, FourCC};
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    c.part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .and_then(|part| victory_shader::native_programs(part.data).ok())
+        .is_some_and(|programs| programs.iter().any(program_walks))
 }
