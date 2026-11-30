@@ -14,7 +14,8 @@ param(
     [switch]$NoWarm,
     # Preload shaders before the game starts even when the build and driver are the ones last
     # preloaded for (victory preload: translate every shader, then make the pipelines earlier
-    # runs drew with; quick when nothing changed). A new build or driver preloads by itself.
+    # runs drew with; about half a minute when nothing changed). A new build or driver preloads
+    # by itself.
     [switch]$Preload
 )
 if ($GpuMarkers) {
@@ -39,11 +40,13 @@ $env:VICTORY_DATA_DIR = $Data
 # Shader preload (after Whiplash's "Warm up & Launch"): the first run of a new build or driver,
 # or any run with -Preload, first translates every shader into the cache and then makes the
 # pipelines earlier runs drew with (victory preload = `shaders` + `warm --used`, the pipelines in
-# child processes), shown in this window as it goes, so the game does not stop for them while
-# you play. Done with this run's switches (the preset above), which the translations depend on.
-# Translations already cached are skipped, so it takes seconds when the translator did not
-# change. Pipelines need the pipeline book (VICTORY_PIPELINE_BOOK=1, in the preset) of at least
-# one earlier run. warm-stamp.txt: the build and driver last preloaded for.
+# child processes), so the game does not stop for them while you play. The game's own process
+# does it before the title starts (VICTORY_PRELOAD=1), with this run's switches, which the
+# translations depend on: in this window when it shows, else (the launcher starts its runs
+# without one) in a window of its own. Translations already cached are skipped, so it takes about
+# half a minute when the translator did not change. Pipelines need the pipeline book
+# (VICTORY_PIPELINE_BOOK=1, in the preset) of at least one earlier run. warm-stamp.txt: the build
+# and driver last preloaded for.
 $pipes = Join-Path $Cache "pipelines"
 if (-not $NoWarm -and (Test-Path $Exe)) {
     $built = Get-Item $Exe
@@ -52,17 +55,11 @@ if (-not $NoWarm -and (Test-Path $Exe)) {
     $stampFile = Join-Path $pipes "warm-stamp.txt"
     $changed = -not (Test-Path $stampFile) -or (Get-Content $stampFile -Raw).Trim() -ne $stamp
     if ($Preload -or $changed) {
-        Write-Host $(if ($changed) { "New build or driver: preloading shaders before the game starts..." } else { "Preloading shaders before the game starts..." }) -ForegroundColor Cyan
-        $began = Get-Date
-        $folder = Split-Path -Parent ([IO.Path]::GetFullPath($Game))
-        # Native stderr through 2>&1 becomes error records in Windows PowerShell; keep going on them.
-        $ErrorActionPreference = 'Continue'
-        & $Exe preload $folder 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath "$env:TEMP\nezon-preload.log"
-        if ($LASTEXITCODE -eq 0) {
-            New-Item -ItemType Directory -Force $pipes | Out-Null
-            Set-Content $stampFile $stamp -Encoding utf8
-        }
-        Write-Host ("Preload finished in {0:N0} s (log: $env:TEMP\nezon-preload.log). Starting the game." -f ((Get-Date) - $began).TotalSeconds) -ForegroundColor Cyan
+        Write-Host $(if ($changed) { "New build or driver: shaders are preloaded before the game starts." } else { "Shaders are preloaded before the game starts." }) -ForegroundColor Cyan
+        $env:VICTORY_PRELOAD = "1"
+        # (What is done is kept, and a later -Preload goes on from there.)
+        New-Item -ItemType Directory -Force $pipes | Out-Null
+        Set-Content $stampFile $stamp -Encoding utf8
     }
 }
 $extra = @(); if ($Console) { $extra = @("--console", $Console) }
