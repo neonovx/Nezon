@@ -755,6 +755,83 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// `VICTORY_ZERO_TEXTURES=1` (diagnostics, off by default): a texture picked
+/// by index whose memory is all zeros when uploaded (block-compressed zeros
+/// draw opaque black: the near road markers' albedo) is logged, with whether
+/// its pages are shown at other addresses; and at each look again, whether
+/// its whole memory is still all zeros and whether the fingerprint saw any
+/// change. Says whether the title never fills such a level, or the look's
+/// fingerprint misses the write.
+mod zero_textures {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_ZERO_TEXTURES").is_some_and(|v| v == "1"))
+    }
+
+    /// Slots uploaded as zeros: their address and bytes, and how many looks
+    /// have been logged.
+    static SLOTS: OnceLock<Mutex<HashMap<u32, (u64, u64, u32)>>> = OnceLock::new();
+
+    fn slots() -> std::sync::MutexGuard<'static, HashMap<u32, (u64, u64, u32)>> {
+        SLOTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether all of `[at, at + len)` reads as zeros (pages not there do), and
+    /// a hash of it. At most 64 MiB is read.
+    fn whole(at: u64, len: u64) -> (bool, u64) {
+        let len = len.min(64 << 20) as usize;
+        let mut buf = vec![0u8; len];
+        crate::host::copy_mapped(buf.as_mut_ptr(), at as *const u8, len, false);
+        let zero = buf.iter().all(|&b| b == 0);
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for chunk in buf.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..chunk.len()].copy_from_slice(chunk);
+            h = (h ^ u64::from_le_bytes(w)).wrapping_mul(0x100_0000_01b3);
+        }
+        (zero, h)
+    }
+
+    /// At an upload of slot `index` (memory `[at, at + len)`, from level
+    /// `first`).
+    pub(super) fn uploaded(index: u32, at: u64, len: u64, first: u32, frame: u64) {
+        let (zero, hash) = whole(at, len);
+        let mut s = slots();
+        let was = s.contains_key(&index);
+        if !zero {
+            if was {
+                s.remove(&index);
+                tracing::warn!(slot = index, address = format_args!("{at:#x}"), bytes = len, frame, hash = format_args!("{hash:#x}"), "zero textures: a slot uploaded as zeros before is uploaded with bytes now");
+            }
+            return;
+        }
+        if !was && s.len() >= 4096 {
+            return;
+        }
+        s.insert(index, (at, len, 0));
+        let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize).len();
+        tracing::warn!(slot = index, address = format_args!("{at:#x}"), bytes = len, first_level = first, blocks_shown_elsewhere = elsewhere, frame, again = was, "zero textures: a texture picked by index uploaded with all-zero memory");
+    }
+
+    /// At a look again at slot `index`: `same`, whether the fingerprint found
+    /// the memory as it was.
+    pub(super) fn looked(index: u32, at: u64, len: u64, same: bool, frame: u64) {
+        let mut s = slots();
+        let Some(entry) = s.get_mut(&index) else { return };
+        entry.2 += 1;
+        if entry.2 > 12 {
+            return;
+        }
+        let n = entry.2;
+        drop(s);
+        let (zero, hash) = whole(at, len);
+        tracing::warn!(slot = index, address = format_args!("{at:#x}"), bytes = len, frame, look = n, fingerprint_same = same, whole_still_zero = zero, hash = format_args!("{hash:#x}"), "zero textures: looked again");
+    }
+}
+
 /// Frames between the looks at an uploaded texture picked by index whose
 /// pages the title shows at other addresses too, after its first looks
 /// (`VICTORY_RECHECK_ALIASED_FRAMES`; unset: the last of
@@ -2801,7 +2878,11 @@ impl State {
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
-                if crate::texture::fingerprint(at, len) == print {
+                let same = crate::texture::fingerprint(at, len) == print;
+                if zero_textures::on() {
+                    zero_textures::looked(index, at, len, same, frame);
+                }
+                if same {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(&wait) => {
@@ -3045,6 +3126,9 @@ impl State {
                 match memory {
                     Some((at, len)) => {
                         let print = crate::texture::fingerprint(at, len);
+                        if zero_textures::on() {
+                            zero_textures::uploaded(index, at, len, first, frame);
+                        }
                         host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                     }
                     None => host.texture_slot_done(index, write, again),
@@ -3176,6 +3260,9 @@ impl State {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
+                    if zero_textures::on() {
+                        zero_textures::uploaded(index, at, len, first, frame);
+                    }
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
                 None => host.texture_slot_done(index, write, again),
