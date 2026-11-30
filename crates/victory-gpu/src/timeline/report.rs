@@ -33,6 +33,11 @@ unsafe extern "system" {
 }
 
 impl Threads {
+    /// The performance counter when it was taken.
+    pub(super) fn ticks(&self) -> u64 {
+        self.ticks
+    }
+
     pub(super) fn now() -> Threads {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -771,7 +776,8 @@ pub(super) fn chrome(
 }
 
 /// Writes both files.
-pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after: &Threads, stamps: Vec<(u64, u64)>) {
+/// `chrome_too`: the trace too, beside the summary.
+pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after: &Threads, stamps: Vec<(u64, u64)>, chrome_too: bool) {
     let mut names = Names::new();
     let (events, lost) = (data.events.len(), data.lost);
     let trace = Trace::new(data.events, &stamps);
@@ -781,6 +787,9 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
     }
     let beside = file.with_extension("txt");
     let written = std::fs::write(&beside, text).and_then(|()| {
+        if !chrome_too {
+            return Ok(());
+        }
         let mut out = std::io::BufWriter::new(std::fs::File::create(file)?);
         chrome(&trace, &mut names, &data.stacks, after, &mut out)?;
         std::io::Write::flush(&mut out)
