@@ -356,6 +356,23 @@ pub(crate) fn save_read_back(
 static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// The frames whose targets are dumped: those `VICTORY_CAPTURE_FRAMES`
+/// names, when it names any; else every [`listed`] one. The world's own
+/// shots (`VICTORY_CAPTURE_WORLD`, at its 2nd, 6th, 30th and 80th frame)
+/// then dump nothing: each dump takes seconds, which put a run's scripted
+/// keys (timed in seconds) before the world was there.
+fn dumped(n: u64) -> bool {
+    static NAMED: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let named = NAMED.get_or_init(|| {
+        std::env::var("VICTORY_CAPTURE_FRAMES")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|f| f.trim().parse().ok())
+            .collect()
+    });
+    if named.is_empty() { listed(n) } else { named.contains(&n) }
+}
+
 fn dump_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| folder().is_some() && crate::switch::on("VICTORY_DUMP_TARGETS"))
@@ -368,7 +385,7 @@ pub(crate) fn note_target(resource: crate::object::This) {
     // is noted while any of the next four presents is a listed one, else a
     // frame late in a run kept only a fifth of its targets.
     let next = crate::queue::presented() + 1;
-    if resource.is_null() || !dump_on() || !(next..next + 4).any(listed) {
+    if resource.is_null() || !dump_on() || !(next..next + 4).any(dumped) {
         return;
     }
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
