@@ -83,6 +83,7 @@ mod shader_status;
 #[cfg(windows)]
 mod memory;
 mod rays;
+mod um;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
