@@ -9349,8 +9349,23 @@ impl Meter {
         ];
         let grew = [0, 1, 2].map(|i| parts[i].saturating_sub(self.parts_then[i]) as f32 / 1000.0);
         self.parts_then = parts;
+        // Host pipelines compiled (not loaded from the library) since the
+        // last present, for the slow-frame line.
+        static MADE_THEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let made_now = crate::pipeline::library::MADE.load(Ordering::Relaxed);
+        let made = made_now.saturating_sub(MADE_THEN.swap(made_now, Ordering::Relaxed));
         if let Some(then) = self.presented.replace(now) {
             let ms = (now - then).as_secs_f32() * 1000.0;
+            // A freeze the play log (warnings only) should show, with what it
+            // was made of: travel freezes in the open world (playtest 7/8).
+            if ms >= 250.0 {
+                tracing::warn!(
+                    "slow frame: {ms:.0} ms (prep {:.0}, GPU wait {:.0}, copy-back {:.0}); host pipelines compiled in it: {made}",
+                    grew[0],
+                    grew[1],
+                    grew[2]
+                );
+            }
             self.times.push(ms);
             if ms > self.longest.0 {
                 self.longest = (ms, grew);
