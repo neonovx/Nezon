@@ -63,6 +63,7 @@ mod popwatch;
 mod primitive;
 pub mod query;
 pub mod queue;
+mod refmemo;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
 #[cfg(windows)]

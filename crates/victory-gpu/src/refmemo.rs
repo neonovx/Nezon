@@ -1,0 +1,114 @@
+//! A memo of refreshes known to copy nothing (`VICTORY_REFRESH_MEMO=1`; off
+//! by default: an experiment), and the count of what the question costs
+//! (diagnostics builds, on or off).
+//!
+//! Of a gameplay frame's 5,531 refreshes, 4,695 were known to copy nothing
+//! (warm-cache run 93), and the refreshes took 13.5 ms of the submitting
+//! thread, which bounds the frame. Each such answer
+//! ([`crate::shadow::Shadow::nothing_new`]) takes up to four locks, the
+//! journal's among them, and walks the copy's page table over the span:
+//! some 44,000 pages for the 174 MB heap, about twelve times a frame.
+//!
+//! A copy keeps its last few "nothing new" answers, by span, with two
+//! numbers taken before the answer was found: [`NEWS`], counted up after
+//! anything that can make such an answer wrong for any copy (the journal
+//! noted something; a block's "nothing written since" bit was cleared or
+//! its "put in beside" bit set), and the copy's own, counted up when its
+//! state changes (what it took and when; ranges shaders write; whether its
+//! memory is watched). Both the same: the answer stands. A change counts
+//! up after it is made and the numbers are read before the answer is
+//! found, so a race costs an answer found again and never a stale one.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Whether the memo is used (`VICTORY_REFRESH_MEMO=1`).
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_MEMO").is_some_and(|v| v == "1"))
+}
+
+/// Counted up after anything that can turn any copy's "nothing new" into
+/// "something new".
+pub(crate) static NEWS: AtomicU64 = AtomicU64::new(1);
+
+/// Something any copy's answer may rest on changed.
+pub(crate) fn news() {
+    NEWS.fetch_add(1, Ordering::Release);
+}
+
+/// Answers asked, answered from the memo, found "nothing new" the long way,
+/// nanoseconds in the long way, pages walked the long way.
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+pub(crate) fn asked() {
+    COUNTS[0].fetch_add(1, Ordering::Relaxed);
+}
+pub(crate) fn hit() {
+    COUNTS[1].fetch_add(1, Ordering::Relaxed);
+}
+pub(crate) fn found(same: bool, ns: u64, pages: u64) {
+    if same {
+        COUNTS[2].fetch_add(1, Ordering::Relaxed);
+    }
+    COUNTS[3].fetch_add(ns, Ordering::Relaxed);
+    COUNTS[4].fetch_add(pages, Ordering::Relaxed);
+}
+
+/// The counts since the last call, as one line; `frames` since then.
+pub(crate) fn line(frames: f64) -> String {
+    let c: [u64; 5] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let f = frames.max(1.0);
+    format!(
+        "refresh answers per frame (VICTORY_REFRESH_MEMO {}): {:.0} asked, {:.0} from the memo, {:.0} found nothing new the long way, {:.2} ms the long way (all threads), {:.0} pages walked",
+        if on() { "on" } else { "off" },
+        c[0] as f64 / f,
+        c[1] as f64 / f,
+        c[2] as f64 / f,
+        c[3] as f64 / 1e6 / f,
+        c[4] as f64 / f,
+    )
+}
+
+/// A copy's memo: the last few spans found to hold nothing new, each with
+/// [`NEWS`] and the copy's number as they were before it was found.
+#[derive(Default)]
+pub(crate) struct Memo {
+    slots: std::sync::Mutex<[(usize, usize, u64, u64); 4]>,
+    next: std::sync::atomic::AtomicUsize,
+    version: AtomicU64,
+}
+
+impl Memo {
+    /// The copy's state changed.
+    pub(crate) fn bump(&self) {
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// The numbers to keep with an answer: read before it is found.
+    pub(crate) fn stamp(&self) -> (u64, u64) {
+        (NEWS.load(Ordering::Acquire), self.version.load(Ordering::Acquire))
+    }
+
+    /// Whether `[from, to)` was found to hold nothing new, and nothing has
+    /// changed since.
+    pub(crate) fn holds(&self, from: usize, to: usize, stamp: (u64, u64)) -> bool {
+        let Ok(slots) = self.slots.try_lock() else {
+            return false;
+        };
+        slots.iter().any(|&(a, b, n, v)| a == from && b == to && (n, v) == stamp)
+    }
+
+    /// `[from, to)` holds nothing new, as of `stamp`.
+    pub(crate) fn keep(&self, from: usize, to: usize, stamp: (u64, u64)) {
+        let Ok(mut slots) = self.slots.try_lock() else {
+            return;
+        };
+        if let Some(slot) = slots.iter_mut().find(|s| s.0 == from && s.1 == to) {
+            *slot = (from, to, stamp.0, stamp.1);
+            return;
+        }
+        let at = self.next.fetch_add(1, Ordering::Relaxed) % 4;
+        slots[at] = (from, to, stamp.0, stamp.1);
+    }
+}
