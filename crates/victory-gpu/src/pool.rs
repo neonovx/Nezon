@@ -398,6 +398,134 @@ unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+/// Blocks of upload and shared buffers ([`cpu_buffer`]).
+static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
+static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
+
+/// Whether upload buffers and shared buffers (the PC's memory, which the CPU
+/// maps) of up to [`BUFFER_MOST`] are cut from blocks
+/// (`VICTORY_BUFFER_POOL=1`; off by default: each an allocation of its own;
+/// from victory-ayu, NVIDIA #991).
+///
+/// Each was a committed resource made resident on the thread that asked for
+/// it, about a millisecond each and up to 22 ms while the system pages: ayu
+/// counted 300-441 upload buffers and 220-382 shared buffers a 5 s of play,
+/// 355-693 and 180-790 ms of waiting, on the threads that translate and
+/// submit. Cut from a block, a buffer is one placement and one mapping. ayu's
+/// play A/B: average frame rate the same (24.2 against 24.3/24.5 fps); the
+/// spikes while streaming are what it is for here.
+///
+/// A piece used before is zeroed by the CPU before it is handed out: a
+/// committed buffer starts as zeros, and callers count on that. The card's
+/// own buffers are not pooled: no CPU can zero them.
+pub(crate) fn buffers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUFFER_POOL").is_some_and(|v| v == "1"))
+}
+
+/// The largest buffer [`cpu_buffer`] cuts from a block.
+const BUFFER_MOST: u64 = 4 << 20;
+
+/// Empty blocks of buffers kept: they are the PC's memory, and commit charge.
+const BUFFERS_KEPT: usize = 2;
+
+/// Where a buffer of [`cpu_buffer`] lies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum CpuBuffer {
+    /// An upload buffer: the card reads it, the CPU writes it.
+    Upload,
+    /// A shared buffer: the PC's memory, cached, which shaders may write.
+    Shared,
+}
+
+/// Buffers cut from blocks since the start, by kind (upload, shared).
+pub(crate) static CUT_BUFFERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A buffer of `size` bytes in a block of `kind`, mapped, all zeros: what
+/// `Host::upload_buffer` or `Host::shared_buffer` would have made. `None`:
+/// not pooled (switched off, or larger than [`BUFFER_MOST`]) or the host
+/// refused; the caller makes an allocation of its own then.
+pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !buffers_on() || size > BUFFER_MOST {
+        return None;
+    }
+    const ALIGN: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
+    let len = size.max(1).next_multiple_of(ALIGN);
+    let pool = match kind {
+        CpuBuffer::Upload => &UPLOADS,
+        CpuBuffer::Shared => &SHARED,
+    };
+    let (piece, heap, again) = lock(pool).take(len, ALIGN, now(), || {
+        let properties = match kind {
+            CpuBuffer::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            CpuBuffer::Shared => D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+        };
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: properties,
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, ?kind, "no block of buffers");
+            return None;
+        }
+        let heap = heap?;
+        let waited = crate::host::resident(device, &heap).and_then(|()| match kind {
+            CpuBuffer::Upload => Ok(()),
+            CpuBuffer::Shared => crate::host::mapped(device),
+        });
+        if let Err(e) = waited {
+            tracing::warn!(error = %e, ?kind, "a block of buffers is not resident");
+            return None;
+        }
+        Some(heap)
+    })?;
+    let (flags, state) = match kind {
+        CpuBuffer::Upload => (D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ),
+        CpuBuffer::Shared => (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: the piece is no one else's; the heap lives while a piece of it
+    // is taken.
+    let placed = unsafe { device.CreatePlacedResource(&heap, piece.start, &desc, state, None, &mut made) };
+    let Some(made) = placed.ok().and(made) else {
+        lock(pool).give(piece, now());
+        return None;
+    };
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the whole of a CPU-visible buffer.
+    if unsafe { made.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
+        lock(pool).give(piece, now());
+        return None;
+    }
+    if again {
+        // SAFETY: the mapping holds `size` bytes, ours alone.
+        unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize) };
+    }
+    give_back_to(&made, piece, pool);
+    CUT_BUFFERS[kind as usize].fetch_add(1, Ordering::Relaxed);
+    Some((made, data.cast()))
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -466,6 +594,8 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    /// The pool the piece goes back to ([`TEXTURES`], or a buffer pool).
+    to: &'static Mutex<Pool<ID3D12Heap>>,
 }
 
 struct Methods([*const (); 3]);
@@ -502,8 +632,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            if std::ptr::eq(gone.to, &TEXTURES) {
+                HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+            }
+            lock(gone.to).give(gone.piece, now());
         }
         left
     }
@@ -530,8 +662,14 @@ fn made_now(texture: &ID3D12Resource) {
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+    give_back_to(texture, piece, &TEXTURES);
+}
+
+/// Makes `texture` (a texture or a buffer) give `piece` back to `to` when
+/// the last reference to it goes.
+fn give_back_to(texture: &ID3D12Resource, piece: Piece, to: &'static Mutex<Pool<ID3D12Heap>>) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, to }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
