@@ -94,12 +94,15 @@ powershell -ExecutionPolicy Bypass -File scripts\play-nezon.ps1 -Game 'D:\Games\
 | `-Preset coolfox` (default) / `none` | The tuned switch set below, or plain defaults |
 | `-Console series-s` | Series S profile (default is Series X, 1440p inside) |
 | `-Cache <dir>` / `-Data <dir>` | Shader/pipeline cache and save folders |
-| `-NoWarm` | Skip pre-building last session's pipelines after a new build or driver |
+| `-NoWarm` | Skip the shader preload after a new build or driver |
+| `-Preload` | Preload shaders even when the build and driver haven't changed |
 | `-GpuMarkers` | Named ranges for Nsight Graphics (uses the diagnostics build) |
 
-On the first run of a new build or driver the script runs `victory warm --used`
-at idle priority first, so the driver's cache already holds the pipelines the
-last sessions drew with and the game stutters less.
+On the first run of a new build or driver (or with `-Preload`) the game first
+preloads shaders in its own process (`VICTORY_PRELOAD=1`): it translates every
+shader into the cache, then makes the pipelines earlier sessions drew with, so
+the driver's cache already holds them and the game stutters less. The window
+caption shows shader status while this runs (`VICTORY_SHADER_STATUS`).
 
 The log goes to `%TEMP%\ztrx.log`.
 
@@ -191,6 +194,11 @@ architecture notes, the bug journal and findings.
 - `unified`: the same line without the launcher merge.
 - `dlss-framegen`: DLSS and Frame Generation on top of `unified`.
 - `nezon-launcher`: the launcher's own history.
+- `fox-ports`: switches ported from foxhound v0.8.2 (all off; under test).
+- `pipeline-pieces`: pipelines built from loose pieces, from VIctory-NVIDIA-RT (off; under test).
+- `rt-hw-clean`: hardware ray walks and memory serving from a Linux ray-tracing fork (off; tested and not adopted).
+
+See [PROGRESS.md](PROGRESS.md) for what's done, what's being worked on, and what's next.
 
 ## Assets and legal
 
@@ -223,13 +231,17 @@ Nezon stands on the work of everyone below. Thank you.
   avatarmanz: texture pool, safe copies, relay fetch on a copy queue, heap
   buffer pass, fast cores and process priority.
 - **fxceless**: the fork whose core/priority work VIctory-7900XTX built on.
-- **foxhound** (readmet3xt-lab) and **VIctory-NVIDIA** (trustno1-coder): the
+- **foxhound** (readmet3xt-lab): host float forms, plane re-upload skip, real VRAM room, bury-aside and leave-out switches (branch `fox-ports`); and **VIctory-NVIDIA** (trustno1-coder): the
   DLSS / Frame Generation integration through Streamline, the NVIDIA static
   sampler fix and wave fixes for 32-lane GPUs.
 - **VIctory-Hydra** (ToLIManl): VRAM pool gate and memory fixes, write
   tracking guards and journal.
 - **VIctory-Belobug AMD fork** (Belobug): probe colour filter, Series S
   resolution and frame-rate patches.
+- **victory-ayu**: buffer pool, card-only UAV buffers, refresh memo, retire batching and the placed-view shape cache (all off by default).
+- **Whiplash (NVIDIA)**: the shader preload and the caption's shader status.
+- **VIctory-NVIDIA-RT**: pipelines from loose pieces (branch `pipeline-pieces`).
+- A **Linux hardware ray-tracing fork**: hardware ray walks and memory serving (branch `rt-hw-clean`).
 - **coastingVI**: pool block retiring, DirectStorage worker settings, NaN
   guard and the reflected-glass role (all off by default).
 - **CodeWalker** (gta6 branch): the RPF9 and texture database formats the
