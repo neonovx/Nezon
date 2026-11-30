@@ -1,128 +1,242 @@
-# VIctory on an RX 7900 XTX
+# Nezon
 
-## Run the codec_d Windows build
+Nezon is a personal fork of [VIctory](https://github.com/Marvisak/VIctory), a
+compatibility layer that runs an Xbox Series title natively on Windows from a
+dump of the game that you made yourself. It is not an emulator of the whole
+console: the title's x64 code runs directly on the PC, while VIctory supplies
+the system libraries it calls and translates its GPU work (console shader
+programs, command lists, memory layout) to Direct3D 12.
 
-Download and extract the Windows x64 ZIP from the [private releases](https://github.com/codec-d/cool_fox/releases/latest). Open PowerShell in the extracted folder and point the launcher at your own complete Xbox dump.
+Nezon collects work from several community forks of VIctory into one tree,
+adds its own fixes, and is tuned for long play sessions on a desktop PC
+(tested on an RTX 4090 and an RX 7900 XTX, Windows 11, 64 GB of RAM).
+
+**This repository contains no game files, code or assets.** You need your own
+legally obtained copy of the game. The project is not affiliated with or
+endorsed by the game's developer, its publisher, or Microsoft. See
+[Assets and legal](#assets-and-legal).
+
+## Requirements
+
+- Windows 10 or 11, x64, a CPU with AVX2.
+- A Direct3D 12 GPU with shader model 6.6 and mesh shaders, and a recent driver.
+  12 GB of VRAM or more; the open world is happiest with 16 GB or more.
+- 32 GB of RAM at least, **64 GB recommended** (the title commits 40 GB or more).
+- Rust (the toolchain is pinned in `rust-toolchain.toml`, so `rustup` fetches it),
+  the MSVC C++ build tools and a Windows SDK.
+- Your own complete dump of the title.
+- Optional, for DLSS / Frame Generation: an NVIDIA RTX GPU and the
+  [Streamline SDK](https://github.com/NVIDIA-RTX/Streamline) (v2.14.16 tested).
+  Its binaries are NVIDIA's and are **not** part of this repository.
+
+## Build
+
+```powershell
+git clone <this repository>
+cd Nezon
+# BCPack format tables (not tracked here): fetched from upstream VIctory and hash-checked
+powershell -ExecutionPolicy Bypass -File .\Initialize-FormatTables.ps1
+# The play build: release, mimalloc allocator
+cargo build --release --locked -p victory --features mimalloc
+```
+
+Other profiles:
+
+| Build | Command | Output |
+|---|---|---|
+| Play (default) | `cargo build --release --locked -p victory --features mimalloc` | `target\release\victory.exe` |
+| Diagnostics (frame stats, GPU markers, allocator counts) | `cargo build --locked --profile diag -p victory --features diagnostics` | `target\diag\victory.exe` |
+| DLSS / Frame Generation | check out the `dlss-framegen` branch, then the play build | `target\release\victory.exe` |
+
+`mimalloc` and `diagnostics` don't go together (diagnostics counts blocks with
+its own allocator).
+
+## Run
+
+Point VIctory at your dump, either with an environment variable or with a
+`victory.toml` copied from `victory.example.toml` (it's git-ignored, and every
+path must be outside the repository):
 
 ```powershell
 $env:VICTORY_GAME_DIR = 'D:\Games\MyDump'
-.\Play-VIctory.cmd pareto-residency
 ```
 
-The launcher selects Series S and the RTX-tested residency settings. It builds its shader cache locally under `%LOCALAPPDATA%\VIctory\cache-pareto`. Set `VICTORY_CACHE_DIR` to reuse an existing cache outside the checkout. Windows x64, an AVX2 CPU, and a Direct3D 12 GPU with shader model 6.6 and mesh shader support are required.
+### The launcher
 
-To build from this checkout, install the pinned Rust toolchain and the MSVC C++ build tools with a Windows SDK, then run `cargo build --release --locked -p victory`. The same launcher finds `target\release\victory.exe`. The sections below describe the upstream AMD fork and its separate launcher.
+Double-click `launcher\Launch.cmd`. It's a small WinForms window (nothing to
+install) over `scripts\play-nezon.ps1`:
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
-that runs an Xbox Series title natively on Windows from files the user supplies.
-This one is about **speed on AMD RDNA 3**: the world at 30 frames a second on
-one PC, without giving up the picture. It is not there yet.
+- **PLAY** runs `target\release\victory.exe` with the tuned preset (below).
+- **Save** is the save picker. "Your own save" plays your normal save folder as
+  it is. Any other choice (a save from `tests.json`, a folder you browse to, a
+  zip of save slots) is copied first and the copy is played, so the original is
+  never written. "Fresh copy each run" decides whether a copy keeps its
+  progress between runs.
+- **Tests** lists queued experiment runs from `launcher\tests.json` (exe,
+  variables, arguments, and what to look for). **Copy as PowerShell** gives the
+  same run as commands.
+- **Save log** keeps the run's log under `launcher\logs\` (git-ignored).
+- **DLSS Frame Generation** turns on when `tests.json`'s `framegen` entry points
+  at a DLSS build and a Streamline folder holding `sl.interposer.dll`.
+- A lock file stops a launch while a benchmark or capture script is using the
+  GPU, and the other way round.
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's developer
-or publisher.
+See [launcher/README.md](launcher/README.md) for details.
 
-## Where it stands (2026-11-25)
+### From PowerShell
 
-Tested on one machine only: Windows 11, Intel i9-12900K, 64 GB RAM, Radeon
-RX 7900 XTX, 1440p, the Series X profile.
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\play-nezon.ps1 -Game 'D:\Games\MyDump\<title exe>'
+```
 
-| | |
+| Parameter | Meaning |
 |---|---|
-| Menus, videos, loading screens | 30 fps |
-| Prologue, indoors | 50-75 ms a frame (13-20 fps) |
-| First mission with the boat | 46-53 ms (19-22 fps) |
-| Street chase with many cars and people | 100-165 ms (6-10 fps), single frames far longer |
-| Outdoors on foot, the camp | 60-90 ms |
-| Flying | 42-57 ms |
-| Longest session so far | 41 minutes, no crash |
-| Memory | 40-46 GB of private memory: **64 GB of RAM recommended** |
+| `-Preset coolfox` (default) / `none` | The tuned switch set below, or plain defaults |
+| `-Console series-s` | Series S profile (default is Series X, 1440p inside) |
+| `-Cache <dir>` / `-Data <dir>` | Shader/pipeline cache and save folders |
+| `-NoWarm` | Skip pre-building last session's pipelines after a new build or driver |
+| `-GpuMarkers` | Named ranges for Nsight Graphics (uses the diagnostics build) |
 
-It started at 280 ms a frame in the same scenes two days earlier.
+On the first run of a new build or driver the script runs `victory warm --used`
+at idle priority first, so the driver's cache already holds the pipelines the
+last sessions drew with and the game stutters less.
 
-What is known to be wrong:
+The log goes to `%TEMP%\ztrx.log`.
 
-- Trees, plants and far buildings flicker outdoors in some places.
-- Rooms with little direct light are too dark without `-RayTracing`.
-- Textures of what just came into view appear late while the title streams.
-- The first run with a new driver or a new build stutters while the driver makes
-  pipelines (`victory warm` makes them ahead).
-- Recording a frame in the world makes the title's own watchdog end it.
+## Switches
 
-## How to run it
+Behaviour is controlled by environment variables. Almost every experiment is
+**off by default**, so an unset variable means "as upstream". The play script
+only fills in variables you haven't already set, so anything you set wins.
 
-You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
-model 6.6 and mesh shaders, Rust (the toolchain is pinned), the MSVC build
-tools, and your own dump of the title.
+### The play preset (`-Preset coolfox`)
 
-```powershell
-git clone https://github.com/avatarmanz/VIctory-7900XTX
-cd VIctory-7900XTX
-copy victory.example.toml victory.toml      # then set your paths, outside this folder
-cargo build --locked --profile diag -p victory --features diagnostics
-scripts\play.ps1 -Exe <path of your copy's executable>
-```
+| Variable | Value | What it does |
+|---|---|---|
+| `VICTORY_THIN` | 1 | Thin command-list translation (also required by Frame Generation) |
+| `VICTORY_TEXTURE_NO_WAIT` | 1 | Textures don't stall a frame while they are made |
+| `VICTORY_UPLOAD_AHEAD`, `VICTORY_LEVELS_ON_DEMAND` | 1 | Stream texture levels ahead and on demand |
+| `VICTORY_TEXTURE_ROOM_PERCENT` | 95 | Textures may use 95% of the card's memory budget |
+| `VICTORY_PIPELINE_BOOK` | 1 | Remember the pipelines each run used, for `victory warm --used` |
+| `VICTORY_RELAY`, `VICTORY_RELAY_COPY` | 2, 1 | Fetch GPU results back over a copy queue of their own |
+| `VICTORY_JOIN_COPIES`, `VICTORY_JOIN_PARTS` | 1, 8 | Batch the title's small copies |
+| `VICTORY_INDIRECT_WINDOW`, `VICTORY_INDIRECT_BATCH` | 1, 2 | Batched indirect draws and dispatches |
+| `VICTORY_CARD_STEPS`, `VICTORY_CARD_REHASH_RUNS`, `VICTORY_CARD_AWAKE` | 2, 1, 1 | More of each submission done on the GPU |
+| `VICTORY_AMBIENT*` | see script | Stand-in ambient and reflections where ray tracing isn't built |
+| `SCARLETT_SKIP_TEX_MAP` | 1 | Texture pages are mapped on first touch, not up front |
+| `SCARLETT_AOT_TEXTURES` | 3 | Use ahead-of-time texture shards (see below) when they match |
+| `VICTORY_LOG` | warn | Quiet log |
 
-`scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
-something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
+### Notable fixes and features
 
-Before the first run, ahead of time (both can be stopped and go on later):
+- **mimalloc** (`--features mimalloc`): global allocator in place of the
+  Windows heap. The open world's submit thread spent about 16% of its time in
+  the heap and `VirtualAlloc`.
+- **Texture skip** (`SCARLETT_SKIP_TEX_MAP=1`): physical pages the title maps
+  for textures are left unmapped on the host until something touches them. The
+  runtime's own reads of deferred memory go through a safe view, and faults are
+  counted and logged.
+- **AOT texture shards** (`SCARLETT_AOT_TEXTURES`: `1` observe, `2` verify,
+  `3` use): textures detiled offline from your own dump by the separate GameBuild
+  toolkit are read from shard files instead of being detiled from title memory.
+  A texture is only taken from a shard when its smallest level matches exactly;
+  on any doubt it's detiled as before. Inputs: `SCARLETT_ASSET_DIR` (shards) and
+  `SCARLETT_GAME_DIR` (your dump). Without shards, leave it unset or `0`.
+  `SCARLETT_AOT_SHADERS` / `SCARLETT_AOT_DIR` do the same for pre-translated
+  shaders.
+- **DLSS and DLSS Frame Generation** (branch `dlss-framegen`): through NVIDIA
+  Streamline, using the title's FidelityFX inputs (depth, motion vectors,
+  jitter). `VICTORY_DLSS=1`, `VICTORY_FRAMEGEN=1` (needs `VICTORY_THIN=1`),
+  `VICTORY_DLSS_MODE`, `VICTORY_NATIVE_1440P=1`, and `VICTORY_STREAMLINE_DIR`
+  pointing at your Streamline `bin\x64`. `victory upscaler-check` reports what
+  your GPU and driver support. Off: nothing changes.
+- **Save picker** in the launcher, which only ever plays copies of saves other
+  than your own.
+- **Mesh shader crash fix**: bounded LDS accesses, a typed heap-slot guard, and
+  a zeroed constant buffer in place of null ones (fixed a GPU crash in an
+  indirect mesh draw).
+- **VRAM**: reserved textures are no longer cut from pooled blocks, and a pool
+  gate refuses speculative texture blocks near the budget
+  (`VICTORY_POOL_GATE`, on). Peak VRAM dropped by about 2 GB in testing.
+- **Write tracking** from VIctory-Hydra (`VICTORY_PORT_GUARD`,
+  `VICTORY_PORT_JOURNAL`, on by default; `=0` turns them off).
+- **NVIDIA sampler fix**: pipelines with static samplers are built rather than
+  loaded from the pipeline library, and samplers are created in a fixed order
+  (`VICTORY_SAMPLER_ORDER`), fixing unfiltered colour grading on NVIDIA drivers.
+- **Paired Wave64**: wave64 console compute programs run two console lanes per
+  host lane on 32-lane GPUs, with `VICTORY_LOOPS_WAVE` for dark water tiles.
+- **Frame-time warnings**: a frame of 250 ms or more is logged with its
+  preparation / GPU wait / copy-back split and the pipelines compiled in it.
 
-```powershell
-target\diag\victory.exe shaders <the shader archives>   # every shader translated, minutes
-target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
-```
+Many more switches exist for measurement and experiments; `git log` explains
+each one, with measurements, in the commit that added it. `docs/` holds the
+architecture notes, the bug journal and findings.
 
-Commands, debugging switches and upstream's own description:
-[docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
-described in a comment where it is read.
+## Repository layout
 
-## What is different here
+| Path | Contents |
+|---|---|
+| `apps/victory` | The `victory` executable (run, warm, translate, upscaler-check, ...) |
+| `crates/victory-gpu` | Command lists, resources, textures, pipelines, D3D12 host |
+| `crates/victory-shader` | Console shader to DXIL translator |
+| `crates/victory-hle` | System libraries the title imports |
+| `crates/victory-formats` | File and texture formats (BCPack, tiling, ...) |
+| `launcher/` | The GUI launcher and test queue |
+| `scripts/` | Play, benchmark, capture and summary scripts |
+| `docs/` | Architecture, asset policy, findings, bug journal; the upstream cool_fox README |
 
-In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
+## Branches
 
-- **List calls are written down, not carried out, on the title's threads**
-  (`VICTORY_THIN`): eight threads of ours translate them.
-- **Submissions are prepared by a thread of ours and joined**
-  (`VICTORY_ASYNC_SUBMIT`, `VICTORY_JOIN_PARTS`), with what can be spread over
-  threads spread: refreshes, compares (AVX2), descriptor records, landings.
-- **What shaders wrote comes back beside the write guards**, by the dwords that
-  changed, on a thread of its own (`VICTORY_RELAY`, `VICTORY_LAND`).
-- **Buffer fills that need bytes still on the card are done on the card**
-  (`VICTORY_CARD_STEPS`) instead of waiting for it.
-- **The title's writes are caught more cheaply**: one view opened at a fault,
-  blocks that rest, places in the title's code that look before they write.
-- **Textures go up on a copy queue of their own** and a slot shows one only after
-  its upload ran, which also ended a device loss that came every 15 minutes or so.
-- **Boats float**: textures that shaders write and the title's CPU reads go back
-  to title memory (from fxceless and Geckomacabre, on by default here).
-- **Frame record and replay** with per-pass times and shader variants compared
-  turn by turn ([docs/replay.md](docs/replay.md)).
+- `main`: the play tree (Nezon's `unified` line plus the launcher).
+- `unified`: the same line without the launcher merge.
+- `dlss-framegen`: DLSS and Frame Generation on top of `unified`.
+- `nezon-launcher`: the launcher's own history.
+
+## Assets and legal
+
+- Nothing from the game is stored here: no executables, assets, shader dumps,
+  extracted tables, saves, captures or screenshots. `.gitignore` and the
+  `cargo xtask policy` check in the pre-commit hook enforce this; see
+  [docs/asset-policy.md](docs/asset-policy.md).
+- The one exception upstream VIctory makes is the BCPack format's constant
+  tables (`crates/victory-formats/src/bcpack-tables.bin`). This repository
+  doesn't track it; `Initialize-FormatTables.ps1` fetches it from upstream
+  VIctory and checks its hash. The licence below does not cover it.
+- Logs, caches, shader caches, saves and pipeline books live outside the
+  repository (`%LOCALAPPDATA%`, `%TEMP%`) and must stay there.
+- NVIDIA DLSS / Streamline binaries are not included. Get them from NVIDIA
+  under NVIDIA's licence.
+- Use this only with a copy of the game you own.
 
 ## Credits
 
-This is a tree of other people's work with more on top. The history is kept, and
-commits taken from elsewhere name the commit and its author.
+Nezon stands on the work of everyone below. Thank you.
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end and
-  the shader recompiler.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: the fork
-  this one started from, and the people whose pull requests it carries.
-- **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
-  cube gradients, sparse textures.
-- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
-  the ambient light idea, pipeline workers, and work by romainhedouin.
-- **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
-- **[myokex/victory-amd](https://github.com/myokex/victory-amd)**: the guard over
-  every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
-  reads into title memory.
-- **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
-- **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
-  title behaves under another layer; no code of it is here.
-- This fork's changes were made with [Claude Code](https://claude.com/claude-code).
+- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak: the original
+  compatibility layer this all descends from.
+- **victory-world-runtime** by Cleverdee, and **DexNom Runtime** (dexnom):
+  the runtime line Nezon started from (via the ZTRX snapshot), including the
+  Series S picture path and AMD submission fixes.
+- **[cool_fox](https://github.com/codec-d/cool_fox)** by codec-d: the tree
+  Nezon was rebased on (VIctory-7900XTX plus RTX residency work).
+- **[VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)** by
+  avatarmanz: texture pool, safe copies, relay fetch on a copy queue, heap
+  buffer pass, fast cores and process priority.
+- **fxceless**: the fork whose core/priority work VIctory-7900XTX built on.
+- **foxhound** (readmet3xt-lab) and **VIctory-NVIDIA** (trustno1-coder): the
+  DLSS / Frame Generation integration through Streamline, the NVIDIA static
+  sampler fix and wave fixes for 32-lane GPUs.
+- **VIctory-Hydra** (ToLIManl): VRAM pool gate and memory fixes, write
+  tracking guards and journal.
+- **VIctory-Belobug AMD fork** (Belobug): probe colour filter, Series S
+  resolution and frame-rate patches.
+- **coastingVI**: pool block retiring, DirectStorage worker settings, NaN
+  guard and the reflected-glass role (all off by default).
+- **CodeWalker** (gta6 branch): the RPF9 and texture database formats the
+  GameBuild toolkit reads, which the AOT texture shards depend on.
 
-## License
+If your work is in here and you're missing from this list, please open an issue.
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not
-covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+## Licence
+
+GPL-3.0-or-later, as upstream. See [LICENSE](LICENSE).

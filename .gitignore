@@ -83,3 +83,22 @@ crates/victory-formats/src/bcpack-tables.bin
 /bench/*.log
 /bench/*.log.out
 /shots/
+
+# Logs, screenshots, videos and saves never belong here
+*.log
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.webm
+*.mkv
+*.nvsight-gpu-trace
+*.ngfx-capture
+*.nv-gpudmp
+/savefiles/
+/saves/
+# NVIDIA Streamline / DLSS SDK files
+/streamline*/
+sl.*.dll
+nvngx_*.dll
+
