@@ -579,8 +579,67 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
-    drop(done);
+    // Dropped by a thread of their own with `VICTORY_BURY_ASIDE=1` (off by
+    // default: here, as before). Port of foxhound v0.8: the caller is the
+    // thread that lands flights and tells the title the card is done; in
+    // their timelines its "telling the title" stage took 15 to 27 ms ten
+    // times in 2.4 s (a million slot references a second released here, and
+    // at a scene's start ~4,700 objects whose release frees their memory),
+    // and the title's blocking waits stood behind it (533 ms with 12 stalls
+    // -> ~100 ms with none or one, in 60 frames). Dropped later is as safe as
+    // dropped now: nothing names them any more. But not much later, as what
+    // waits holds card memory: past [`BURY_MOST`] waiting the caller drops
+    // its own.
+    static ASIDE: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>>> = OnceLock::new();
+    let aside = ASIDE.get_or_init(|| {
+        if !std::env::var_os("VICTORY_BURY_ASIDE").is_some_and(|v| v == "1") {
+            return None;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        std::thread::Builder::new()
+            .name("victory-bury".into())
+            .spawn(move || {
+                for gone in receiver {
+                    let n = gone.len() as u64;
+                    drop(gone);
+                    BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(sender))
+    });
+    match aside {
+        Some(sender) if BURY_WAITING.load(Ordering::Relaxed) < BURY_MOST => {
+            let n = done.len() as u64;
+            BURY_WAITING.fetch_add(n, Ordering::Relaxed);
+            if let Err(back) = sender.lock().unwrap_or_else(|e| e.into_inner()).send(done) {
+                BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
+                drop(back.0);
+            }
+        }
+        _ => {
+            if aside.is_some() {
+                let n = BURY_BEHIND.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_multiple_of(1000) {
+                    tracing::info!(
+                        times = n,
+                        waiting = BURY_WAITING.load(Ordering::Relaxed),
+                        "retired objects dropped by the caller: the thread that drops them is behind (VICTORY_BURY_ASIDE)"
+                    );
+                }
+            }
+            drop(done);
+        }
+    }
 }
+
+/// Retired objects handed to the thread that drops them and not dropped yet
+/// ([`bury`]), and how often the caller dropped its own because more than
+/// [`BURY_MOST`] waited.
+static BURY_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BURY_BEHIND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Some fifty frames' worth of what a frame retires.
+const BURY_MOST: u64 = 1_000_000;
 
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
@@ -1014,6 +1073,8 @@ fn create() -> windows::core::Result<Host> {
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            // (VICTORY_HOST_FLOAT, from foxhound: off unless asked for.)
+            victory_shader::emit::set_host_nvidia(crate::indirect::nvidia(&device));
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

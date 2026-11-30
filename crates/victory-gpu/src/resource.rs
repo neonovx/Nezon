@@ -1708,9 +1708,48 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
-        Some([budget, used, ..]) => weighed(budget, used) < budget / 100 * room_percent(),
+        Some([budget, used, ..]) => {
+            let credited = weighed(budget, used) < budget / 100 * room_percent();
+            // The card's memory in use as the system counts it, with what
+            // lies free in texture blocks (`VICTORY_ROOM_REAL=1`; off by
+            // default, as before). The weighing above takes free pieces of
+            // texture blocks for room, which they are only for a texture
+            // that fits a hole: with the card at its budget the system moves
+            // its memory into the PC's (Nezon's 24 GB meltdown run, foxhound
+            // #27/#29 device hangs). With the switch there is no room while
+            // what is in use is within 256 MB of the budget (foxhound v0.8).
+            if credited && used + REAL_MARGIN > budget && room_real() {
+                let n = ROOM_REAL.fetch_add(1, Relaxed) + 1;
+                if n == 1 || n.is_multiple_of(20_000) {
+                    tracing::info!(
+                        times = n,
+                        in_use_mb = used >> 20,
+                        budget_mb = budget >> 20,
+                        free_in_blocks_mb = crate::pool::texture_room() >> 20,
+                        "no room for textures: the card's memory in use is within 256 MB of its budget, free pieces of texture blocks aside (VICTORY_ROOM_REAL=1)"
+                    );
+                }
+                return false;
+            }
+            credited
+        }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// See [`room`] (`VICTORY_ROOM_REAL`).
+#[cfg(windows)]
+const REAL_MARGIN: u64 = 256 << 20;
+
+/// [`room`]'s answers turned to no by [`REAL_MARGIN`].
+#[cfg(windows)]
+static ROOM_REAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_ROOM_REAL=1` (off by default): see [`room`].
+#[cfg(windows)]
+fn room_real() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOM_REAL").is_some_and(|v| v == "1"))
 }
 
 /// One texture pool block (`crate::pool::BLOCK`).

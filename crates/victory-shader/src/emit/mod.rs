@@ -120,7 +120,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -278,6 +278,32 @@ pub fn rdna_float() -> u32 {
     })
 }
 
+/// On an NVIDIA host ([`set_host_nvidia`]): which of [`rdna`]'s forms are
+/// written all the same, each kept only where it gives the console's result to
+/// the bit on the card; the legacy product then asks its factors whether one
+/// is 0 even where they are bounded ([`rdna::ZERO_SIGN`]), so its zeros are
+/// the hardware's. Never [`rdna::FRACT`]. `VICTORY_HOST_FLOAT`: a set of those
+/// bits (decimal or `0x` hex), `all` for [`HOST_FLOAT_ALL`] (23); unset or `0`:
+/// none, as before. Port of foxhound v0.8.2: on an RTX 4070 SUPER near its
+/// memory budget, replays of a night city frame took 8 to 10 ms less GPU time
+/// (`CS_GatherRaymarchedLocalLightsClassified30` 5.0 -> 1.2 ms, the tiled
+/// lighting `TL_PS_NoDir` 4.1 -> 0.2 ms); in other replays no change.
+///
+/// Part of the translation: the shader cache keys on it ([`host_settings`]).
+pub fn host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_HOST_FLOAT").ok();
+        if value.as_deref().map(str::trim).is_some_and(|v| v.eq_ignore_ascii_case("all") || v.eq_ignore_ascii_case("on")) {
+            return HOST_FLOAT_ALL;
+        }
+        parse_set(value.as_deref(), 0, HOST_FLOAT_ALL)
+    })
+}
+
+/// What [`host_float`] may hold.
+pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
@@ -293,6 +319,10 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// With [`LEGACY`], +0 where a factor is 0 (as the hardware's zero), and
+    /// the product as it rounds elsewhere: no plain product of bounded
+    /// factors (only [`super::host_float`]).
+    pub const ZERO_SIGN: u32 = 16;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
