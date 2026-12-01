@@ -703,7 +703,16 @@ impl Host {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 refused(why);
-                let _ = why;
+                // (Release builds too, each reason at its 1st, 2nd, 4th.. time.)
+                {
+                    static SAID: std::sync::Mutex<Option<std::collections::HashMap<&'static str, u64>>> = std::sync::Mutex::new(None);
+                    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+                    let n = said.get_or_insert_with(Default::default).entry(why).or_insert(0);
+                    *n += 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(n = *n, why, frame = crate::frame::current(), "steps of a submission not done on the card: it waits for flights");
+                    }
+                }
                 None
             }
         }
