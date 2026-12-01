@@ -18,8 +18,15 @@ $root = Split-Path $PSScriptRoot -Parent
 if (-not $Exe) { $Exe = Join-Path $root "target\diag\victory.exe" }
 $game = "F:\xboxgame1234\game_scarlett_master.exe"
 $lock = "F:\ProjectModding\GAME_RUN.lock"
-while (Test-Path $lock) { Start-Sleep 15 }
-Set-Content $lock "shots.ps1 $Label $(Get-Date -Format s)" -Encoding utf8
+# Taken atomically (CreateNew fails if another script holds it): two scripts that both saw it
+# free used to start two games at once.
+while ($true) {
+    try {
+        $f = [IO.File]::Open($lock, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        $b = [Text.Encoding]::UTF8.GetBytes("shots.ps1 $Label $(Get-Date -Format s) pid=$PID")
+        $f.Write($b, 0, $b.Length); $f.Close(); break
+    } catch { Start-Sleep 15 }
+}
 $out = Join-Path $root "shots\$((Get-Date).ToString('yyyyMMdd_HHmmss'))_$Label"
 New-Item -ItemType Directory -Force $out | Out-Null
 try {
@@ -32,7 +39,7 @@ try {
         $fast = @{ VICTORY_AMBIENT_AIR='1.5'; VICTORY_TEXTURE_NO_WAIT='1'; VICTORY_RELAY='2'; VICTORY_WIDE_BACK='1'
             VICTORY_CARD_REHASH_RUNS='1'; VICTORY_JOIN_COPIES='1'; VICTORY_INDIRECT_WINDOW='1'; VICTORY_RELAY_COPY='1'
             VICTORY_CARD_STEPS='2'; VICTORY_INDIRECT_BATCH='2'; VICTORY_MAP_THREADS='1'; VICTORY_CARD_AWAKE='1'
-            VICTORY_SHOW_AFTER='1'; VICTORY_AMBIENT='1.4'; VICTORY_AMBIENT_SKY='3'; VICTORY_AMBIENT_REFLECT_GLASS='1'; VICTORY_AMBIENT_SPECULAR='0.8,0.6,3'; VICTORY_THIN='1'; VICTORY_JOIN_PARTS='8'
+            VICTORY_SHOW_AFTER='1'; VICTORY_AMBIENT='1.1'; VICTORY_AMBIENT_SKY='3'; VICTORY_AMBIENT_REFLECT_GLASS='1'; VICTORY_AMBIENT_SPECULAR='0.8,0.6,3'; VICTORY_THIN='1'; VICTORY_JOIN_PARTS='8'
             VICTORY_UPLOAD_AHEAD='1'; VICTORY_LEVELS_ON_DEMAND='1'; VICTORY_CARD_BUFFERS_MIN_KB='64' }
         foreach ($k in $fast.Keys) { Set-Item "Env:$k" $fast[$k] }
     }
