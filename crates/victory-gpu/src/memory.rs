@@ -106,6 +106,23 @@ const BACK: u64 = 256 << 10;
 /// pages there are in the first seconds (run light-4).
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
+
+/// The faulted pages a run takes in all: [`FAULTS_ALL`], or
+/// `VICTORY_MEMORY_FAULT_PAGES=<pages>` (read once; unset or not a number:
+/// as before). A full ray-traced run spent the 2,048 and then touched some
+/// 170 pages a frame that had no copy, each access reading 0 (Nezon-rt bench
+/// fo-diag-rt, 2026-12-01). Broadside-RT's fast set asks 40,000; the pages
+/// held in all stay bounded by [`MOST`] whatever this says.
+fn faults_all() -> usize {
+    static ALL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| {
+        let asked = std::env::var("VICTORY_MEMORY_FAULT_PAGES").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        if let Some(n) = asked {
+            tracing::info!(pages = n, "faulted title pages taken in all (VICTORY_MEMORY_FAULT_PAGES)");
+        }
+        asked.unwrap_or(FAULTS_ALL)
+    })
+}
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -709,7 +726,7 @@ impl Memory {
         pages.sort_unstable();
         let mut made = 0;
         for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+            if made < FAULTS && self.faulted < faults_all() && self.copy_of(page).is_none() && self.map(page) {
                 made += 1;
                 self.faulted += 1;
                 self.bring(page, page + 1);

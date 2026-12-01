@@ -146,6 +146,10 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // The builder's two methods get wrappers when compacted sizes are
+    // answered (`VICTORY_BVH_SIZE_ANSWER=1`); every other import binds as before.
+    #[cfg(windows)]
+    let with_dlls = BuilderWatch(&with_dlls);
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -536,4 +540,32 @@ mod cpu_check_tests {
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
+}
+
+/// Binds imports of the title's acceleration-structure builder to the
+/// wrappers that answer its compacted-size queries, when they are on
+/// (`victory_hle::dxr`, `VICTORY_BVH_SIZE_ANSWER=1`; from Broadside-RT).
+#[cfg(windows)]
+struct BuilderWatch<'a>(&'a dyn victory_loader::ImportResolver);
+
+#[cfg(windows)]
+impl victory_loader::ImportResolver for BuilderWatch<'_> {
+    fn resolve(&self, dll: &str, symbol: &victory_pe::ImportSymbol) -> victory_loader::Resolution {
+        use victory_loader::{Provenance, Resolution};
+        let found = self.0.resolve(dll, symbol);
+        if let Resolution::Found {
+            address,
+            provenance: Provenance::Title,
+        } = found
+            && dll.eq_ignore_ascii_case("XboxBvhBuilder.dll")
+            && let victory_pe::ImportSymbol::Name { name, .. } = symbol
+            && let Some(wrapper) = victory_hle::dxr::hook(name, address)
+        {
+            return Resolution::Found {
+                address: wrapper,
+                provenance: Provenance::Title,
+            };
+        }
+        found
+    }
 }

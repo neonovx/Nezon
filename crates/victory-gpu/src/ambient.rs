@@ -249,7 +249,49 @@ pub(crate) fn set_specular_alpha_live(on: bool) {
 /// Whether a stand-in is on (for the diffuse light or for reflections):
 /// set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && (!crate::pipeline::builder_runs() || rt_partial())
+    (set() != Set::Off || specular().is_some())
+        && (!crate::pipeline::builder_runs() || rt_partial() || rt_band().is_some())
+}
+
+/// `VICTORY_AMBIENT_RT=<least>,<most>` (off by default; read once): with the
+/// title's rays (`VICTORY_BVH_BUILDER=1`, not `VICTORY_RT_PARTIAL`) the
+/// diffuse stand-in keeps running and holds the light the title's resolve
+/// traced between `least` and `most` times the estimate: its detail inside
+/// the band, its black rooms and blown-out shade not. Reflections and the air
+/// stay the title's. Needs `VICTORY_AMBIENT=<share>` (the estimate); with it
+/// unset-to-off or a constant the band does nothing and says so once.
+/// From Broadside-RT's ambient.rs (itself from avatarmanz/VIctory-7900XTX
+/// 77137b9, which ships 0.7,1.5). With rays the title's resolve used to be
+/// left alone whatever `VICTORY_AMBIENT` said.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Band {
+    least: f32,
+    most: f32,
+}
+
+fn parse_band(set: &str) -> Option<Band> {
+    let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0));
+    let least = parts.next().flatten()?;
+    // The top is never under the floor; a missing top is four times, as without rays.
+    let most = parts.next().flatten().unwrap_or(4.0).max(least).max(1e-3);
+    Some(Band { least, most })
+}
+
+fn rt_band() -> Option<Band> {
+    static SET: OnceLock<Option<Band>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let text = std::env::var("VICTORY_AMBIENT_RT").ok()?;
+        let Some(band) = parse_band(&text) else {
+            tracing::warn!(set = %text, "VICTORY_AMBIENT_RT is not <least>,<most>: no band");
+            return None;
+        };
+        if !matches!(set(), Set::Estimate(_)) {
+            tracing::warn!("VICTORY_AMBIENT_RT needs VICTORY_AMBIENT=<share> (the estimate): no band");
+            return None;
+        }
+        tracing::info!(least = band.least, most = band.most, "the stand-in keeps the traced indirect light in a band (VICTORY_AMBIENT_RT)");
+        Some(band)
+    })
 }
 
 /// `VICTORY_RT_PARTIAL=1` (off by default; with `VICTORY_BVH_BUILDER=1` only):
@@ -424,7 +466,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -434,7 +476,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float reflect_cap;
-    float once; float sky; float keep_sky;
+    float once; float sky; float keep_sky; float least;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -770,7 +812,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (keep_sky > 0.0) top = max(top, dot(cells[SKY].rgb, LUMA) * keep_sky * open * saturate(0.5 + 0.5 * n.y));
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
-    float3 now = max(was, found);
+    // (`least`: 1 without rays; with them, `VICTORY_AMBIENT_RT`'s floor, so
+    // the traced light keeps its own detail above that share of the estimate)
+    float3 now = max(was, found * least);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -998,6 +1042,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if matches!(role, Role::Miss | Role::Reflect | Role::ReflectGlass) && crate::pipeline::builder_runs() {
         return false;
     }
+    // With rays and only the band (`VICTORY_AMBIENT_RT`): the diffuse light
+    // alone, kept between the band's bounds; the air stays the title's.
+    let band = if crate::pipeline::builder_runs() && !rt_partial() { rt_band() } else { None };
+    if crate::pipeline::builder_runs() && !rt_partial() && (band.is_none() || !matches!(role, Role::Resolve | Role::Radiance)) {
+        return false;
+    }
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept); the keep runs for either stand-in.
     let (level, constant) = match (role, set(), specular()) {
@@ -1037,14 +1087,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 15];
+    let mut words = [0u32; 16];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = most().to_bits();
+    words[9] = band.map_or(most(), |b| b.most).to_bits();
     words[10] = air_cap.to_bits();
     // (the miss program's pass takes the kept sky's most there)
     let sky_most = specular().map_or(1.0, |s| s.sky_most);
@@ -1052,6 +1102,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[12] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[13] = sky().to_bits();
     words[14] = keep_sky().to_bits();
+    words[15] = band.map_or(1.0f32, |b| b.least).to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1059,7 +1110,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
         if let Some(depth) = views.depth {
             l.SetComputeRootDescriptorTable(1, depth);
         }

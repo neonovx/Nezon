@@ -32,6 +32,9 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+/// Compacted sizes answered at the builder's call (`VICTORY_BVH_SIZE_ANSWER=1`).
+#[cfg(windows)]
+pub mod dxr;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
