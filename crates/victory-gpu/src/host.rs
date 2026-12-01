@@ -3419,6 +3419,23 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
                             blame("a fill of upload memory", written, src, len);
+                            // (Release builds too, said at the 1st, 2nd, 4th.. time: the
+                            // diagnostics build is too slow to reach this wait.)
+                            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n.is_power_of_two() {
+                                let i = written.partition_point(|r| r.1 <= src);
+                                let (from, to) = written.get(i).copied().unwrap_or((0, 0));
+                                tracing::info!(
+                                    n,
+                                    src = format_args!("{src:#x}"),
+                                    len,
+                                    written = format_args!("{from:#x}..{to:#x}"),
+                                    gpu_read_only = crate::shadow::inside_gpu_readonly(src as u64, len as u64),
+                                    frame = crate::frame::current(),
+                                    "a fill of upload memory waits for flights: it reads title memory they declare written"
+                                );
+                            }
                         }
                         return Some(WHY_READ);
                     }
@@ -9357,7 +9374,7 @@ struct Meter {
     caption: Option<Vec<u16>>,
     /// Per frame, for the frame-times line ([`Meter::frame_time`]): the last
     /// present, each frame's ms since the line before, and the parts' counters
-    /// as they stood at the last present (preparing, GPU wait, copy-back, µs).
+    /// as they stood at the last present (preparing, GPU wait, copy-back, Âµs).
     presented: Option<std::time::Instant>,
     times: Vec<f32>,
     parts_then: [u64; 3],
