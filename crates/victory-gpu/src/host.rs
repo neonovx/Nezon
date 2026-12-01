@@ -3199,6 +3199,83 @@ fn flying() -> bool {
 /// CPU (the title's buffer copies, fills of upload memory, textures) and
 /// runs steps of ours that may read or write it anywhere; what the
 /// flights' shaders write is not there yet.
+/// `VICTORY_FILL_FORWARD=1` (off by default): a fill of upload memory that
+/// reads only bytes a copy at its place earlier in the same submission
+/// writes ([`place`]) reads them at the copy's source instead, where the
+/// copy takes its source on the CPU and no flight in the air may write that
+/// source.
+///
+/// Why: with full ray tracing and `VICTORY_GPU_RO_SKIP=1`, one fill of 400
+/// bytes a frame (at the same place every frame, in the 174 MB heap's pools)
+/// still waited for every flight, 5-50 ms: the flights declare the pools
+/// written, and card steps refuse it because the copy at its place writes
+/// what it reads (run ro-on-3). At its place in the list the fill reads what
+/// the copy wrote: the copy's source bytes, which are the CPU's and already
+/// what the copy takes at submission.
+///
+/// What it assumes: nothing between the copy and the fill writes the copy's
+/// destination or source (another copy or a step of ours stops it), and the
+/// copy is the last before the fill that writes those bytes.
+fn forward_fills(runs: &[&HostList]) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_FILL_FORWARD").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let written = {
+        let line = line();
+        if line.written.is_empty() {
+            return;
+        }
+        line.written.clone()
+    };
+    // Copies at their place seen so far in the submission's order:
+    // (dst, src, len), the source taken on the CPU and no flight writing it.
+    let mut placed: Vec<(usize, usize, usize)> = Vec::new();
+    let mut forwarded = 0u64;
+    for list in runs {
+        let mut deferred = list.deferred();
+        for step in deferred.copies.iter_mut() {
+            match step {
+                Step::Placed(p) => {
+                    // A later copy over the same bytes replaces what is known.
+                    placed.retain(|&(d, s, l)| !meet((d, d + l), (p.dst, p.dst + p.len)) && !meet((s, s + l), (p.dst, p.dst + p.len)));
+                    if p.source_taken() && !touches(&written, p.src, p.src + p.len) {
+                        placed.push((p.dst, p.src, p.len));
+                    }
+                }
+                Step::Copy(dst, _, len) => {
+                    let (dst, len) = (*dst, *len);
+                    placed.retain(|&(d, s, l)| !meet((d, d + l), (dst, dst + len)) && !meet((s, s + l), (dst, dst + len)));
+                }
+                Step::Run(_) => placed.clear(),
+                Step::Fill(_, src, len, _) => {
+                    let (from, n) = (*src, *len);
+                    if n > 0
+                        && touches(&written, from, from + n)
+                        && let Some(&(d, s, _)) = placed.iter().rev().find(|&&(d, _, l)| d <= from && from + n <= d + l)
+                    {
+                        *src = s + (from - d);
+                        forwarded += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if forwarded > 0 {
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SAID.fetch_add(forwarded, Ordering::Relaxed) + forwarded;
+        if (n - forwarded..n).any(|k| (k + 1).is_power_of_two()) {
+            tracing::info!(n, frame = crate::frame::current(), "fills read a copy's source instead of its destination (VICTORY_FILL_FORWARD=1)");
+        }
+    }
+}
+
+/// Whether two ranges (from, to) share a byte.
+fn meet(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let (written, copies) = {
         let line = line();
@@ -6005,6 +6082,9 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
+        if late {
+            forward_fills(runs);
+        }
         let own = if late { self.card_steps(runs) } else { None };
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
@@ -9374,7 +9454,7 @@ struct Meter {
     caption: Option<Vec<u16>>,
     /// Per frame, for the frame-times line ([`Meter::frame_time`]): the last
     /// present, each frame's ms since the line before, and the parts' counters
-    /// as they stood at the last present (preparing, GPU wait, copy-back, Âµs).
+    /// as they stood at the last present (preparing, GPU wait, copy-back, Ã‚Âµs).
     presented: Option<std::time::Instant>,
     times: Vec<f32>,
     parts_then: [u64; 3],
