@@ -127,3 +127,5 @@ pub use watch::{
     title_memory_remapping, title_memory_remapping_ranges, remap_ranges, Remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };
+#[cfg(windows)]
+pub use shadow::{title_memory_write_combined, wc_no_back};

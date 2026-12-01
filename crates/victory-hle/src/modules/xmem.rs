@@ -133,7 +133,11 @@ fn virtual_alloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. Whether the
+            // part is write-combined is noted all the same (`VICTORY_WC_NO_BACK`).
+            if !base.is_null() && asked & 0x400 != 0 {
+                victory_gpu::title_memory_write_combined(base as usize, size);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -198,6 +202,11 @@ fn virtual_alloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    // Write-combined (the console's 0x400): memory the title's CPU writes and
+    // does not read (`VICTORY_WC_NO_BACK`).
+    if !at.is_null() && asked & 0x400 != 0 {
+        victory_gpu::title_memory_write_combined(at as usize, size);
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
@@ -2090,6 +2099,76 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ok &= !matches!(slice, Some(None));
             touched.insert(to);
             ops.push(Op::new(to, slice.flatten()));
+            at += 1;
+        }
+        let touched: Vec<(usize, usize)> = ops.iter().map(|op| (op.at, PAGE)).collect();
+        let _changing = physical.remapping(&touched);
+        ok &= change(&mut physical, ops);
+    }
+    ok
+}
+
+/// [`map_aliases`] in two steps (`victory_gpu::resource::LaterPageMapper`,
+/// `VICTORY_ALIAS_LATER`): the pages the ranges are to show are looked up now,
+/// while their sources show them (the title maps other pages into its pool
+/// next); what comes back maps them, once, on whichever thread calls it. From
+/// ProjectLeonida/mandy.
+pub fn map_aliases_later(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bool + Send> {
+    if ranges
+        .iter()
+        .any(|&(to, from, len)| to as usize % PAGE != 0 || (from != 0 && from as usize % PAGE != 0) || len as usize % PAGE != 0)
+    {
+        // Not on pages: as before, in the call.
+        let done = map_aliases(ranges);
+        return Box::new(move || done);
+    }
+    let mut ok = true;
+    let mut pages: Vec<(usize, Option<Slice>)> = Vec::new();
+    {
+        let physical = physical();
+        'ranges: for &(to, from, len) in ranges {
+            let (to, from, len) = (to as usize, from as usize, len as usize);
+            for k in (0..len).step_by(PAGE) {
+                let slice = match from {
+                    0 => None,
+                    _ => match physical.slice_at(from + k) {
+                        Some(slice) => Some(slice),
+                        // As `map_alias`: what follows a source page that is not mapped is left.
+                        None => {
+                            ok = false;
+                            break 'ranges;
+                        }
+                    },
+                };
+                pages.push((to + k, slice));
+            }
+        }
+    }
+    let keys = gpu_keys(ranges);
+    Box::new(move || alias_pages(pages, keys) && ok)
+}
+
+/// Maps each address of `pages` to its slice (`None`: unmaps it), in order,
+/// [`GROUP`] at a time side by side as [`map_aliases`] does: the second step of
+/// [`map_aliases_later`].
+fn alias_pages(pages: Vec<(usize, Option<Slice>)>, keys: Vec<(usize, map_stats::Key)>) -> bool {
+    // First: dropped last, after the locks.
+    let _track = map_stats::track(map_stats::From::Gpu, || keys);
+    let _alias = AliasCall::begin();
+    let _costed = Costed::begin(None);
+    let mut ok = true;
+    let mut at = 0;
+    while at < pages.len() {
+        let _busy = Busy::begin();
+        let mut physical = physical();
+        let mut ops: Vec<Op> = Vec::new();
+        let mut touched = std::collections::HashSet::new();
+        for (to, slice) in &pages[at..] {
+            // A page the group changes already: after it.
+            if ops.len() == GROUP || !touched.insert(*to) {
+                break;
+            }
+            ops.push(Op::new(*to, slice.clone()));
             at += 1;
         }
         let touched: Vec<(usize, usize)> = ops.iter().map(|op| (op.at, PAGE)).collect();

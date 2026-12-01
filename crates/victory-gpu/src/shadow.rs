@@ -2102,6 +2102,102 @@ fn land_echo() -> bool {
     crate::toggled!("VICTORY_LAND_ECHO")
 }
 
+/// Whether every page a copy in the card's memory held before and that is
+/// written since is looked at 4 KiB at a time as [`land_echo`] looks at the
+/// pages a landing wrote, and only the 4 KiB that changed go up
+/// (`VICTORY_TAKE_BLOCKS=1`; off by default: the page goes up whole).
+///
+/// From ProjectLeonida/mandy (`LEONIDA_TAKE_BLOCKS`, on there): standing, the
+/// pages of such copies the title wrote were 26 MB a frame and the dwords it
+/// changed 3 MB; sent as 4 KiB blocks 10 MB went up against 27, and the frame
+/// was 1.7 ms shorter there (the card -1.8, the submitting thread -1.9, RTX
+/// 4060 Ti). Sending only the dwords (`VICTORY_SEND_CHANGED`) saves the card
+/// as much but makes hundreds of thousands of ranges; blocks are few.
+fn take_blocks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TAKE_BLOCKS").is_some_and(|v| v == "1"))
+}
+
+// Write-combined title memory without write-back (`VICTORY_WC_NO_BACK`). From
+// ProjectLeonida/mandy, which has it from trustno1-coder/VIctory-NVIDIA 50c15a1
+// (readmet3xt-lab, GPL-3.0); only the whole-copy rule (mandy measured its
+// per-part form at 0 MB a frame).
+
+/// Title memory the title asked for write-combined (the console's 0x400
+/// protection bit), as `[start, end)`, sorted.
+static WRITE_COMBINED: std::sync::RwLock<Vec<(u64, u64)>> = std::sync::RwLock::new(Vec::new());
+/// Whether [`WRITE_COMBINED`] holds anything (looked at before its lock).
+static ANY_WRITE_COMBINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The title asked for `[at, at + len)` write-combined: its CPU writes the
+/// memory and does not read it (reads of such memory are uncached on the
+/// console; the results the title reads back go to cacheable memory). Noted
+/// only with [`wc_no_back`] on.
+pub fn title_memory_write_combined(at: usize, len: usize) {
+    if len == 0 || !wc_no_back() {
+        return;
+    }
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    all.push((at as u64, (at as u64).saturating_add(len as u64)));
+    all.sort_unstable();
+    all.dedup();
+    ANY_WRITE_COMBINED.store(true, Ordering::Relaxed);
+}
+
+/// The title lets go of `[at, at + len)` (`len` 0: of the allocation at `at`):
+/// write-combined regions in it are forgotten.
+pub(crate) fn write_combined_freed(at: usize, len: usize) {
+    if !ANY_WRITE_COMBINED.load(Ordering::Relaxed) {
+        return;
+    }
+    let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    all.retain(|&(from, to)| if len == 0 { from != at } else { to <= at || from >= end });
+    ANY_WRITE_COMBINED.store(!all.is_empty(), Ordering::Relaxed);
+}
+
+/// Whether one write-combined region holds all of `[start, start + len)`.
+fn is_write_combined(start: u64, len: u64) -> bool {
+    if !ANY_WRITE_COMBINED.load(Ordering::Relaxed) || len == 0 {
+        return false;
+    }
+    let end = start.saturating_add(len);
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    // The regions starting at or below `start`; regions may overlap, so look back a few.
+    let i = all.partition_point(|&(from, _)| from <= start);
+    all[..i].iter().rev().take(8).any(|&(from, to)| from <= start && end <= to)
+}
+
+/// Whether what shaders write into copies in the card's memory of
+/// write-combined title memory, of [`wc_no_back_min`] bytes or more, stays on
+/// the card and is not compared, fetched and landed in title memory
+/// (`VICTORY_WC_NO_BACK=1`; off by default: it can change the picture).
+///
+/// Measured in VIctory-NVIDIA (RTX 4070 SUPER, 1 MB floor): gameplay 38.3 ->
+/// 33.3 ms a frame, cutscene median 47.3 -> 36.3, p95 205 -> 142; seven of its
+/// eight largest compared ranges (360 of 730 MB a frame) lay in the title's
+/// write-combined memory. With no floor cutscenes went near black (small
+/// results the title reads back, such as exposure, came back stale).
+/// What it risks: the title's CPU reading what shaders wrote there reads older
+/// bytes; a page the CPU writes goes up whole and takes back what shaders
+/// wrote in the same page since; another host copy of the same bytes does not
+/// see what shaders wrote.
+pub fn wc_no_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+}
+
+/// The smallest copy whose shader writes [`wc_no_back`] leaves on the card
+/// (`VICTORY_WC_NO_BACK_MIN_KB`, 1024 unless set; 0: all).
+fn wc_no_back_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) * 1024)
+}
+
+/// Bytes shaders were declared to write in write-combined copies and that
+/// were left on the card ([`wc_no_back`]), since the last frame-rate line.
+pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
+
 /// Since the last frame-rate line: bytes found to be a landing's alone, and
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2749,7 +2845,7 @@ mod landing_tests {
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
@@ -2757,13 +2853,13 @@ mod landing_tests {
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100);
-        copy.take_landed(from, to);
+        copy.take_landed(from, from + 100, false);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
@@ -3154,6 +3250,23 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // Write-combined title memory, which the title's CPU does not read
+        // (`VICTORY_WC_NO_BACK`): what shaders write in a big copy with a
+        // card side stays on the card.
+        if len != 0 && self.card.is_some() && self.len >= wc_no_back_min() && wc_no_back() && is_write_combined(self.start, self.len) {
+            WC_LEFT.fetch_add(len, Ordering::Relaxed);
+            static TIMES: AtomicU64 = AtomicU64::new(0);
+            let n = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    start = format_args!("{:#x}", self.start),
+                    len = format_args!("{:#x}", self.len),
+                    "shader writes in write-combined title memory left on the card (VICTORY_WC_NO_BACK)"
+                );
+            }
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -4119,8 +4232,9 @@ impl Shadow {
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
     /// is written since: where it may be only the landing that wrote it, the
     /// 4 KiB that title memory and the CPU's side have alike are left as they
-    /// are, and nothing of them is sent ([`land_echo`]).
-    fn take_landed(&self, from: usize, to: usize) -> usize {
+    /// are, and nothing of them is sent ([`land_echo`]). With `all`, every
+    /// page of it is looked at so ([`take_blocks`]).
+    fn take_landed(&self, from: usize, to: usize, all: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -4134,11 +4248,12 @@ impl Shadow {
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let landed = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
                 // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
+                if landed && next - at == KERNEL_PAGE {
                     bits[page / 64] &= !(1 << (page % 64));
                 }
+                let noted = landed || all;
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
                     _ => runs.push((at, next, noted)),
@@ -4186,8 +4301,11 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
+            if known && self.card.is_some() && !crate::host::upcheck::on() {
+                let blocks = take_blocks();
+                if blocks || (self.landing.load(Ordering::Acquire) && land_echo()) {
+                    return self.take_landed(from, to, blocks);
+                }
             }
             return self.copy(from, to);
         };

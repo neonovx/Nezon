@@ -51,6 +51,10 @@ pub(super) fn line(frames: f64) {
         mb(crate::shadow::ECHO[0].swap(0, std::sync::atomic::Ordering::Relaxed)),
         mb(crate::shadow::ECHO[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
     );
+    let wc = crate::shadow::WC_LEFT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if wc != 0 {
+        tracing::info!("declared shader writes in write-combined copies left on the card per frame (VICTORY_WC_NO_BACK): {:.1} MB", mb(wc));
+    }
     tracing::info!(
         "bytes of host copies over the bus per frame: {:.1} MB up ({:.1} of copies nothing was fetched from), {:.1} MB fetched \
          ({:.1} of copies nothing was sent up to), {} copies; the most:",
