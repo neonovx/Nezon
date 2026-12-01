@@ -492,7 +492,10 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
-    let done = status_result(this, index) != E_PENDING;
+    let mut done = status_result(this, index) != E_PENDING;
+    if !done && poll_wait() > 0 {
+        done = wait_written(this, index, poll_wait());
+    }
     if done && stream_log::on() {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written;
@@ -501,6 +504,62 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
         }
     }
     done
+}
+
+/// `VICTORY_DSTORAGE_POLL_WAIT_US=<n>` (0 by default, off; at most 2000):
+/// a poll of a pending entry waits up to n us for it to be written, so a
+/// batch that lands just after the poll is seen now and not a `Sleep(1)`
+/// later, when the title asks again. (VIctory-NVIDIA 3bb4ca4c.)
+fn poll_wait() -> u64 {
+    static WAIT: OnceLock<u64> = OnceLock::new();
+    *WAIT.get_or_init(|| {
+        let us = std::env::var("VICTORY_DSTORAGE_POLL_WAIT_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(2000);
+        tracing::info!(us, "dstorage: a pending status poll waits (VICTORY_DSTORAGE_POLL_WAIT_US)");
+        us
+    })
+}
+
+/// Woken at each status entry written, while [`poll_wait`] is on.
+static WRITTEN: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+fn wake_pollers() {
+    // Taken first, so a poll between its check and its wait is not missed.
+    drop(WRITTEN.0.lock());
+    WRITTEN.1.notify_all();
+}
+
+/// Waits up to `us` microseconds for entry `index` to be written; whether it was.
+fn wait_written(this: Array, index: u32, us: u64) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_micros(us);
+    let mut guard = WRITTEN.0.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if status_result(this, index) != E_PENDING {
+            return true;
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        guard = WRITTEN.1.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
+/// `VICTORY_DSTORAGE_STAGING_NEXT=1` (off by default): a head read that
+/// does not fit in staging lets the next lane by weight whose head fits
+/// start instead of holding every worker back, and a request gives its
+/// staging back once its source is read, not when it is done.
+/// (VIctory-NVIDIA 73b923c6.)
+fn staging_next() -> bool {
+    static NEXT: OnceLock<bool> = OnceLock::new();
+    *NEXT.get_or_init(|| {
+        let on = std::env::var("VICTORY_DSTORAGE_STAGING_NEXT").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "dstorage: other lanes past a full staging (VICTORY_DSTORAGE_STAGING_NEXT)");
+        on
+    })
 }
 
 static STATUS_VTABLE: Methods<5> = Methods([
@@ -813,7 +872,7 @@ pub(crate) mod stream_log {
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -821,7 +880,22 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        // With `staging_next`, the staging goes back once the source is
+        // read; the rest of the request still runs on this worker.
+        let (staging, mut released) = (job.staging, false);
+        let result = execute(&job.request, || {
+            if staging > 0 && staging_next() {
+                let mut lanes = scheduler.lock();
+                lanes.staged -= staging;
+                if std::mem::take(&mut lanes.starved) {
+                    scheduler.work.notify_all();
+                }
+                released = true;
+            }
+        });
+        if released {
+            job.staging = 0;
+        }
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -878,11 +952,20 @@ impl Lanes {
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
+        let (_, _, mut id) = busy()
             .filter(|(_, l)| l.class == class)
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
+        if staging_next()
+            && !self.fits(id)
+            && let Some(other) = self.fitting()
+        {
+            // The head left behind is tried again at the next finish.
+            self.starved = true;
+            id = other;
+        }
         let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
         let &(seq, Read { request, note }) = lane.reads.front()?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
@@ -905,6 +988,24 @@ impl Lanes {
             note,
             staging,
         })
+    }
+
+    /// Whether a lane's head read has room in staging.
+    fn fits(&self, id: u64) -> bool {
+        let Some((_, read)) = self.lanes.get(&id).and_then(|l| l.reads.front()) else {
+            return false;
+        };
+        self.staged == 0 || self.staged + staging_bytes(&read.request) <= self.staging
+    }
+
+    /// The lane `start` would pick among those whose head fits.
+    fn fitting(&self) -> Option<u64> {
+        self.lanes
+            .iter()
+            .filter_map(|(&id, l)| Some(((self.clock[l.class], l.class, l.clock, l.reads.front()?.0), id)))
+            .filter(|&(_, id)| self.fits(id))
+            .min()
+            .map(|(_, id)| id)
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
@@ -997,6 +1098,9 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
+            if poll_wait() > 0 {
+                wake_pollers();
+            }
         }
     }
 }
@@ -1468,7 +1572,8 @@ mod scarlett_observe {
     }
 }
 
-fn execute(request: &Request) -> Result<(), HRESULT> {
+/// `landed` is called once the source of a read is read.
+fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     let ttpf = scarlett_observe::note(request);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
@@ -1503,6 +1608,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    landed();
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
@@ -2239,7 +2345,7 @@ mod tests {
             protect(PAGE_READWRITE)
         });
         let r = request(0, at as *mut c_void, plain.len(), file, 0, plain.len());
-        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(execute(&r, || ()), Ok(()));
         assert_ne!(opener.join().unwrap(), 0);
         // SAFETY: as above, all of it readable.
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);

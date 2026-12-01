@@ -1174,6 +1174,17 @@ pub(super) fn take_unmarked() -> bool {
     UNMARKED.replace(false)
 }
 
+/// Whether dword-or-wider `buffer_load_*`/`buffer_store_*` and scalar
+/// loads by address clear the two low bits of their byte address, as the
+/// console does in DWORD alignment mode (RDNA2 ISA 7 and 8.1.7).
+/// `VICTORY_VMEM_ALIGN4=1` turns it on (off by default; from VIctory-NVIDIA
+/// 844200e9, where it is on). Part of the translation: the shader cache
+/// keys on it.
+pub(crate) fn vmem_align4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VMEM_ALIGN4").is_some_and(|v| v == "1"))
+}
+
 /// The split [`with_split_groups`] sets: its `n` (1 without).
 pub(super) fn split_groups() -> u32 {
     SPLIT.get().map_or(1, |s| s.0)
@@ -3314,6 +3325,19 @@ impl<'a> Lower<'a> {
         Some((lo, hi))
     }
 
+    /// `byte` with its two low bits cleared when [`vmem_align4`] is on (the
+    /// console's dword accesses ignore them, RDNA2 ISA 7). A constant is folded.
+    fn align4(&mut self, byte: V) -> V {
+        if !vmem_align4() {
+            return byte;
+        }
+        if let Some(k) = self.s.m.int_value(byte) {
+            return if k & 3 == 0 { byte } else { self.s.m.i32(k as u32 & !3) };
+        }
+        let mask = self.s.m.i32(!3);
+        self.s.m.bin(self.cur, Bin::And, byte, mask)
+    }
+
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
     fn address_plus(&mut self, lo: V, hi: V, off: i32) -> (V, V) {
         if off == 0 {
@@ -3793,6 +3817,8 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+            // The console drops the two low bits of the final address.
+            let lo = self.align4(lo);
             let (h, byte) = self.memory(lo, hi, None, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
@@ -6703,6 +6729,8 @@ impl<'a> Lower<'a> {
             let so = self.operand(inst, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
+        // The console drops the two low bits of the final address.
+        addr = self.align4(addr);
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
             // A descriptor built around a table in the code.
             for k in 0..count {
@@ -12661,6 +12689,19 @@ impl<'a> Lower<'a> {
                 self.mark_written(&src, byte, if op == u32::MAX { 8 } else { 4 }, guard)?;
             }
             return Ok(());
+        }
+        if !typed && format.is_none() && vmem_align4() {
+            // A dword or wider access in DWORD alignment mode drops the two
+            // low bits of the final byte address (ISA 8.1.7): the sum of a
+            // raw buffer's index and offset, or the offset of a structured
+            // one (its stride is a multiple of 4).
+            if let Some(i) = index
+                && used.is_some_and(|u| u.stride == 1)
+            {
+                off = self.s.m.bin(self.cur, Bin::Add, i, off);
+                index = None;
+            }
+            off = self.align4(off);
         }
         if store {
             let regs = if d16 { count.div_ceil(2) } else { count };

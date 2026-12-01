@@ -101,6 +101,11 @@ fn build() -> [u8; 32] {
         if std::env::var_os("VICTORY_NAN_GUARD").is_some_and(|v| v == "1") {
             bytes.extend_from_slice(b"VICTORY_NAN_GUARD=1");
         }
+        // `VICTORY_VMEM_ALIGN4=1` (dword accesses drop the two low address
+        // bits): only when on, as above.
+        if std::env::var_os("VICTORY_VMEM_ALIGN4").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"VICTORY_VMEM_ALIGN4=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
