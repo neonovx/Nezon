@@ -269,6 +269,7 @@ fn touches(at: usize, len: usize) -> bool {
 
 /// Whether all of `[at, at + len)` lies in one region in place
 /// (`crate::host`'s steps on the card read it there, `VICTORY_STEPS_INPLACE`).
+#[allow(dead_code)] // (for VICTORY_STEPS_INPLACE, not ported yet)
 pub(crate) fn holds(at: usize, len: usize) -> bool {
     if len == 0 || !touches(at, len) {
         return false;
@@ -278,6 +279,7 @@ pub(crate) fn holds(at: usize, len: usize) -> bool {
 }
 
 /// Whether one of `regions` (start, end) holds all of `[at, end)`.
+#[allow(dead_code)]
 fn inside(mut regions: impl Iterator<Item = (u64, u64)>, at: u64, end: u64) -> bool {
     regions.any(|(start, stop)| start <= at && end <= stop)
 }

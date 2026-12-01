@@ -95,7 +95,8 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 /// Their lanes past the count must not run (they count the lanes of a wave
 /// and store). Not where a group barrier would wait for lanes that left, nor
 /// where two host waves of 32 stand for a console wave (they exchange, which
-/// takes all lanes).
+/// takes all lanes) - unless `VICTORY_PARTIAL_LANES=1`, where they stay for those exchanges as
+/// lanes outside EXEC ([`Lower::inside`]; port of VIctory-Flamingo-Drive).
 fn counted_in_threads(parts: &Parts) -> bool {
     let crate::native::StageIo::Cs(cs) = &parts.native.io else {
         return false;
@@ -103,7 +104,7 @@ fn counted_in_threads(parts: &Parts) -> bool {
     cs.threads[0] > 1
         && cs.threads[1..] == [1, 1]
         && crate::spill::is_spilled(parts.native)
-        && (!parts.native.wave64 || host_max_wave() >= 64)
+        && (!parts.native.wave64 || host_max_wave() >= 64 || partial_lanes_on())
         && !parts.p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
 }
 
@@ -367,6 +368,15 @@ struct Lower<'a> {
     /// ([`with_split_groups`]): how many console waves a console group has,
     /// and its threads.
     split: Option<(u32, [u32; 3])>,
+    /// A dispatch counted in threads whose last group is partial, in a console wave64 program
+    /// run as host waves of 32 (`VICTORY_PARTIAL_LANES=1`): whether this lane is below the
+    /// count (made in the entry block). The lanes past it stay, for the host waves' meetings
+    /// and exchanges, but as lanes outside EXEC from the start: no memory access, no bit in
+    /// a ballot or lane count, nothing in a reduction, never the first lane.
+    inside: Option<V>,
+    /// Each loop header of [`Self::counters`] with its natural loop, inner loops first
+    /// ([`Self::loop_bodies`], made when first asked).
+    loop_bodies: Option<Vec<(usize, Vec<bool>)>>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -1349,6 +1359,12 @@ fn ticket_on() -> bool {
     std::env::var_os("VICTORY_THREAD_TICKET").is_some_and(|v| v == "1")
 }
 
+/// Whether the lanes past a dispatch's count of threads stay, as lanes outside EXEC, in a
+/// console wave64 program run as host waves of 32 ([`Lower::inside`]): `VICTORY_PARTIAL_LANES=1`.
+pub(super) fn partial_lanes_on() -> bool {
+    super::partial_lanes()
+}
+
 pub(super) fn host_max_wave() -> u32 {
     #[cfg(test)]
     if let Some(lanes) = TEST_HOST_WAVE.get() {
@@ -1919,6 +1935,8 @@ impl<'a> Lower<'a> {
             fence_only,
             // (By every output the title declared: a mesh shader made for its
             // pixel shader pairs its 16-bit rows as the full one does.)
+            inside: None,
+            loop_bodies: None,
             half_outputs: half_outputs(&x.native.io, super::mesh_all_outputs().as_deref().unwrap_or(&x.outputs)),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -2037,7 +2055,7 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&(b, i))
             .ok_or("an untracked global address")?;
-        let guard = self.guard(b, i)?;
+        let guard = self.memory_guard(b, i)?;
         let Some(Operand::Vector { reg, .. }) = *dst else {
             return Err("a global load result");
         };
@@ -2196,6 +2214,7 @@ impl<'a> Lower<'a> {
                     .get(&mask)
                     .ok_or("a wave reduction's untracked mask")?;
                 let on = self.boolean(m, c)?;
+                let on = self.live(c, on);
                 let x = self.i32_of(src)?;
                 let id = self.s.m.i32(ident);
                 return Ok(self.s.m.select(c, on, x, id));
@@ -2226,6 +2245,7 @@ impl<'a> Lower<'a> {
             .get(&mask)
             .ok_or("a wave reduction's untracked mask")?;
         let on = self.boolean(m, c)?;
+        let on = self.live(c, on);
         let x = self.i32_of(src)?;
         let id = self.s.m.i32(ident);
         let x = self.s.m.select(c, on, x, id);
@@ -2372,6 +2392,7 @@ impl<'a> Lower<'a> {
             .get(&mask)
             .ok_or("a wave reduction's untracked mask")?;
         let on = self.boolean(m, c)?;
+        let on = self.live(c, on);
         let lo = self.i32_of(lo)?;
         let hi = self.i32_of(hi)?;
         let z = self.s.m.i32(0);
@@ -2555,10 +2576,15 @@ impl<'a> Lower<'a> {
             let all = self.s.m.cmp(original, pred::EQ, limit, zero);
             let inside = self.s.m.cmp(original, pred::IULT, x, limit);
             let runs = self.s.m.bin(original, Bin::Or, all, inside);
-            let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
-            self.s.m.terminate(original, Term::CondBr(runs, body, done));
-            self.s.m.terminate(done, Term::Ret);
-            self.s.entry = body;
+            if self.halves.is_some() && partial_lanes_on() {
+                // (two host waves of 32 hold a console wave: those past the count stay)
+                self.inside = Some(runs);
+            } else {
+                let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(original, Term::CondBr(runs, body, done));
+                self.s.m.terminate(done, Term::Ret);
+                self.s.entry = body;
+            }
         }
         self.find_coherent();
         let order = crate::ir::reverse_postorder(&p.blocks);
@@ -3592,7 +3618,7 @@ impl<'a> Lower<'a> {
         };
         let (lo, hi) = (word(self, 0)?, word(self, 1)?);
         let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
-        let guard = self.guard(b, i)?;
+        let guard = self.memory_guard(b, i)?;
         let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
         let iu = self.s.m.undef(i32t);
         let align = self.s.m.i32(4);
@@ -3847,6 +3873,7 @@ impl<'a> Lower<'a> {
                 let bit = self.boolean(m, at);
                 self.balloting.remove(&lo);
                 let bit = bit?;
+                let bit = self.live(at, bit);
                 let i32t = self.s.t.i32;
                 let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
                 let r = self
@@ -4557,6 +4584,7 @@ impl<'a> Lower<'a> {
             Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
         };
         let bit = self.boolean(m, at)?;
+        let bit = self.live(at, bit);
         let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
         let some = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
         self.s.flags |= flags::WAVE_OPS;
@@ -4585,6 +4613,7 @@ impl<'a> Lower<'a> {
             // lanes off, which changes nothing of theirs.
             let c = self.cur;
             let mine = self.boolean(when, c)?;
+            let mine = self.vote(c, mine, any);
             let i1t = self.s.t.i1;
             self.s.flags |= flags::WAVE_OPS;
             let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
@@ -4596,6 +4625,7 @@ impl<'a> Lower<'a> {
             // the lanes here, and "every lane's bit is clear" is true of the others anyway.
             let c = self.cur;
             let mine = self.boolean(when, c)?;
+            let mine = self.vote(c, mine, any);
             let i1t = self.s.t.i1;
             self.s.flags |= flags::WAVE_OPS;
             let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
@@ -4619,6 +4649,7 @@ impl<'a> Lower<'a> {
             let t = self.s.m.bool(true);
             self.s.m.bin(c, Bin::Xor, mine, t)
         };
+        let set = self.live(c, set);
         let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
         let some = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[set]);
         self.s.flags |= flags::WAVE_OPS;
@@ -5186,8 +5217,119 @@ impl<'a> Lower<'a> {
         self.s.op(self.cur, "isHelperLane.i1", Attr::ReadOnly, i1t, 221, &[])
     }
 
+    /// A lane's vote `mine` (in block `at`) on "some lane" (`any`) or "every lane": a lane past a
+    /// dispatch's count ([`Self::inside`]) says nothing against either.
+    fn vote(&mut self, at: usize, mine: V, any: bool) -> V {
+        let Some(i) = self.inside else { return mine };
+        if any {
+            self.s.m.bin(at, Bin::And, mine, i)
+        } else {
+            let t = self.s.m.bool(true);
+            let out = self.s.m.bin(at, Bin::Xor, i, t);
+            self.s.m.bin(at, Bin::Or, mine, out)
+        }
+    }
+
+    /// [`Self::guard`] of a memory access: none for a lane past a dispatch's count
+    /// ([`Self::inside`]).
+    fn memory_guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
+        let g = self.guard(b, i)?;
+        Ok(self.live_guard(self.cur, g))
+    }
+
+    /// `guard` (in block `at`) and this lane's [`Self::inside`].
+    fn live_guard(&mut self, at: usize, guard: Option<V>) -> Option<V> {
+        match (guard, self.inside) {
+            (Some(g), Some(i)) => Some(self.s.m.bin(at, Bin::And, g, i)),
+            (None, i) => i,
+            (g, None) => g,
+        }
+    }
+
+    /// A lane's bit of a lane mask (in block `at`) as the console has it: clear in a lane past
+    /// a dispatch's count, which is outside EXEC from the start ([`Self::inside`]).
+    fn live(&mut self, at: usize, bit: V) -> V {
+        match self.inside {
+            Some(i) => self.s.m.bin(at, Bin::And, bit, i),
+            None => bit,
+        }
+    }
+
+    /// The condition of block `b`'s per-lane branch (`cond` goes to `taken`, as already
+    /// swapped for a negated one) for a lane past a dispatch's count ([`Self::inside`] `i`):
+    /// such a lane takes no back edge, and where one target leaves the innermost loop holding
+    /// `b` and the other stays in it (the exit test of a while loop, a break), the one leaving.
+    /// A condition every lane holds alike is left as it is past the back-edge rule: those
+    /// lanes then go round as often as the rest, not on data of their own.
+    fn padding_out(&mut self, b: usize, when: Bool, cond: V, taken: usize, not_taken: usize, i: V) -> V {
+        let back = |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
+        // Some(true): the lane goes to `taken`.
+        let way = if back(self, taken) {
+            Some(false)
+        } else if back(self, not_taken) {
+            Some(true)
+        } else if self.x.st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
+            None
+        } else {
+            self.loop_bodies()
+                .iter()
+                .find(|(_, body)| body[b])
+                .and_then(|(_, body)| match (body[taken], body[not_taken]) {
+                    (false, true) => Some(true),
+                    (true, false) => Some(false),
+                    _ => None,
+                })
+        };
+        match way {
+            Some(false) => self.s.m.bin(self.cur, Bin::And, cond, i),
+            Some(true) => {
+                let yes = self.s.m.bool(true);
+                let out = self.s.m.bin(self.cur, Bin::Xor, i, yes);
+                self.s.m.bin(self.cur, Bin::Or, cond, out)
+            }
+            None => cond,
+        }
+    }
+
+    /// Each loop header of [`Self::counters`] with its natural loop (the IR blocks that reach
+    /// one of its back edges without passing it), inner loops first: by header, latest in
+    /// reverse postorder first. (Only blocks after the header in that order are taken: an
+    /// irreducible region's walk stops there instead of running to the entry.)
+    fn loop_bodies(&mut self) -> &[(usize, Vec<bool>)] {
+        if self.loop_bodies.is_none() {
+            let n = self.x.p.blocks.len();
+            let mut heads: Vec<usize> = self.counters.keys().copied().collect();
+            heads.sort_unstable_by_key(|&h| std::cmp::Reverse(self.rpo[h]));
+            let bodies = heads
+                .into_iter()
+                .map(|h| {
+                    let mut body = vec![false; n];
+                    body[h] = true;
+                    let mut work: Vec<usize> = self.x.p.blocks[h]
+                        .preds
+                        .iter()
+                        .copied()
+                        .filter(|&q| self.block[q].is_some() && self.rpo[h] <= self.rpo[q])
+                        .collect();
+                    while let Some(q) = work.pop() {
+                        if body[q] || self.block[q].is_none() || self.rpo[q] < self.rpo[h] {
+                            continue;
+                        }
+                        body[q] = true;
+                        work.extend(self.x.p.blocks[q].preds.iter().copied());
+                    }
+                    (h, body)
+                })
+                .collect();
+            self.loop_bodies = Some(bodies);
+        }
+        self.loop_bodies.as_deref().unwrap_or(&[])
+    }
+
     fn first_live_lane(&mut self, x: V, guard: Option<V>) -> (V, V) {
         let c = self.cur;
+        // (a lane past a dispatch's count is never the first: [`Self::inside`])
+        let guard = self.live_guard(c, guard);
         let i32t = self.s.t.i32;
         self.s.flags |= flags::WAVE_OPS;
         let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
@@ -5372,7 +5514,7 @@ impl<'a> Lower<'a> {
             return Err("GDS");
         }
         let name = inst.name();
-        let guard = self.guard(b, i)?;
+        let guard = self.memory_guard(b, i)?;
         let c = self.cur;
         let offset = u32::from(*offset0) | u32::from(*offset1) << 8;
         let dst_reg = match dst {
@@ -9371,6 +9513,7 @@ impl<'a> Lower<'a> {
                     // Ballot the console EXEC guard as well as the host's active
                     // invocations. Never shuffle from an inactive host lane.
                     let enabled = guard.unwrap_or_else(|| self.s.m.bool(true));
+                    let enabled = self.live(c, enabled);
                     let i32t = self.s.t.i32;
                     let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
                     let mask = self.s.op(
@@ -11409,7 +11552,7 @@ impl<'a> Lower<'a> {
         // A load or sample with no channel enabled returns the first.
         let dmask = if *dmask == 0 { &1 } else { dmask };
         let site = (b, i);
-        let guard = self.guard(b, i)?;
+        let guard = self.memory_guard(b, i)?;
         let c = self.cur;
         let (kind, coords) = match dim {
             0 => (1, 1),
@@ -12343,7 +12486,7 @@ impl<'a> Lower<'a> {
             return Err(name);
         }
         let site = (b, i);
-        let guard = self.guard(b, i)?;
+        let guard = self.memory_guard(b, i)?;
         let c = self.cur;
         let store = name.starts_with("buffer_store_");
         // DXIL atomic operations: add, and, or, xor, signed and unsigned
@@ -13272,23 +13415,30 @@ impl<'a> Lower<'a> {
                 not_taken,
             } => {
                 // A negated condition branches the other way round.
-                let (cond, taken, not_taken) = match self.x.st.bools.node(when) {
+                let (cond, taken, not_taken, per_lane) = match self.x.st.bools.node(when) {
                     _ if self.x.st.wide.contains(&b) => {
                         let c = self.wave_wide(b, when).map_err(|w| unsupported(offset, w))?;
-                        (c, taken, not_taken)
+                        (c, taken, not_taken, false)
                     }
                     Some((atom, Bool::TRUE, Bool::FALSE)) => {
                         let a = self
                             .atom(atom, self.cur)
                             .map_err(|w| unsupported(offset, w))?;
-                        (a, not_taken, taken)
+                        (a, not_taken, taken, true)
                     }
                     _ => {
                         let c = self
                             .boolean(when, self.cur)
                             .map_err(|w| unsupported(offset, w))?;
-                        (c, taken, not_taken)
+                        (c, taken, not_taken, true)
                     }
+                };
+                // A lane past a dispatch's count (`VICTORY_PARTIAL_LANES`) takes no back edge
+                // and every exit of a per-lane loop: it does not follow its own (empty) data
+                // round a loop up to the iteration limit.
+                let cond = match self.inside {
+                    Some(i) if per_lane => self.padding_out(b, when, cond, taken, not_taken, i),
+                    _ => cond,
                 };
                 // A back edge is taken only below the iteration limit.
                 let back =

@@ -176,6 +176,18 @@ pub fn early_depth() -> bool {
 /// Whether a pixel program with `db_shader_control` and these outputs gets
 /// the early test with [`early_depth`] `on`: not where it writes depth or
 /// stencil (SV_Depth*, SV_StencilRef), which the early test cannot take.
+/// `VICTORY_PARTIAL_LANES=1` (NVIDIA; port of VIctory-Flamingo-Drive): a console wave64 program the
+/// title dispatches by a count of threads (the structure builder's), run as two host waves of 32, gets
+/// the guard of that count too (`lower.rs` `counted_in_threads`): the lanes past the count do not
+/// leave, so that the host waves still meet and exchange, but are left out of memory, ballots, lane
+/// counts, reductions and first-lane reads, as lanes outside EXEC from the start. Without it those lanes
+/// run and store past their list (bottom-level headers overwritten: empty structures on NVIDIA). Part of
+/// the translation: the shader cache keys on it.
+pub(crate) fn partial_lanes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PARTIAL_LANES").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn early_depth_of(db_shader_control: u32, outputs: &[container::SigElement], on: bool) -> bool {
     on && db_shader_control & DEPTH_BEFORE_SHADER != 0
         && db_shader_control & DEPTH_STENCIL_EXPORT == 0
