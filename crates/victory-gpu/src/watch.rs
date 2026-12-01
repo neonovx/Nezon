@@ -4296,8 +4296,15 @@ pub(crate) fn install() {
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
         // other reason).
-        for _ in 0..3 {
-            if !PROTECTED.any(block, block + 1) && writable(at) {
+        for n in 0..3 {
+            // Guarded no more: opened since this thread faulted. With
+            // `VICTORY_FAULT_AGAIN=1` the write is made again, once, before
+            // Windows is asked (`VirtualQuery` waits behind the opening
+            // fault's change of protection: 11-15 ms a frame of the title's
+            // threads in foxhound's cutscene timelines).
+            if !PROTECTED.any(block, block + 1)
+                && ((n == 0 && ours.is_none() && fault_again() && again(at)) || writable(at))
+            {
                 #[cfg(feature = "diagnostics")]
                 crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -4378,6 +4385,32 @@ fn not_rearmed(at: Option<usize>) {
             "guard not re-armed: a copy of title memory took a guard page and it could not be set again (0: no address)"
         );
     }
+}
+
+/// See the write-fault handler (`VICTORY_FAULT_AGAIN=1`; off by default).
+/// From foxhound v0.8.2 (its `VICTORY_FAULT_ASK=1` is the old way).
+fn fault_again() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FAULT_AGAIN"))
+}
+
+thread_local! {
+    /// The address this thread last sent back to its write, and when.
+    static AGAIN: std::cell::Cell<(usize, Option<std::time::Instant>)> = const { std::cell::Cell::new((0, None)) };
+}
+
+/// Whether a write fault at `at` is sent back to its write without asking
+/// Windows: not if this thread sent the same address back within the last
+/// millisecond (the page is read-only for another reason: then asked).
+fn again(at: usize) -> bool {
+    let now = std::time::Instant::now();
+    let (last, when) = AGAIN.get();
+    if last == at && when.is_some_and(|w| now.duration_since(w) < std::time::Duration::from_millis(1)) {
+        AGAIN.set((0, None));
+        return false;
+    }
+    AGAIN.set((at, Some(now)));
+    true
 }
 
 /// Whether `at` is committed read-write memory now.
