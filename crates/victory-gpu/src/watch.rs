@@ -1567,6 +1567,15 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
+/// Whether what is written in `[start, end)` from now on until the next
+/// asking would be noted before anyone reads it as [`nothing_new`] does: its
+/// blocks are known by their bits, or the standing asking holds it. (The
+/// first half of [`nothing_new`], without the walk over the pages' notes:
+/// `crate::refmemo`'s second way.)
+pub(crate) fn covered(start: usize, end: usize) -> bool {
+    published(start, end) || journal().ahead.holds(start / PAGE, end.div_ceil(PAGE))
+}
+
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
