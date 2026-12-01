@@ -35,16 +35,23 @@ $lock = "F:\ProjectModding\GAME_RUN.lock"
 $benchDir = Join-Path $root "bench"
 New-Item -ItemType Directory -Force $benchDir | Out-Null
 
-while (Test-Path $lock) {
-    # A lock whose holder wrote pid=N and is gone (its window was closed) is stale.
-    $held = Get-Content $lock -Raw -ErrorAction SilentlyContinue
-    if ($held -match 'pid=(\d+)' -and -not (Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue)) {
-        Remove-Item $lock -ErrorAction SilentlyContinue; continue
+# Taken atomically (CreateNew fails while another script holds it): two scripts that both saw
+# the lock free used to start two games at once.
+while ($true) {
+    try {
+        $f = [IO.File]::Open($lock, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        $b = [Text.Encoding]::UTF8.GetBytes("Frame capture and replay tool (bench.ps1 $Label, $(Get-Date -Format s)) pid=$PID")
+        $f.Write($b, 0, $b.Length); $f.Close(); break
+    } catch {
+        # A lock whose holder wrote pid=N and is gone (its window was closed) is stale.
+        $held = Get-Content $lock -Raw -ErrorAction SilentlyContinue
+        if ($held -match 'pid=(\d+)' -and -not (Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue)) {
+            Remove-Item $lock -ErrorAction SilentlyContinue; continue
+        }
+        if ($NoWait) { Write-Error "GPU busy: $held"; exit 2 }
+        Start-Sleep 15
     }
-    if ($NoWait) { Write-Error "GPU busy: $(Get-Content $lock -Raw)"; exit 2 }
-    Start-Sleep 15
 }
-Set-Content $lock "Frame capture and replay tool (bench.ps1 $Label, $(Get-Date -Format s))" -Encoding utf8
 $stamp = (Get-Date).ToString("yyyyMMdd_HHmmss") + "_$Label"
 $log = Join-Path $benchDir "$stamp.log"
 $start = Get-Date

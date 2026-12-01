@@ -18,8 +18,15 @@ $root = Split-Path $PSScriptRoot -Parent
 if (-not $Exe) { $Exe = Join-Path $root "target\diag\victory.exe" }
 $game = "F:\xboxgame1234\game_scarlett_master.exe"
 $lock = "F:\ProjectModding\GAME_RUN.lock"
-while (Test-Path $lock) { Start-Sleep 15 }
-Set-Content $lock "shots.ps1 $Label $(Get-Date -Format s)" -Encoding utf8
+# Taken atomically (CreateNew fails if another script holds it): two scripts that both saw it
+# free used to start two games at once.
+while ($true) {
+    try {
+        $f = [IO.File]::Open($lock, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        $b = [Text.Encoding]::UTF8.GetBytes("shots.ps1 $Label $(Get-Date -Format s) pid=$PID")
+        $f.Write($b, 0, $b.Length); $f.Close(); break
+    } catch { Start-Sleep 15 }
+}
 $out = Join-Path $root "shots\$((Get-Date).ToString('yyyyMMdd_HHmmss'))_$Label"
 New-Item -ItemType Directory -Force $out | Out-Null
 try {
