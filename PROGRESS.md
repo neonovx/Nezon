@@ -1,6 +1,6 @@
 # Nezon progress report
 
-Last updated 2026-11-30. Test PC: Windows 11, RTX 4090 (24 GB), i9-14900KF,
+Last updated 2026-12-01. Test PC: Windows 11, RTX 4090 (24 GB), i9-14900KF,
 64 GB RAM, Series X profile at 1440p unless noted. Frame times are milliseconds
 per frame from the play log; lower is better.
 
@@ -8,75 +8,81 @@ per frame from the play log; lower is better.
 
 - Open world on foot: around 50-60 ms a frame (about 17-20 fps) with the play
   preset, after the shader cache is warm.
-- Long drives still have short travel freezes (single frames of 250 ms or
-  more) while new areas stream in. Most of the current work targets those.
+- Travel freezes while driving are about half of what they were, thanks to the
+  texture upload cap (see below). They aren't gone.
 - The mesh shader GPU crash (`da22b2adfd4f76d3`) has stayed fixed since
   25 Nov.
-- The PC is CPU-bound, not VRAM-bound. The submit thread's preparation (checking
-  title memory for changes, copying results back) costs more than the GPU's
-  own work in most scenes.
+- The PC is CPU-bound, not VRAM-bound. The submit thread's preparation costs
+  more than the GPU's own work in most scenes. The biggest CPU costs right now
+  are refreshes (checking title memory for changes, about 21 ms a frame) and
+  readbacks (copying GPU results back, about 13 ms a frame).
 
 ## Done recently (on `main`)
 
+- **Texture upload cap, now the Play default**: texture uploads stop at 40 ms a
+  pass, with no catch-up afterwards (`VICTORY_TEXTURE_STAGE_MS=40`,
+  `VICTORY_TEXTURE_CATCHUP=0`). Over 2-minute drives, freezes went from 28-40
+  to 12-20, and the average freeze from 90-120 ms to 65-70 ms.
+- **Run lock taken atomically**: the bench and screenshot scripts take
+  `GAME_RUN.lock` in one step, so two runs can't start on the GPU together.
+- **Fill light in shade 1.4 → 1.1**: characters looked too light in shade at 1.4.
 - **Shader preload** (from Whiplash NVIDIA): a new build or driver translates
   every shader and rebuilds last session's pipelines before the game starts,
   with the status in the window caption (`VICTORY_PRELOAD`,
-  `VICTORY_SHADER_STATUS`). Neon liked it in playtests, so it's on in the
-  play script.
-- **Mesh shader group-shared size**: mesh programs declare their group-shared
-  bytes the way the module does, fixing a validation mismatch on 5 mesh programs.
+  `VICTORY_SHADER_STATUS`).
+- **Mesh shader group-shared size**: fixes a validation mismatch on 5 mesh
+  programs.
 - **Freeze recorder**: `VICTORY_TIMELINE_ON_SLOW=<ms>` saves a timeline of
-  any frame slower than the limit, so travel freezes can be broken down.
-- **Brighter fill light in shade**: the preset's stand-in ambient goes from
-  0.8 to 1.4, with `VICTORY_AMBIENT_SKY=3`.
-- **Ports from victory-ayu** (all off by default, being measured): buffer pool
-  (`VICTORY_BUFFER_POOL`), card-only UAV buffers (`VICTORY_CARD_ONLY_UAV`),
-  refresh memo (`VICTORY_REFRESH_MEMO`), retire batching
-  (`VICTORY_RETIRE_BATCH`) and the placed-view shape cache
-  (`VICTORY_SHAPE_CACHE`).
-- **Per-second upload stats** now split heap texture upload bytes out, to see
-  how much streaming costs each second.
+  any frame slower than the limit.
+- **Ports from victory-ayu** (all off by default): buffer pool, card-only UAV
+  buffers, refresh memo, retire batching, placed-view shape cache.
 - Earlier: mimalloc, texture skip, AOT texture shards, DLSS / Frame Generation
   (branch `dlss-framegen`), the launcher with its save picker, VRAM pool fixes
   (about 2 GB less peak VRAM), Hydra's write tracking. See the README.
 
 ## Being worked on now
 
-- **Travel freezes: texture upload cap.** Capping how much texture data is
-  uploaded per frame while driving brought freezes from about 40 to about 10 per
-  drive in the first runs. It's being confirmed over more runs and isn't
-  committed yet.
-- **RAM and VRAM health.** No leak over 7-minute drives. VRAM peaks around
-  22.5 of 24 GB, with one overflow seen. Next: a 60-minute leak test and an
-  Nsight capture of the overflow.
-- **foxhound v0.8.2 ports** (branch `fox-ports`, all off by default, under test):
-  - `VICTORY_HOST_FLOAT`: NVIDIA-exact float min/max/med3/legacy multiply
-    forms (foxhound measured 8-10 ms less GPU time near the VRAM limit).
-  - `VICTORY_PLANE_SAME`: single-level textures re-uploaded only when their
-    bytes changed, instead of every list.
-  - `VICTORY_ROOM_REAL`: no texture room counted while card use is within
-    256 MB of the budget.
-  - `VICTORY_BURY_ASIDE`: retired objects dropped on a thread of their own.
-  - `VICTORY_LEAVE_OUT`: named shader pipelines left out, for example the decal
-    heap defrag pass (5-12 ms of GPU) and heat haze.
-- **Visual bugs under investigation:** speckles on faces in the cafe scene, and
-  road markers drawing black (logging all-zero texture uploads with
-  `VICTORY_ZERO_TEXTURES` to find the source).
+- **Texture heap packing.** An Nsight capture shows the texture heaps hold
+  about 15 GB reserved but only about 4 GB in use, with about 7 GB of empty
+  space. Packing textures tighter is next, to stop the VRAM overflows (VRAM
+  peaks around 22.5 of 24 GB).
+- **RAM growth.** Committed memory grows about 12-17 GB an hour over long
+  sessions. The cause is being tracked down.
+- **Ray-tracing frame swings.** With ray tracing on, frame times swing because
+  of a wait in the middle of the frame for a tiny upload fill. A fix is in
+  progress.
+- **Next CPU targets:** refreshes (about 21 ms a frame) and readbacks (about
+  13 ms a frame).
+- **Ports under test** (all off by default):
+  - Branch `nv2-ports`, from VIctory-NVIDIA: `VICTORY_VMEM_ALIGN4` (dword
+    memory accesses drop the two low address bits), `VICTORY_DSTORAGE_STAGING_NEXT`
+    and `VICTORY_DSTORAGE_POLL_WAIT_US` (DirectStorage staging fixes).
+  - Branch `flam-ports`, from VIctory-Flamingo-Drive: `VICTORY_PORT_CONSTANTS`
+    (the title's 174 MB constants buffer read in place, a lead for the cafe
+    face speckle and for prep time), `VICTORY_ARENA_EARLY` and
+    `VICTORY_PARTIAL_LANES` (fixes for empty ray-tracing structures on NVIDIA).
+  - Branch `fox-ports`, from foxhound: `VICTORY_PLANE_SAME`,
+    `VICTORY_ROOM_REAL` and `VICTORY_BURY_ASIDE` are still being measured.
+- **Visual bugs:** speckles on faces in the cafe scene, and road markers
+  drawing black.
 
 ## Being implemented
 
 - **Pipelines from loose pieces** (branch `pipeline-pieces`,
   `VICTORY_PIPELINE_PIECES=1`, off by default): ported from VIctory-NVIDIA-RT.
-  Upstream Nezon refuses these pipeline requests (16,000+ refusals in the first
-  second of loading). Next step is measuring whether supporting them fixes
-  missing or wrong draws.
+  Nezon refuses these pipeline requests today (16,000+ refusals in the first
+  second of loading). Work continues; the newest changes aren't committed yet.
 
 ## Tried and not adopted
 
-- **Hardware ray walks** (branch `rt-hw-clean`, from a Linux ray-tracing fork,
-  `VICTORY_HW_RT=1`): it works, but it isn't faster (about 92 ms against 83 ms
-  without rays) and the picture comes out darker. It stays off, and the branch
-  is kept for reference.
+- **Every ray-tracing idea from the Linux hardware ray-tracing fork** (branch
+  `rt-hw-clean`). GPU time per frame: 36.8 ms with Nezon's own rays, 38.4 ms with
+  unbounded rays off, 49.2 ms with hardware ray walks, which also came out
+  darker.
+- **foxhound's host float forms** (`VICTORY_HOST_FLOAT`) and the **decal
+  leave-out** (`VICTORY_LEAVE_OUT`): no gain worth the change.
+- **RTX Memory Shim**: nothing to port. Nezon already pools texture memory,
+  and its eviction rate would make things worse.
 - **Whiplash NVIDIA as a whole**: slower than Nezon in the same save (median
   102 ms against about 59 ms). Only its shader preload was taken.
 - Earlier dead ends (no measurable gain): Hydra's guard lock alone, more
@@ -90,7 +96,9 @@ per frame from the play log; lower is better.
 | `main` | Play tree: `unified` plus the launcher |
 | `unified` | Main development line |
 | `dlss-framegen` | DLSS and Frame Generation through Streamline (off by default) |
-| `fox-ports` | foxhound ports, under test |
+| `nv2-ports` | VIctory-NVIDIA ports, under test |
+| `flam-ports` | VIctory-Flamingo-Drive ports, under test |
+| `fox-ports` | foxhound ports, partly rejected, rest under test |
 | `pipeline-pieces` | Loose-piece pipelines, being implemented |
 | `rt-hw-clean` | Hardware ray walks, not adopted |
 | `nezon-launcher` | The launcher's history |

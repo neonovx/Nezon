@@ -120,6 +120,7 @@ only fills in variables you haven't already set, so anything you set wins.
 | `VICTORY_TEXTURE_NO_WAIT` | 1 | Textures don't stall a frame while they are made |
 | `VICTORY_UPLOAD_AHEAD`, `VICTORY_LEVELS_ON_DEMAND` | 1 | Stream texture levels ahead and on demand |
 | `VICTORY_TEXTURE_ROOM_PERCENT` | 95 | Textures may use 95% of the card's memory budget |
+| `VICTORY_TEXTURE_STAGE_MS`, `VICTORY_TEXTURE_CATCHUP` | 40, 0 | Texture uploads capped at 40 ms a pass with no catch-up (halves travel freezes) |
 | `VICTORY_PIPELINE_BOOK` | 1 | Remember the pipelines each run used, for `victory warm --used` |
 | `VICTORY_RELAY`, `VICTORY_RELAY_COPY` | 2, 1 | Fetch GPU results back over a copy queue of their own |
 | `VICTORY_JOIN_COPIES`, `VICTORY_JOIN_PARTS` | 1, 8 | Batch the title's small copies |
@@ -196,6 +197,8 @@ architecture notes, the bug journal and findings.
 - `nezon-launcher`: the launcher's own history.
 - `fox-ports`: switches ported from foxhound v0.8.2 (all off; under test).
 - `pipeline-pieces`: pipelines built from loose pieces, from VIctory-NVIDIA-RT (off; under test).
+- `nv2-ports`: VMEM_ALIGN4 and DirectStorage staging fixes from VIctory-NVIDIA (off; under test).
+- `flam-ports`: constants heap read in place and ray-tracing arena fixes from VIctory-Flamingo-Drive (off; under test).
 - `rt-hw-clean`: hardware ray walks and memory serving from a Linux ray-tracing fork (off; tested and not adopted).
 
 See [PROGRESS.md](PROGRESS.md) for what's done, what's being worked on, and what's next.
@@ -242,6 +245,7 @@ Nezon stands on the work of everyone below. Thank you.
 - **Whiplash (NVIDIA)**: the shader preload and the caption's shader status.
 - **VIctory-NVIDIA-RT**: pipelines from loose pieces (branch `pipeline-pieces`).
 - A **Linux hardware ray-tracing fork**: hardware ray walks and memory serving (branch `rt-hw-clean`).
+- **VIctory-Flamingo-Drive**: constants heap in place (`VICTORY_PORT_CONSTANTS`), early arena and partial lanes for the structure builder (branch `flam-ports`).
 - **coastingVI**: pool block retiring, DirectStorage worker settings, NaN
   guard and the reflected-glass role (all off by default).
 - **CodeWalker** (gta6 branch): the RPF9 and texture database formats the
