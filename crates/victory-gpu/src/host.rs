@@ -9518,6 +9518,12 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
+        {
+            let left = crate::shadow::GPU_RO_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            if left > 0.0 {
+                tracing::info!("shader writes declared in GPU-read-only title memory left out per frame (VICTORY_GPU_RO_SKIP=1): {left:.1} MB");
+            }
+        }
         crate::queue::behind_line(frames);
         card_clock_line(frames, ms);
         #[cfg(feature = "diagnostics")]
