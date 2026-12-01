@@ -61,6 +61,34 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
 const HOST_PROTECTION: u32 = 0x1ff;
+/// The console's GPU page protections (`PAGE_GRAPHICS_*`) in the `protect` of
+/// `XMemVirtualAlloc` and `VirtualProtect`. Memory with a read-only one
+/// (`READONLY`, `EXECUTE`, `EXECUTE_READ`) and no writable one (`READWRITE`,
+/// `EXECUTE_READWRITE`) is memory shaders cannot write on the console.
+/// (`PAGE_GRAPHICS_NOACCESS`, 0x800, is left out: titles ask for
+/// `PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS` on empty placeholders before they
+/// replace parts of them.) From the victory-changes build.
+const PAGE_GRAPHICS_READONLY: u32 = 0x0000_1000;
+const PAGE_GRAPHICS_READWRITE: u32 = 0x0000_2000;
+const PAGE_GRAPHICS_EXECUTE: u32 = 0x0000_4000;
+const PAGE_GRAPHICS_EXECUTE_READ: u32 = 0x0000_8000;
+const PAGE_GRAPHICS_EXECUTE_READWRITE: u32 = 0x0001_0000;
+const PAGE_GRAPHICS_RO_MASK: u32 = PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ;
+const PAGE_GRAPHICS_RW_MASK: u32 = PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE;
+
+/// Tells the GPU side whether `[at, at + size)` is read-only or writable to
+/// the GPU, by the console protection `asked` (only with
+/// `VICTORY_GPU_RO_SKIP=1`, which uses it).
+fn note_gpu_protection(at: usize, size: usize, asked: u32) {
+    if at == 0 || size == 0 || !victory_gpu::gpu_ro_skip() {
+        return;
+    }
+    if asked & PAGE_GRAPHICS_RO_MASK != 0 && asked & PAGE_GRAPHICS_RW_MASK == 0 {
+        victory_gpu::title_memory_gpu_readonly(at, size);
+    } else if asked & PAGE_GRAPHICS_RW_MASK != 0 {
+        victory_gpu::title_memory_gpu_writable(at, size);
+    }
+}
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
@@ -133,7 +161,13 @@ fn virtual_alloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. Its GPU
+            // protection is noted all the same: the parts of one placed
+            // buffer may differ (a constant ring `PAGE_GRAPHICS_EXECUTE_READ`,
+            // pools `PAGE_GRAPHICS_READWRITE`).
+            if !base.is_null() {
+                note_gpu_protection(base as usize, size, asked);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -198,6 +232,14 @@ fn virtual_alloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    if !at.is_null() {
+        // A new reservation: nothing noted of what was at its address before
+        // (a split reservation let go whole) holds.
+        if constrained && victory_gpu::gpu_ro_skip() {
+            victory_gpu::title_memory_gpu_writable(at as usize, size);
+        }
+        note_gpu_protection(at as usize, size, asked);
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
@@ -3064,11 +3106,30 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     unsafe { VirtualFree(address, size, kind) }
 }
 
+/// The title's own `VirtualProtect`, as the host's: a GPU protection it
+/// changes is noted ([`note_gpu_protection`], with `VICTORY_GPU_RO_SKIP=1`).
+extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
+    use windows_sys::Win32::System::Memory::VirtualProtect;
+    // SAFETY: the title's own arguments.
+    let ok = unsafe { VirtualProtect(address, size, protect, old) };
+    if ok != 0 {
+        note_gpu_protection(address as usize, size, protect);
+    }
+    ok
+}
+
 pub(crate) fn module() -> HleModule {
+    // (The title's VirtualProtect is ours only with `VICTORY_GPU_RO_SKIP=1`:
+    // off, it stays the host's own, as before.)
+    let protect: Vec<crate::HleExport> = if victory_gpu::gpu_ro_skip() {
+        vec![crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize }]
+    } else {
+        Vec::new()
+    };
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
-        exports: vec![
+        exports: protect.into_iter().chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
@@ -3083,7 +3144,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemVirtualQuery),
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
-        ],
+        ]).collect(),
     }
 }
 
