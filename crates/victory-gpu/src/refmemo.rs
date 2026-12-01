@@ -69,10 +69,26 @@ pub(crate) fn news() {
 /// part alone. With one number for all, the journal's notes (every asking)
 /// changed it between any two refreshes and the memo never answered (0 of
 /// 6,500 a frame on the open-world save).
-static PART_NEWS: [AtomicU64; 64] = [const { AtomicU64::new(1) }; 64];
+static PART_NEWS: [AtomicU64; 1024] = [const { AtomicU64::new(1) }; 1024];
+
+/// `VICTORY_MEMO_FINE=1` (off by default): 1,024 parts of pieces of 64 pages
+/// (4 MiB) instead of 64 parts of pieces of 1,024 pages (64 MiB). With way 2
+/// of the memo only ~1-2k of ~11k answers a frame were answered from it: a
+/// note anywhere in a 64 MiB piece (or any piece 64 apart) made every answer
+/// over it stale.
+fn fine() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMO_FINE").is_some_and(|v| v == "1"))
+}
+
+/// The piece's shift and the number of parts.
+fn cut() -> (usize, usize) {
+    if fine() { (6, 1024) } else { (10, 64) }
+}
 
 fn part_of(page: usize) -> usize {
-    (page >> 10) % 64
+    let (shift, parts) = cut();
+    (page >> shift) % parts
 }
 
 /// News for the part holding 64 KiB page `page`.
@@ -85,19 +101,15 @@ pub(crate) fn news_page(page: usize) {
 fn part_news(at: usize, len: usize) -> u64 {
     const PAGE: usize = 64 << 10;
     let (first, last) = (at / PAGE, (at + len.max(1)).div_ceil(PAGE));
-    let (a, b) = (first >> 10, (last - 1) >> 10);
-    if b - a + 1 >= 64 {
-        return PART_NEWS.iter().map(|n| n.load(Ordering::Acquire)).sum();
+    let (shift, parts) = cut();
+    let (a, b) = (first >> shift, (last - 1) >> shift);
+    if b - a + 1 >= parts {
+        return PART_NEWS[..parts].iter().fold(0u64, |s, n| s.wrapping_add(n.load(Ordering::Acquire)));
     }
-    let mut mask = 0u64;
-    for piece in a..=b {
-        mask |= 1 << (piece % 64);
-    }
+    // Each part once (pieces `parts` apart share one).
     let mut sum = 0u64;
-    while mask != 0 {
-        let part = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        sum = sum.wrapping_add(PART_NEWS[part].load(Ordering::Acquire));
+    for piece in a..=b.min(a + parts - 1) {
+        sum = sum.wrapping_add(PART_NEWS[piece % parts].load(Ordering::Acquire));
     }
     sum
 }
