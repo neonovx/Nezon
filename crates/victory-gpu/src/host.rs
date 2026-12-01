@@ -3239,7 +3239,16 @@ fn forward_fills(runs: &[&HostList]) {
                 Step::Placed(p) => {
                     // A later copy over the same bytes replaces what is known.
                     placed.retain(|&(d, s, l)| !meet((d, d + l), (p.dst, p.dst + p.len)) && !meet((s, s + l), (p.dst, p.dst + p.len)));
-                    let (taken, src_written) = (p.source_taken(), touches(&written, p.src, p.src + p.len));
+                    // The source is the CPU's: taken into upload memory at
+                    // submission, or (with `VICTORY_GPU_RO_SKIP=1`) memory no
+                    // shader can write, so its host copy holds what title
+                    // memory holds once refreshed (the title's ring of
+                    // constants: the copies seen in run play-fw-2 all came
+                    // from it, out of its host copy).
+                    let (taken, src_written) = (
+                        p.source_taken() || crate::shadow::inside_gpu_readonly(p.src as u64, p.len as u64),
+                        touches(&written, p.src, p.src + p.len),
+                    );
                     if taken && !src_written {
                         placed.push((p.dst, p.src, p.len));
                     } else if touches(&written, p.dst, p.dst + p.len) {
