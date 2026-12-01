@@ -175,6 +175,10 @@ pub(crate) struct HostHeap {
     /// 45), under the lock all of them need. (A free run that lies across
     /// the place the search starts from is seen by neither.)
     too_long: std::sync::atomic::AtomicU32,
+    /// The run of dynamic slots held from the heap's making for by-address
+    /// memory's views ([`HostHeap::memory_run`], `VICTORY_ARENA_EARLY`): u32::MAX when none
+    /// is held or it was given out.
+    arena: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -1723,6 +1727,17 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// The run of dynamic slots by-address memory's views take in a view heap (`memory.rs`
+/// `COPIES + 1`).
+pub(crate) const MEMORY_RUN: u32 = 1 << 12;
+
+/// `VICTORY_ARENA_EARLY=1`: by-address memory's run is held when a view heap is made
+/// ([`HostHeap::memory_run`]).
+fn arena_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_EARLY").is_some_and(|v| v == "1"))
+}
+
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
 /// (0: none): up to four times as many where the host heap has the room (a
 /// host that takes more than [`PORTABLE_VIEWS`]; `VICTORY_DYNAMIC_SLOTS`
@@ -1858,6 +1873,7 @@ impl HostHeap {
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            arena: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -1887,7 +1903,32 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        // `VICTORY_ARENA_EARLY=1` (port of VIctory-Flamingo-Drive): the run by-address
+        // memory's views take (`memory.rs`, 4096 slots for the heap's life) is held now,
+        // while the dynamic slots are all free. Asked for at the structure builder's first
+        // frame instead, on a capped heap (NVIDIA: 2^18 dynamic slots) the pool was by then
+        // cut up by per-draw tables in about half of their runs: no run of 4096 was free,
+        // the builder's dispatch could not be bound, and that frame's builds were lost for
+        // good (bottom levels left zeros; inside lighting dark).
+        if !sampler && arena_early() {
+            if let Some(first) = h.dynamic(MEMORY_RUN) {
+                h.arena.store(first, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!(first, "host view heap: by-address memory's run of {MEMORY_RUN} slots held from the start");
+            }
+        }
         Some(h)
+    }
+
+    /// `n` consecutive dynamic slots for by-address memory's views: the run held from
+    /// the heap's making when it is that long ([`arena_early`]), else [`HostHeap::dynamic`].
+    pub(crate) fn memory_run(&self, n: u32) -> Option<u32> {
+        if n == MEMORY_RUN {
+            let held = self.arena.swap(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            if held != u32::MAX {
+                return Some(held);
+            }
+        }
+        self.dynamic(n)
     }
 
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,

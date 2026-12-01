@@ -78,6 +78,8 @@ use crate::shadow::Shadow;
 
 /// Copies that can be numbered (the run of heap slots is one longer).
 const COPIES: u32 = (1 << 12) - 1;
+// (The run held for them when a view heap is made, `descriptor::host::MEMORY_RUN`.)
+const _: () = assert!(COPIES + 1 == crate::descriptor::host::MEMORY_RUN);
 /// A directory page.
 const PAGE: u64 = 1 << 16;
 /// An arena's bytes.
@@ -1063,7 +1065,7 @@ pub(crate) fn ready(
         Some(&run) => run,
         None => {
             // Held for the heap's life: not given back with a list's slots.
-            let base = heap.dynamic(COPIES + 1)?;
+            let base = heap.memory_run(COPIES + 1)?;
             // Every slot of the run: a number shows no view of another kind.
             for n in 0..=COPIES {
                 heap.null_raw_uav_at(base + n);

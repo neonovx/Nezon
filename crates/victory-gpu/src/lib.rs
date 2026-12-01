@@ -53,6 +53,7 @@ pub mod pipeline;
 mod picked;
 #[cfg(windows)]
 mod pool;
+mod port;
 mod scarlett_aot;
 pub mod scarlett_mem;
 pub mod scarlett_skip;
