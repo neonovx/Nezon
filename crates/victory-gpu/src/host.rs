@@ -3216,6 +3216,11 @@ fn flying() -> bool {
 /// What it assumes: nothing between the copy and the fill writes the copy's
 /// destination or source (another copy or a step of ours stops it), and the
 /// copy is the last before the fill that writes those bytes.
+///
+/// Not for play (2026-12-01): it took the fill waits away (GPU wait 5-11 ms
+/// a frame against 21-89) but put white blocky speckle on roads and sidewalks
+/// in the open world (shots fwshot2-fw against fwshot2-base and -ro): some
+/// forwarded constants are not what the copy delivers.
 fn forward_fills(runs: &[&HostList]) {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_FILL_FORWARD").is_some_and(|v| v == "1")) {
