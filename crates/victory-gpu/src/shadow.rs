@@ -4216,8 +4216,17 @@ impl Shadow {
         // Read before the answer is found (see `crate::refmemo`).
         let stamp = self.memo.stamp(address, len);
         if crate::refmemo::on() && self.memo.holds(address, len, stamp) {
-            crate::refmemo::hit();
-            return true;
+            // Way 2: held now by the standing asking or the blocks' bits, as
+            // the long way would ask (`crate::refmemo::mode`).
+            let covered = crate::refmemo::mode() != 2 || {
+                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+                let (from, to) = (address.max(start), (address + len).min(end));
+                from >= to || crate::watch::covered(from, to)
+            };
+            if covered {
+                crate::refmemo::hit();
+                return true;
+            }
         }
         let started = std::time::Instant::now();
         let same = self.nothing_new_found(address, len);

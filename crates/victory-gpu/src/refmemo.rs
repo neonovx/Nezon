@@ -22,10 +22,36 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Whether the memo is used (`VICTORY_REFRESH_MEMO=1`).
+/// Whether the memo is used (`VICTORY_REFRESH_MEMO=1` or `2`).
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_MEMO").is_some_and(|v| v == "1"))
+    mode() > 0
+}
+
+/// `VICTORY_REFRESH_MEMO`: 0 off, 1 as above, 2 without [`NEWS`].
+///
+/// Way 2 (off by default): an answer stands while its parts' news and the
+/// copy's number are the same, and the range is held now by the standing
+/// asking or known by its blocks' bits (`crate::watch::covered`, the cheap
+/// half of the long way, without the walk over the pages' notes). [`NEWS`]
+/// changes at every flush (each asking ahead takes the journal alone), so
+/// with way 1 an answer lived one flush at most: 276 of 7,445 a frame were
+/// answered from the memo on the open-world save, while the 174 MB heap
+/// alone cost ~4.4 ms a frame of walks, twelve times in different flushes.
+///
+/// Why it is the same answer: the long way says nothing is new when the
+/// range is held (bits or asking) and every page's last noted write is no
+/// later than what the copy took. A page noted written counts up its part's
+/// news; what the copy took (and its ranges, what shaders write in it,
+/// whether it is watched) counts up its number. Both unchanged: the notes
+/// and what was taken are as they were when the long way found nothing new;
+/// held now: the same as the long way would find.
+pub(crate) fn mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_REFRESH_MEMO").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
 }
 
 /// Counted up after anything that can turn any copy's "nothing new" into
@@ -109,11 +135,14 @@ pub(crate) fn line(frames: f64) -> String {
     )
 }
 
+/// Spans a copy keeps (the 174 MB heap is asked through dozens of views).
+const SLOTS: usize = 16;
+
 /// A copy's memo: the last few spans found to hold nothing new, each with
 /// [`NEWS`] and the copy's number as they were before it was found.
 #[derive(Default)]
 pub(crate) struct Memo {
-    slots: std::sync::Mutex<[(usize, usize, u64, u64, u64); 4]>,
+    slots: std::sync::Mutex<[(usize, usize, u64, u64, u64); SLOTS]>,
     next: std::sync::atomic::AtomicUsize,
     version: AtomicU64,
 }
@@ -138,7 +167,8 @@ impl Memo {
         };
         // An answer from the guards' bits alone (kept with 0) rests on nothing
         // the journal's asking ahead holds: its parts' news says it all.
-        slots.iter().any(|&(a, b, n, p, v)| a == from && b == to && (n == 0 || n == stamp.0) && (p, v) == (stamp.1, stamp.2))
+        let way2 = mode() == 2;
+        slots.iter().any(|&(a, b, n, p, v)| a == from && b == to && (way2 || n == 0 || n == stamp.0) && (p, v) == (stamp.1, stamp.2))
     }
 
     /// `[from, to)` holds nothing new, as of `stamp`.
@@ -150,7 +180,7 @@ impl Memo {
             *slot = (from, to, stamp.0, stamp.1, stamp.2);
             return;
         }
-        let at = self.next.fetch_add(1, Ordering::Relaxed) % 4;
+        let at = self.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
         slots[at] = (from, to, stamp.0, stamp.1, stamp.2);
     }
 }
