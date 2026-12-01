@@ -613,6 +613,56 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 #[cfg(windows)]
+/// Whether a list gives its tables' dynamic slots back all at once, one
+/// taking of the registered heaps' lock and of each heap's slot lock, rather
+/// than a table at a time (`VICTORY_DESC_LEASE=1`, off by default; ported
+/// from the victory-changes build). A frame gives back 13,000-19,000 tables,
+/// each under both locks the translating threads take for their blocks.
+#[cfg(windows)]
+pub(crate) fn lease_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DESC_LEASE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_DESC_LEASE=1: a list gives its tables' slots back at once");
+        }
+        on
+    })
+}
+
+/// Gives back the dynamic slots `(title heap, first, n)` of a list's tables,
+/// those of a heap together ([`lease_on`]; else one by one).
+#[cfg(windows)]
+pub(crate) fn release_tables(tables: &[(usize, u32, u32)]) {
+    if tables.is_empty() {
+        return;
+    }
+    if !lease_on() {
+        for &(heap, first, n) in tables {
+            release_dynamic(heap, first, n);
+        }
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut done: Vec<usize> = Vec::new();
+    for &(heap, ..) in tables {
+        if done.contains(&heap) {
+            continue;
+        }
+        done.push(heap);
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped, under
+            // the lock held here).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_all(tables.iter().filter(|t| t.0 == heap).map(|&(_, first, n)| (first, n)));
+        }
+    }
+}
+
+/// Gives back dynamic slots of the host heap behind the title heap at
+/// `heap`, if that heap still exists.
+#[cfg(windows)]
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)

@@ -3130,6 +3130,26 @@ impl HostHeap {
         }
     }
 
+    /// [`HostHeap::release`] of each of `ranges`, under one taking of the
+    /// lock (`VICTORY_DESC_LEASE=1`).
+    pub(crate) fn release_all(&self, ranges: impl Iterator<Item = (u32, u32)>) {
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut given, mut any) = (0u32, false);
+        for (first, n) in ranges {
+            let Some(at) = first.checked_sub(self.count) else { continue };
+            let end = (at + n).min(self.dynamic) as usize;
+            if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                given += slots.iter().filter(|taken| **taken).count() as u32;
+                slots.fill(false);
+                any = true;
+            }
+        }
+        if any {
+            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
