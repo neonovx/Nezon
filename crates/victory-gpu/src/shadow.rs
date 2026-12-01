@@ -2555,6 +2555,16 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Host copies made so far (never goes down): what a cache of lookups
+/// compares with, as a new copy may stand for memory an older one did
+/// (`crate::draw` root views, `VICTORY_ROOT_VIEW_CACHE`).
+static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`MADE`]'s count.
+pub(crate) fn generation() -> u64 {
+    MADE.load(Ordering::Acquire)
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
@@ -3055,6 +3065,7 @@ impl Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
+        MADE.fetch_add(1, Ordering::AcqRel);
         Shadow {
             landings: Mutex::default(),
             landing: Default::default(),

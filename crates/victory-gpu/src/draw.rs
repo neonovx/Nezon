@@ -474,6 +474,9 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// Root views looked up in this list ([`root_view_cache`]): (title
+    /// address, SRV) -> host address, the host list, host copies made then.
+    root_cache: std::collections::HashMap<(u64, bool), (u64, usize, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl Drop for State {
@@ -483,6 +486,31 @@ impl Drop for State {
 }
 
 impl State {
+    /// [`root_view`], once per host list for a title address while no host
+    /// copy was made since ([`root_view_cache`]).
+    fn root_view_cached(&mut self, list: &HostList, address: u64, srv: bool) -> Option<u64> {
+        if !root_view_cache() {
+            return root_view(list, address, srv);
+        }
+        let host = std::ptr::from_ref(list) as usize;
+        // Read before the lookup: a copy made while it runs ends the entry.
+        let generation = crate::shadow::generation();
+        if let Some(&(gpu, at, made)) = self.root_cache.get(&(address, srv))
+            && at == host
+            && made == generation
+        {
+            return Some(gpu);
+        }
+        let (gpu, kept) = root_view_kept(list, address, srv)?;
+        if kept {
+            if self.root_cache.len() > 4096 {
+                self.root_cache.clear();
+            }
+            self.root_cache.insert((address, srv), (gpu, host, generation));
+        }
+        Some(gpu)
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -504,6 +532,7 @@ impl State {
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        self.root_cache.clear();
         self.tables_gone = true;
     }
 }
@@ -983,6 +1012,28 @@ fn constant_in_copy(list: &HostList, address: u64, size: u32) -> Option<(ID3D12R
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+    root_view_kept(list, address, srv).map(|(gpu, _)| gpu)
+}
+
+/// Whether a list's root views are looked up once per host list while no
+/// host copy was made since (`VICTORY_ROOT_VIEW_CACHE=1`, off by default;
+/// from the victory-changes build, which measured 7-12 ms of the translating
+/// threads a frame in the city for finding each draw's root views again).
+/// Only host-copy addresses are kept (their refresh is a step the list
+/// already has); constant buffers filled into upload memory are filled anew.
+fn root_view_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_ROOT_VIEW_CACHE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_ROOT_VIEW_CACHE=1: a list's root views are looked up once");
+        }
+        on
+    })
+}
+
+/// [`root_view`], and whether it is the host copy's address.
+fn root_view_kept(list: &HostList, address: u64, srv: bool) -> Option<(u64, bool)> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_ROOT_VIEW_MB")
@@ -999,9 +1050,9 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         shadow.refresh(list, address, len);
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
-        return Some(gpu);
+        return Some((gpu, true));
     }
-    list.fill_scratch(address as *const u8, len)
+    list.fill_scratch(address as *const u8, len).map(|gpu| (gpu, false))
 }
 
 macro_rules! once {
@@ -1937,7 +1988,7 @@ impl State {
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
+                    let Some(mut gpu) = self.root_view_cached(list, address, srv) else {
                         continue;
                     };
                     if biased {
