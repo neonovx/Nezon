@@ -3239,8 +3239,25 @@ fn forward_fills(runs: &[&HostList]) {
                 Step::Placed(p) => {
                     // A later copy over the same bytes replaces what is known.
                     placed.retain(|&(d, s, l)| !meet((d, d + l), (p.dst, p.dst + p.len)) && !meet((s, s + l), (p.dst, p.dst + p.len)));
-                    if p.source_taken() && !touches(&written, p.src, p.src + p.len) {
+                    let (taken, src_written) = (p.source_taken(), touches(&written, p.src, p.src + p.len));
+                    if taken && !src_written {
                         placed.push((p.dst, p.src, p.len));
+                    } else if touches(&written, p.dst, p.dst + p.len) {
+                        // Said at the 1st, 2nd, 4th.. time: why a copy under
+                        // flights' writes cannot be read through.
+                        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n.is_power_of_two() {
+                            tracing::info!(
+                                n,
+                                dst = format_args!("{:#x}", p.dst),
+                                src = format_args!("{:#x}", p.src),
+                                len = p.len,
+                                source_taken = taken,
+                                source_under_flights = src_written,
+                                "a copy at its place under flights' writes is not read through (VICTORY_FILL_FORWARD=1)"
+                            );
+                        }
                     }
                 }
                 Step::Copy(dst, _, len) => {
