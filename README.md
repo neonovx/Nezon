@@ -199,6 +199,9 @@ architecture notes, the bug journal and findings.
 - `pipeline-pieces`: pipelines built from loose pieces, from VIctory-NVIDIA-RT (off; under test).
 - `nv2-ports`: VMEM_ALIGN4 and DirectStorage staging fixes from VIctory-NVIDIA (off; under test).
 - `flam-ports`: constants heap read in place and ray-tracing arena fixes from VIctory-Flamingo-Drive (off; under test).
+- `ro-skip`: shader writes leave out GPU-read-only title memory (`VICTORY_GPU_RO_SKIP`, off; under test for the ray-tracing frame swings).
+- `vchg-ports`: descriptor lease and root-view cache from the victory-changes build (off; under test).
+- `bside-ports`: full-RT fixes from Broadside-RT: demand-page limit, ambient for RT, BVH size answers (off; under test).
 - `rt-hw-clean`: hardware ray walks and memory serving from a Linux ray-tracing fork (off; tested and not adopted).
 
 See [PROGRESS.md](PROGRESS.md) for what's done, what's being worked on, and what's next.
@@ -246,6 +249,8 @@ Nezon stands on the work of everyone below. Thank you.
 - **VIctory-NVIDIA-RT**: pipelines from loose pieces (branch `pipeline-pieces`).
 - A **Linux hardware ray-tracing fork**: hardware ray walks and memory serving (branch `rt-hw-clean`).
 - **VIctory-Flamingo-Drive**: constants heap in place (`VICTORY_PORT_CONSTANTS`), early arena and partial lanes for the structure builder (branch `flam-ports`).
+- **victory-changes** (an AMD RX 9070 build): GPU read-only skip, descriptor lease, root-view cache (branches `ro-skip`, `vchg-ports`).
+- **Broadside-RT**: fault-page limit, RT ambient and BVH size answers (branch `bside-ports`).
 - **coastingVI**: pool block retiring, DirectStorage worker settings, NaN
   guard and the reflected-glass role (all off by default).
 - **CodeWalker** (gta6 branch): the RPF9 and texture database formats the

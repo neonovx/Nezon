@@ -46,21 +46,30 @@ per frame from the play log; lower is better.
   about 15 GB reserved but only about 4 GB in use, with about 7 GB of empty
   space. Packing textures tighter is next, to stop the VRAM overflows (VRAM
   peaks around 22.5 of 24 GB).
-- **RAM growth.** Committed memory grows about 12-17 GB an hour over long
-  sessions. The cause is being tracked down.
+- **RAM leak: found, fix in progress.** The texture-view shape table never
+  lets entries go. It grows from about 2,000 entries to 3.7 million, about 1 GB
+  in 22 minutes, which accounts for the committed memory growing over long
+  sessions.
 - **Ray-tracing frame swings.** With ray tracing on, frame times swing because
-  of a wait in the middle of the frame for a tiny upload fill. A fix is in
-  progress.
+  of a wait in the middle of the frame for a tiny upload fill. The fix under
+  test is `VICTORY_GPU_RO_SKIP` (branch `ro-skip`, from the victory-changes
+  build): shader writes leave out title memory the GPU only reads.
 - **Next CPU targets:** refreshes (about 21 ms a frame) and readbacks (about
   13 ms a frame).
 - **Ports under test** (all off by default):
   - Branch `nv2-ports`, from VIctory-NVIDIA: `VICTORY_VMEM_ALIGN4` (dword
     memory accesses drop the two low address bits), `VICTORY_DSTORAGE_STAGING_NEXT`
     and `VICTORY_DSTORAGE_POLL_WAIT_US` (DirectStorage staging fixes).
-  - Branch `flam-ports`, from VIctory-Flamingo-Drive: `VICTORY_PORT_CONSTANTS`
-    (the title's 174 MB constants buffer read in place, a lead for the cafe
-    face speckle and for prep time), `VICTORY_ARENA_EARLY` and
-    `VICTORY_PARTIAL_LANES` (fixes for empty ray-tracing structures on NVIDIA).
+  - Branch `flam-ports`, from VIctory-Flamingo-Drive: `VICTORY_ARENA_EARLY`
+    and `VICTORY_PARTIAL_LANES` (fixes for empty ray-tracing structures on
+    NVIDIA).
+  - Branch `vchg-ports`, from the victory-changes build: `VICTORY_DESC_LEASE`
+    (a list hands back its descriptor slots under one lock) and
+    `VICTORY_ROOT_VIEW_CACHE` (root views looked up once while nothing changed).
+  - Branch `bside-ports`, from Broadside-RT, for full ray tracing:
+    `VICTORY_MEMORY_FAULT_PAGES` (caps pages served on demand each frame; 169
+    pages a frame were read and none used), `VICTORY_AMBIENT_RT` and
+    `VICTORY_BVH_SIZE_ANSWER`.
   - Branch `fox-ports`, from foxhound: `VICTORY_PLANE_SAME`,
     `VICTORY_ROOM_REAL` and `VICTORY_BURY_ASIDE` are still being measured.
 - **Visual bugs:** speckles on faces in the cafe scene, and road markers
@@ -81,6 +90,12 @@ per frame from the play log; lower is better.
   darker.
 - **foxhound's host float forms** (`VICTORY_HOST_FLOAT`) and the **decal
   leave-out** (`VICTORY_LEAVE_OUT`): no gain worth the change.
+- **Flamingo Drive's constants heap in place** (`VICTORY_PORT_CONSTANTS`):
+  slower, 67-71 ms against 60 ms.
+- **Filling title memory on the card** (`VICTORY_FILL_TITLE`): slower, about
+  100 ms against 75 ms.
+- **The victory-changes build's "RT fps"** figure most likely came from runs
+  with ray tracing off, so it isn't a target to match.
 - **RTX Memory Shim**: nothing to port. Nezon already pools texture memory,
   and its eviction rate would make things worse.
 - **Whiplash NVIDIA as a whole**: slower than Nezon in the same save (median
@@ -88,6 +103,18 @@ per frame from the play log; lower is better.
 - Earlier dead ends (no measurable gain): Hydra's guard lock alone, more
   mapping threads, the write-map experiment, BCPack's fast decoder on a CPU
   without AVX-512.
+
+## How tests are run
+
+- One game at a time: the play, bench and screenshot scripts take
+  `GAME_RUN.lock` atomically, so runs never share the GPU.
+- Measurements use windows with no shader compiling in them. The first run of
+  a new build or driver compiles pipelines and isn't comparable.
+- Loading a save adds a burst of about 32 seconds of extra work at the start;
+  measurement windows start after it.
+- Runs are kept short (windows cut by about half) to save time.
+- One night the C: drive filled up and runs failed, so free disk space is now
+  checked before long runs.
 
 ## Branches
 
@@ -97,7 +124,10 @@ per frame from the play log; lower is better.
 | `unified` | Main development line |
 | `dlss-framegen` | DLSS and Frame Generation through Streamline (off by default) |
 | `nv2-ports` | VIctory-NVIDIA ports, under test |
-| `flam-ports` | VIctory-Flamingo-Drive ports, under test |
+| `flam-ports` | VIctory-Flamingo-Drive ports (constants heap rejected, arena fixes under test) |
+| `ro-skip` | GPU read-only skip for the RT frame swings, under test |
+| `vchg-ports` | victory-changes ports, under test |
+| `bside-ports` | Broadside-RT full-RT ports, under test |
 | `fox-ports` | foxhound ports, partly rejected, rest under test |
 | `pipeline-pieces` | Loose-piece pipelines, being implemented |
 | `rt-hw-clean` | Hardware ray walks, not adopted |
