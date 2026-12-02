@@ -2720,6 +2720,11 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// Where in `copies` the copies at their place are ([`place`]), in order.
+    placed: Vec<usize>,
+    /// Fills done at their place on the card, to be checked once the list
+    /// has landed (`VICTORY_FILL_AT_PLACE=verify`).
+    fill_checks: Vec<place::FillCheck>,
 }
 
 impl Deferred {
@@ -4229,6 +4234,7 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    place::log_fills(frames);
     crate::watch::port_guard_line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -4251,6 +4257,7 @@ mod font;
 mod panel;
 mod specs;
 mod place;
+pub(crate) use place::{FILL_TABLE, FILL_TEXTURE};
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -4411,6 +4418,9 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    // Fills done at their place, checked (`VICTORY_FILL_AT_PLACE=verify`):
+    // what the flights' shaders wrote is in title memory by now.
+    place::check_fills(list);
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
@@ -7668,6 +7678,13 @@ impl HostList {
         let known = self.deferred().filled.get(&key).copied();
         if known.is_some() {
             return known;
+        }
+        // Behind a copy at its place that writes it: on the card, here.
+        if let Some((_, gpu)) =
+            self.fill_at_place(src as usize, len as usize, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, place::FILL_ROOT)
+        {
+            self.deferred().filled.insert(key, gpu);
+            return Some(gpu);
         }
         let (gpu, to) = self.scratch(len)?;
         self.defer_fill(to, src, len as usize);

@@ -1189,6 +1189,61 @@ mod tests {
         }
     }
 
+    /// `VICTORY_FILL_AT_PLACE`: a fill behind a copy at its place in the list
+    /// reads, on the card at its place, what the copy wrote there, with a
+    /// shader's write between taken; the later of two copies counts; a fill the
+    /// copy writes only part of, or one written on the CPU behind the copy, is
+    /// left to the CPU.
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_FILL_AT_PLACE=1 and a process of its own"]
+    fn fills_behind_a_copy_at_its_place_read_it_there() {
+        let Some(host) = host() else {
+            return;
+        };
+        assert_eq!(crate::host::place::fill_at_place_mode(), 1, "run with VICTORY_FILL_AT_PLACE=1");
+        let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let (title, start, shadow) = title_of(0x9500, true, LEN);
+        let (out, out_data) = host.shared_buffer(1 << 16).unwrap();
+        let all = host.new_list().unwrap();
+        shadow.refresh(&all, start as u64, LEN as u64);
+        all.close();
+        host.execute_own(&all);
+        settle_now(WHY_SYNC);
+        title[0..64].fill(3);
+        title[64..128].fill(4);
+        let list = host.new_list().unwrap();
+        const D: usize = 0x10000;
+        assert!(list.place_copy(start + D, start, 64));
+        // A shader writes 16 bytes of it between the copy and the fill.
+        shadow.gpu_writes(&list, (start + D + 16) as u64, 16);
+        write(host, &list, &shadow, D + 16, &[8; 16]);
+        let (a, _) = list.fill_at_place(start + D, 64, source, crate::host::FILL_TEXTURE).expect("behind a copy that writes all of it");
+        // SAFETY: an open list; live buffers.
+        unsafe { list.list.CopyBufferRegion(&out, 0, &a, 0, 64) };
+        assert!(list.fill_at_place(start + D + 32, 64, source, crate::host::FILL_TEXTURE).is_none(), "part of it only");
+        // The later copy over it counts.
+        assert!(list.place_copy(start + D, start + 64, 64));
+        let (b, _) = list.fill_at_place(start + D, 64, source, crate::host::FILL_TEXTURE).expect("behind the later copy");
+        // SAFETY: an open list; live buffers.
+        unsafe { list.list.CopyBufferRegion(&out, 64, &b, 0, 64) };
+        // Written on the CPU behind the copy: left to the CPU.
+        list.defer_copy((start + D) as *mut u8, (start + 128) as *const u8, 4);
+        assert!(list.fill_at_place(start + D, 64, source, crate::host::FILL_TEXTURE).is_none(), "a title copy behind it");
+        list.close();
+        host.execute_own(&list);
+        settle_now(WHY_SYNC);
+        // SAFETY: the mapping; the copies into it have run.
+        let read = unsafe { std::slice::from_raw_parts(out_data, 128) };
+        assert_eq!(&read[0..16], &[3; 16], "the copy's bytes");
+        assert_eq!(&read[16..32], &[8; 16], "the shader's write between");
+        assert_eq!(&read[32..64], &[3; 32], "the copy's bytes");
+        assert_eq!(&read[64..128], &[4; 64], "the later copy's bytes");
+        // With the debug layer.
+        if let Some(said) = host.log_messages() {
+            eprintln!("{said}");
+        }
+    }
+
     /// Declared writes beside the title's own, in the same 64 KiB pieces and
     /// dword by dword, flights landing while later ones are in the air: in
     /// the end title memory and the card hold what each wrote last. (A byte

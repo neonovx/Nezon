@@ -1093,7 +1093,18 @@ extern "system" fn copy_texture_region(
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
-            let buffer = match list.place_source(data as usize, bytes as usize) {
+            let at_place = || {
+                // What a copy at its place earlier in the list wrote there,
+                // as of this place (`VICTORY_FILL_AT_PLACE`).
+                list.fill_at_place(
+                    data as usize,
+                    bytes as usize,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    crate::host::FILL_TEXTURE,
+                )
+                .map(|(buffer, _)| buffer)
+            };
+            let buffer = match list.place_source(data as usize, bytes as usize).or_else(at_place) {
                 // What shaders wrote to it, at this place of the list.
                 Some(buffer) => buffer,
                 None => {
