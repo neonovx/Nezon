@@ -30,7 +30,9 @@ param(
     [switch]$Cpp,
     # Extra victory arguments, e.g. "--console series-s".
     [string]$VictoryArgs = "",
-    [switch]$NoWait
+    [switch]$NoWait,
+    # Nsight diagnostic mode + verbose embedded logging (to find what an incompatibility is).
+    [switch]$Diagnostic
 )
 . (Join-Path $PSScriptRoot "gamelock.ps1")
 $ngfx = "C:\Program Files\NVIDIA Corporation\Nsight Graphics 2026.4.0\host\windows-desktop-nomad-x64\ngfx-capture.exe"
@@ -64,7 +66,8 @@ try {
     }
     $argsList = @("-e", "`"$Exe`"", "--wd", "`"$(Split-Path $game)`"",
         "--output-dir", "`"$out`"", "-n", $FrameCount, $trigger,
-        "--no-hud", "--terminate-after-capture", "--no-block-on-interfering-application", "--args", "`"run $game --execute $VictoryArgs`"")
+        "--no-hud", "--terminate-after-capture", "--no-block-on-interfering-application", "--no-block-on-first-incompatibility", "--args", "`"run $game --execute $VictoryArgs`"")
+    if ($Diagnostic) { $argsList = @("--diagnostic-mode", "--embed-logging-verbose") + $argsList }
     if ($Cpp) {
         $ngfx = Join-Path (Split-Path $ngfx) "ngfx.exe"
         $argsList = @("--no-timeout", "--activity", "`"Generate C++ Capture`"", "--output-dir", "`"$out`"",
@@ -82,6 +85,8 @@ try {
     Stop-OwnVictory -Since $started
     $files = Get-ChildItem $out -Include "*.ngfx-capture", "*.vcxproj", "*.sln", "CMakeLists.txt" -Recurse
     foreach ($f in $files) { Write-Output ("capture={0} size={1:N0} MB" -f $f.FullName, ($f.Length / 1MB)) }
+    # Nsight goes on past incompatibilities (no blocking dialog): say so, replays of such captures may fail.
+    if ((Get-Content $log -Raw -ErrorAction SilentlyContinue) -match "Incompatibilities \((\d+)\):((?:\s*>.*)+)") { Write-Warning ("Nsight reported {0} incompatibilit(y/ies) during capture:{1}`n  replay may fail; see $log" -f $Matches[1], $Matches[2]) }
     if (-not $files) { Write-Output "no capture written; see $log"; exit 1 }
 }
 finally {

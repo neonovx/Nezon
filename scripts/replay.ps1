@@ -22,15 +22,17 @@ $code = 0
 try {
     Write-Output "replaying $cap ($Loops loops)"
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    & "$bin\ngfx-replay.exe" --no-present-blit --present-hidden --vsync-off -n $Loops --perf-report-dir $Out $cap *> (Join-Path $Out "replay.log")
+    & "$bin\ngfx-replay.exe" --no-block-on-incompatibility --no-present-blit --present-hidden --vsync-off -n $Loops --perf-report-dir $Out $cap *> (Join-Path $Out "replay.log")
     $code = $LASTEXITCODE
     Write-Output ("replay exit={0} seconds={1:N1} report={2}" -f $code, $sw.Elapsed.TotalSeconds, $Out)
+    $fatal = Select-String -Path (Join-Path $Out "replay.log") -Pattern "Fatal Exception.*" | Select-Object -First 1
+    if ($fatal) { Write-Output "replay FAILED: $($fatal.Matches[0].Value) (see replay.log)"; if ($code -eq 0) { $code = 1 } }
 
     if ($Trace) {
         $traceOut = Join-Path $Out "trace"
         New-Item -ItemType Directory -Force $traceOut | Out-Null
         $tlog = Join-Path $Out "trace.log"
-        & "$bin\ngfx.exe" --no-timeout --activity "GPU Trace Profiler" --output-dir $traceOut --replay $cap `
+        & "$bin\ngfx.exe" --no-timeout --activity "GPU Trace Profiler" --output-dir $traceOut --replay "--no-block-on-incompatibility `"$cap`"" `
             --start-on-replay-begin --stop-on-replay-end --auto-export *> $tlog
         if (Select-String -Path $tlog -Pattern "Counters unavailable" -Quiet) { Write-Output "trace FAILED: GPU performance counters unavailable"; $code = 1 }
         elseif (Select-String -Path $tlog -Pattern "Succeeded to export" -Quiet) { Write-Output "trace done: $traceOut" }
