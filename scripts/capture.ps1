@@ -36,6 +36,9 @@ param(
 $ngfx = "C:\Program Files\NVIDIA Corporation\Nsight Graphics 2026.4.0\host\windows-desktop-nomad-x64\ngfx-capture.exe"
 $game = $script:GameExe
 if (-not (Test-Path $Exe)) { Write-Error "no exe: $Exe"; exit 2 }
+if ($AfterHeavyMs -ge 0 -and -not ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Exe))).Contains('VICTORY_NGFX_HEAVY_MS')) {
+    Write-Error "-AfterHeavyMs needs an exe with VICTORY_NGFX_HEAVY_MS (diagnostics build from diag-tools or later): $Exe"; exit 3
+}
 if (-not (Test-Path $ngfx)) { Write-Error "Nsight Graphics not found: $ngfx"; exit 4 }
 
 try { Enter-GameLock -Owner "$Owner (capture.ps1 $Label)" -NoWait:$NoWait } catch { Write-Error $_; exit 2 }

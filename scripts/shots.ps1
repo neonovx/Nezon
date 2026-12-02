@@ -16,6 +16,8 @@ param(
 )
 $root = Split-Path $PSScriptRoot -Parent
 if (-not $Exe) { $Exe = Join-Path $root "target\diag\victory.exe" }
+# A release exe saves no PNGs (VICTORY_CAPTURE is diagnostics-only): stop before taking the lock.
+& (Join-Path $PSScriptRoot "assert-capture.ps1") -Exe $Exe; if ($LASTEXITCODE -eq 3) { exit 3 }
 $game = "F:\xboxgame1234\game_scarlett_master.exe"
 $lock = "F:\ProjectModding\GAME_RUN.lock"
 # Taken atomically (CreateNew fails if another script holds it): two scripts that both saw it
