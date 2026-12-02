@@ -36,7 +36,7 @@ if (-not $vtune) {
     exit 4
 }
 if (-not (Test-Path $Exe)) { Write-Error "no exe: $Exe"; exit 2 }
-if (-not (Test-Path ([IO.Path]::ChangeExtension($Exe, ".pdb")))) { Write-Warning "no .pdb next to $Exe: functions will show as addresses" }
+if (-not (Test-Path ([IO.Path]::ChangeExtension($Exe, ".pdb")))) { Write-Warning "no .pdb next to ${Exe}: functions will show as addresses" }
 
 $knobs = switch ($Analysis) {
     "hotspots" { @("-knob", "sampling-mode=hw", "-knob", "enable-stack-collection=true") }
@@ -52,7 +52,7 @@ try {
     New-Item -ItemType Directory -Force (Split-Path $res) | Out-Null
     Set-RunEnv -Data $saves.Data -Cache $saves.Cache -Keys $Keys -Preset $Preset -Env $Env
     $vargs = @("run", $script:GameExe, "--execute") + ($VictoryArgs -split ' ' | Where-Object { $_ })
-    Write-Output "vtune $Analysis: collecting $Duration s after $Delay s into $res"
+    Write-Output "vtune ${Analysis}: collecting $Duration s after $Delay s into $res"
     Push-Location (Split-Path $script:GameExe)
     try {
         & $vtune -collect $Analysis @knobs -r $res -search-dir (Split-Path $Exe) -resume-after $Delay -duration ($Delay + $Duration) `
