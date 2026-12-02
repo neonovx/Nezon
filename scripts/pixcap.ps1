@@ -14,6 +14,7 @@ param(
     [switch]$NoWait
 )
 . (Join-Path $PSScriptRoot "gamelock.ps1")
+$savedEnv = Save-RunEnv
 $px = "C:\Program Files\Microsoft PIX\2611.19\pixtool.exe"
 if (-not (Test-Path $px)) { Write-Output "PIX not installed: $px"; exit 4 }
 if (-not (Test-Path $Exe)) { Write-Error "no exe: $Exe"; exit 2 }
@@ -39,5 +40,5 @@ try {
         $code = 0
     } else { Write-Output "FAILED: no capture; see $out\pixtool.out" }
 }
-finally { Exit-GameLock }
+finally { Exit-GameLock; Restore-RunEnv $savedEnv }
 exit $code

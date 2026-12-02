@@ -6,8 +6,13 @@ param(
     [string]$Exe = "$PSScriptRoot\..\target\release\victory.exe",
     # empty: Series X (sharp, 1440p inside); series-s: Series S
     [string]$Console = "",
-    # "coolfox": cool_fox's Play-VIctory.cmd switches (this branch's fast path); "none".
-    [string]$Preset = "coolfox",
+    # "play" (default): the Play preset from scripts\play-preset.psd1 (the one source of truth; "coolfox" is the
+    # old name for the same set); "none". A VICTORY_* / SCARLETT_* variable already set in this shell wins.
+    [string]$Preset = "play",
+    # Log filter (VICTORY_LOG), e.g. "info" or "warn,victory_gpu::host=debug". Empty: the preset's.
+    [string]$Log = "",
+    # Print the VICTORY_* / SCARLETT_* environment this run would get and stop (no game, no preload).
+    [switch]$DumpEnv,
     # Named ranges per command for Nsight Graphics' GPU Trace (diagnostics build).
     [switch]$GpuMarkers,
     # Skip making the pipelines earlier runs drew with before a new build's or driver's first run.
@@ -22,17 +27,15 @@ if ($GpuMarkers) {
     $env:VICTORY_GPU_MARKERS = "1"
     if (-not $PSBoundParameters.ContainsKey("Exe")) { $Exe = Join-Path $PSScriptRoot "..\target\diag\victory.exe" }
 }
-if ($Preset -eq "coolfox") {
-    $fast = @{ VICTORY_AMBIENT_AIR='1.5'; VICTORY_TEXTURE_NO_WAIT='1'; VICTORY_RELAY='2'; VICTORY_WIDE_BACK='1'
-        VICTORY_CARD_REHASH_RUNS='1'; VICTORY_JOIN_COPIES='1'; VICTORY_INDIRECT_WINDOW='1'; VICTORY_RELAY_COPY='1'
-        VICTORY_CARD_STEPS='2'; VICTORY_INDIRECT_BATCH='2'; VICTORY_MAP_THREADS='1'; VICTORY_CARD_AWAKE='1'
-        VICTORY_SHOW_AFTER='1'; VICTORY_AMBIENT='1.1'; VICTORY_AMBIENT_SKY='3'; VICTORY_AMBIENT_REFLECT_GLASS='1'; VICTORY_AMBIENT_SPECULAR='0.8,0.6,3'; SCARLETT_SKIP_TEX_MAP='1'; SCARLETT_AOT_TEXTURES='3'; VICTORY_THIN='1'; VICTORY_JOIN_PARTS='8'
-        VICTORY_UPLOAD_AHEAD='1'; VICTORY_LEVELS_ON_DEMAND='0'; VICTORY_CARD_BUFFERS_MIN_KB='64'; VICTORY_LOG='warn,victory_gpu::host=info'
-        VICTORY_PIPELINE_BOOK='1'; VICTORY_TEXTURE_ROOM_PERCENT='95'
-        VICTORY_TEXTURE_STAGE_MS='40'; VICTORY_TEXTURE_CATCHUP='0'; VICTORY_PLACED_NORMAL='1'
-        VICTORY_TAKE_BLOCKS='1'; VICTORY_WC_NO_BACK='1'; VICTORY_GPU_RO_SKIP='1'; VICTORY_REFRESH_MEMO='2'; VICTORY_MEMO_FINE='1' }
+if ($Preset -eq "coolfox") { $Preset = "play" }   # old name: play-nezon's "coolfox" always meant the Play set
+if ($Preset -ne "none") {
+    $fast = Import-PowerShellDataFile (Join-Path $PSScriptRoot "play-preset.psd1")
+    $key = @($fast.Keys | Where-Object { $_ -ieq $Preset })
+    if (-not $key) { throw "no preset '$Preset' in scripts\play-preset.psd1 (have: $($fast.Keys -join ', '), none)" }
+    $fast = $fast[$key[0]]
     foreach ($k in $fast.Keys) { if (-not (Test-Path "Env:$k")) { Set-Item "Env:$k" $fast[$k] } }
 }
+if ($Log) { $env:VICTORY_LOG = $Log }
 foreach ($v in "VICTORY_KEYS", "VICTORY_CAPTURE", "VICTORY_CAPTURE_FRAMES", "VICTORY_DUMP_TARGETS") {
     Remove-Item "Env:$v" -ErrorAction SilentlyContinue
 }
@@ -40,6 +43,10 @@ New-Item -ItemType Directory -Force $Cache, $Data | Out-Null
 $env:VICTORY_CACHE_DIR = $Cache
 $env:VICTORY_DATA_DIR = $Data
 if (-not $env:SCARLETT_ASSET_DIR) { $env:SCARLETT_ASSET_DIR = "F:\ProjectModding\tools\GameBuild\out\assets\shards" }; if (-not $env:SCARLETT_AOT_DIR) { $env:SCARLETT_AOT_DIR = "F:\ProjectModding\tools\GameBuild\out\shaders" } # GameBuild moved to tools\ (2026-12-02); the exe's compiled default is the old path
+if ($DumpEnv) {
+    Get-ChildItem Env: | Where-Object { $_.Name -like 'VICTORY_*' -or $_.Name -like 'SCARLETT_*' } | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }
+    return
+}
 # Shader preload (after Whiplash's "Warm up & Launch"): the first run of a new build or driver,
 # or any run with -Preload, first translates every shader into the cache and then makes the
 # pipelines earlier runs drew with (victory preload = `shaders` + `warm --used`, the pipelines in

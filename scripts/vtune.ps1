@@ -25,6 +25,7 @@ param(
     [switch]$NoWait
 )
 . (Join-Path $PSScriptRoot "gamelock.ps1")
+$savedEnv = Save-RunEnv
 $vtune = @("C:\Program Files (x86)\Intel\oneAPI\vtune\latest\bin64\vtune.exe", "C:\Program Files\Intel\oneAPI\vtune\latest\bin64\vtune.exe") |
     Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $vtune) {
@@ -70,5 +71,5 @@ try {
         $code = 0
     } else { Write-Output "FAILED: no result; see $res.collect.log" }
 }
-finally { Exit-GameLock }
+finally { Exit-GameLock; Restore-RunEnv $savedEnv }
 exit $code

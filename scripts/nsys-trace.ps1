@@ -17,6 +17,7 @@ param(
     [switch]$NoWait
 )
 . (Join-Path $PSScriptRoot "gamelock.ps1")
+$savedEnv = Save-RunEnv
 $nsys = Get-ChildItem "C:\Program Files\NVIDIA Corporation\Nsight Systems*\target-windows-x64\nsys.exe" -ErrorAction SilentlyContinue |
     Sort-Object FullName -Descending | Select-Object -First 1
 if (-not $nsys) {
@@ -52,5 +53,5 @@ try {
         $code = 0
     } else { Write-Output "FAILED: no report written; see $out\nsys.log"; $code = 1 }
 }
-finally { Exit-GameLock }
+finally { Exit-GameLock; Restore-RunEnv $savedEnv }
 exit $code

@@ -21,6 +21,7 @@ param(
     [switch]$NoWait
 )
 . (Join-Path $PSScriptRoot "gamelock.ps1")
+$savedEnv = Save-RunEnv
 if (-not $Frames -and $AfterSeconds -lt 0) { Write-Error "give -Frames or -AfterSeconds"; exit 2 }
 if (-not (Test-Path $Exe)) { Write-Error "no exe: $Exe"; exit 2 }
 $freeGB = (Get-PSDrive F).Free / 1GB
@@ -47,5 +48,5 @@ try {
     Stop-OwnVictory -Since $started
     Get-ChildItem $out -Filter *.rdc | ForEach-Object { Write-Output ("rdc={0} size={1:N2} GB" -f $_.FullName, ($_.Length / 1GB)) }
 }
-finally { Exit-GameLock }
+finally { Exit-GameLock; Restore-RunEnv $savedEnv }
 exit $code

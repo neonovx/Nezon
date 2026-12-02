@@ -20,7 +20,7 @@ param(
     [string]$Keys = "6:Enter,9:Enter,12:Enter,15:Enter,18:Enter,21:Enter,24:Enter,27:Enter,30:Enter,33:Enter,36:Enter,40:Enter,45:Enter,50:Enter",
     # Extra environment, "NAME=value;NAME=value" (applied after the preset).
     [string]$Env = "",
-    # "play" (play-nezon.ps1's preset) or "none".
+    # "play" (scripts\play-preset.psd1 Play preset) or "none".
     [string]$Preset = "play",
     [string]$Exe = "F:\ProjectModding\targets\target-diagtools\diag\victory.exe",
     [int]$TimeoutSeconds = 900,
@@ -38,6 +38,7 @@ param(
     [switch]$KeepBar
 )
 . (Join-Path $PSScriptRoot "gamelock.ps1")
+$savedEnv = Save-RunEnv
 $ngfx = "C:\Program Files\NVIDIA Corporation\Nsight Graphics 2026.4.0\host\windows-desktop-nomad-x64\ngfx-capture.exe"
 $game = $script:GameExe
 if (-not (Test-Path $Exe)) { Write-Error "no exe: $Exe"; exit 2 }
@@ -94,5 +95,5 @@ try {
     if (-not $files) { Write-Output "no capture written; see $log"; exit 1 }
 }
 finally {
-    Exit-GameLock
+    Exit-GameLock; Restore-RunEnv $savedEnv
 }

@@ -1,12 +1,18 @@
-# Shared helpers for the diagnostic runners (capture, replay, trace, rdcap, nsys-trace). Dot-source it:
+# Shared helpers for every game-running script (bench, shots, ab, capture, replay, trace, rdcap, pixcap,
+# nsys-trace, vtune and custom runners). Dot-source it:
 #   . (Join-Path $PSScriptRoot "gamelock.ps1")
 # GAME_RUN.lock rules (F:\ProjectModding\CLAUDE.md, Test Budget): taken atomically (CreateNew), names
 # pid=<PID>, waits in 15 s polls, a lock whose pid is gone is cleared, and it is released only when it
-# still names this pid.
+# still names this pid. The Play preset comes from scripts\play-preset.psd1 (data only, never executed).
 
 $script:GameLock = "F:\ProjectModding\GAME_RUN.lock"
 $script:GameExe = "F:\xboxgame1234\game_scarlett_master.exe"
+$script:GameDir = "F:\xboxgame1234"
+$script:PresetFile = Join-Path $PSScriptRoot "play-preset.psd1"
+$script:AssetDirDefault = "F:\ProjectModding\tools\GameBuild\out\assets\shards"
+$script:AotDirDefault = "F:\ProjectModding\tools\GameBuild\out\shaders"
 
+# Takes GAME_RUN.lock for this process. -NoWait throws "GPU busy: <holder>" instead of waiting.
 function Enter-GameLock {
     param([Parameter(Mandatory)][string]$Owner, [switch]$NoWait)
     while ($true) {
@@ -20,11 +26,12 @@ function Enter-GameLock {
                 Remove-Item $script:GameLock -ErrorAction SilentlyContinue; continue
             }
             if ($NoWait) { throw "GPU busy: $held" }
-            Write-Output "waiting for GAME_RUN.lock: $held"; Start-Sleep 15
+            Write-Host "waiting for GAME_RUN.lock: $held"; Start-Sleep 15
         }
     }
 }
 
+# Releases GAME_RUN.lock only if it still names this process.
 function Exit-GameLock {
     if ((Get-Content $script:GameLock -Raw -ErrorAction SilentlyContinue) -match "pid=$PID\b") {
         Remove-Item $script:GameLock -ErrorAction SilentlyContinue
@@ -51,28 +58,69 @@ function Stop-OwnVictory {
         Stop-Process -Force -Confirm:$false -ErrorAction SilentlyContinue
 }
 
-# The Play preset, read from play-nezon.ps1's $fast table without running that script.
-function Get-PlayPreset {
-    $file = Join-Path $PSScriptRoot "play-nezon.ps1"
-    $ast = [Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$null)
-    $assign = $ast.Find({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and
-        $n.Left.Extent.Text -eq '$fast' }, $true)
-    if (-not $assign) { throw "no `$fast table in $file" }
-    return $assign.Right.Expression.SafeGetValue()
+# A named preset from play-preset.psd1: "play" (the Play build), "coolfox" (the old bench set) or "none" (empty).
+function Get-Preset {
+    param([string]$Name = "play")
+    if ($Name -eq "none" -or -not $Name) { return @{} }
+    $all = Import-PowerShellDataFile $script:PresetFile
+    $key = @($all.Keys | Where-Object { $_ -ieq $Name })
+    if (-not $key) { throw "no preset '$Name' in $script:PresetFile (have: $($all.Keys -join ', '), none)" }
+    return $all[$key[0]]
 }
 
-# Clears per-run switches, then sets the save copy, cache, asset dirs, preset and -Env pairs.
+# The Play preset (kept for runners written against the first gamelock.ps1).
+function Get-PlayPreset { Get-Preset "play" }
+
+# The caller's VICTORY_* / SCARLETT_* variables, to put back with Restore-RunEnv in a finally block.
+function Save-RunEnv {
+    $saved = @{}
+    Get-ChildItem Env: | Where-Object { $_.Name -like 'VICTORY_*' -or $_.Name -like 'SCARLETT_*' } |
+        ForEach-Object { $saved[$_.Name] = $_.Value }
+    return $saved
+}
+
+# Removes every VICTORY_* / SCARLETT_* variable this process has, then puts back $Saved (Save-RunEnv), so no
+# switch of one run leaks into the next run of the same process.
+function Restore-RunEnv {
+    param([hashtable]$Saved = @{})
+    Get-ChildItem Env: | Where-Object { $_.Name -like 'VICTORY_*' -or $_.Name -like 'SCARLETT_*' } |
+        ForEach-Object { Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue }
+    foreach ($k in $Saved.Keys) { Set-Item "Env:$k" $Saved[$k] }
+}
+
+# Clears every VICTORY_* / SCARLETT_* switch (keeping SCARLETT_ASSET_DIR / SCARLETT_AOT_DIR when set, else the
+# GameBuild defaults), then sets the save copy, cache, preset and -Env pairs ("NAME=value;NAME=value").
 function Set-RunEnv {
     param([string]$Data, [string]$Cache, [string]$Keys = "", [string]$Preset = "play", [string]$Env = "")
-    Get-ChildItem Env: | Where-Object { $_.Name -like 'VICTORY_*' } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
-    foreach ($v in 'SCARLETT_SKIP_TEX_MAP', 'SCARLETT_AOT_TEXTURES') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
+    $asset = $env:SCARLETT_ASSET_DIR; $aot = $env:SCARLETT_AOT_DIR
+    Restore-RunEnv @{}
+    $env:SCARLETT_ASSET_DIR = $(if ($asset) { $asset } else { $script:AssetDirDefault })
+    $env:SCARLETT_AOT_DIR = $(if ($aot) { $aot } else { $script:AotDirDefault })
     $env:VICTORY_SHADER_LOOP_LIMIT = "128"; $env:VICTORY_PIPELINE_WAIT_MS = "2000"
     if ($Keys) { $env:VICTORY_KEYS = $Keys }
-    $env:VICTORY_CACHE_DIR = $Cache; $env:VICTORY_DATA_DIR = $Data
-    if (-not $env:SCARLETT_ASSET_DIR) { $env:SCARLETT_ASSET_DIR = "F:\ProjectModding\tools\GameBuild\out\assets\shards" }
-    if (-not $env:SCARLETT_AOT_DIR) { $env:SCARLETT_AOT_DIR = "F:\ProjectModding\tools\GameBuild\out\shaders" }
-    if ($Preset -eq "play") { $t = Get-PlayPreset; foreach ($k in $t.Keys) { Set-Item "Env:$k" ([string]$t[$k]) } }
-    foreach ($kv in ($Env -split ';')) { if ($kv -match '^\s*([^=]+)=(.*)$') { Set-Item "Env:$($Matches[1].Trim())" $Matches[2] } }
+    if ($Cache) { $env:VICTORY_CACHE_DIR = $Cache }
+    if ($Data) { $env:VICTORY_DATA_DIR = $Data }
+    $t = Get-Preset $Preset
+    foreach ($k in $t.Keys) { Set-Item "Env:$k" ([string]$t[$k]) }
+    Add-EnvPairs $Env
+}
+
+# Sets "NAME=value;NAME=value" pairs (an empty value clears that variable).
+function Add-EnvPairs {
+    param([string]$Env = "")
+    foreach ($kv in ($Env -split ';')) {
+        if ($kv -match '^\s*([^=]+)=(.*)$') {
+            $n = $Matches[1].Trim(); $v = $Matches[2]
+            if ($v -eq '') { Remove-Item "Env:$n" -ErrorAction SilentlyContinue } else { Set-Item "Env:$n" $v }
+        }
+    }
+}
+
+# Writes this process's VICTORY_* / SCARLETT_* variables, sorted NAME=value, to $Path (the run's env record).
+function Write-RunEnv {
+    param([Parameter(Mandatory)][string]$Path)
+    Get-ChildItem Env: | Where-Object { $_.Name -like 'VICTORY_*' -or $_.Name -like 'SCARLETT_*' } | Sort-Object Name |
+        ForEach-Object { "$($_.Name)=$($_.Value)" } | Set-Content $Path -Encoding utf8
 }
 
 # A copy of the 70% open-world saves (never the ones Neon plays with), shared with bench.ps1.
@@ -81,6 +129,34 @@ function Get-SaveCopy {
     if (-not (Test-Path "$base\data")) { Copy-Item "$env:LOCALAPPDATA\ztrx\data" "$base\data" -Recurse }
     New-Item -ItemType Directory -Force "$base\cache" | Out-Null
     return @{ Data = "$base\data"; Cache = "$base\cache" }
+}
+
+# Build + driver stamp of an exe (what play-nezon.ps1's warm-stamp.txt holds).
+function Get-ExeStamp {
+    param([Parameter(Mandatory)][string]$Exe)
+    $built = Get-Item $Exe
+    $driver = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -ExpandProperty DriverVersion) -join ","
+    return "$($built.Length) $($built.LastWriteTimeUtc.Ticks) $driver"
+}
+
+# `victory preload` (translate every shader, then make the pipelines earlier runs drew with) when $Exe or the
+# driver changed since the last preload into $Cache (stamp: <cache>\pipelines\bench-preload-stamp.txt), or with
+# -Force. Uses the current environment (call after Set-RunEnv). Call while holding GAME_RUN.lock; a preload
+# does not count toward the 10-minute test budget. Returns $true when it preloaded.
+function Invoke-PreloadIfNew {
+    param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Cache, [string]$Log = "", [switch]$Force)
+    $dir = Join-Path $Cache "pipelines"; New-Item -ItemType Directory -Force $dir | Out-Null
+    $stampFile = Join-Path $dir "bench-preload-stamp.txt"
+    $stamp = "$(Get-ExeStamp $Exe) $([IO.Path]::GetFullPath($Exe))"
+    if (-not $Force -and (Test-Path $stampFile) -and (Get-Content $stampFile -Raw).Trim() -eq $stamp) { return $false }
+    if (-not $Log) { $Log = Join-Path $env:TEMP "victory-preload.log" }
+    Write-Host "new exe or driver: preloading shaders first ($Exe) -> $Log" -ForegroundColor Cyan
+    $t0 = Get-Date
+    & $Exe preload $script:GameDir *> $Log
+    $code = $LASTEXITCODE
+    Write-Host ("preload exit {0} after {1:N1} min" -f $code, ((Get-Date) - $t0).TotalMinutes)
+    if ($code -eq 0) { Set-Content $stampFile $stamp -Encoding utf8 }
+    return $true
 }
 
 # The newest Nsight capture: captures\nsight first, then the pre-2026-12-02 ones in archive\Nezon-capture\captures.
