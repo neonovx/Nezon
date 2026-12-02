@@ -49,7 +49,7 @@ while ($true) {
             Remove-Item $lock -ErrorAction SilentlyContinue; continue
         }
         if ($NoWait) { Write-Error "GPU busy: $held"; exit 2 }
-        Start-Sleep 15
+        Write-Output "waiting for GAME_RUN.lock: $held"; Start-Sleep 15
     }
 }
 $stamp = (Get-Date).ToString("yyyyMMdd_HHmmss") + "_$Label"
@@ -93,7 +93,7 @@ try {
     Get-Process victory -ErrorAction SilentlyContinue | Where-Object { $_.Id -eq $p.Id } | Stop-Process -Force -Confirm:$false
     Start-Sleep 2
 }
-finally { Remove-Item $lock -ErrorAction SilentlyContinue }
+finally { if ((Get-Content $lock -Raw -ErrorAction SilentlyContinue) -match "pid=$PID\b") { Remove-Item $lock -ErrorAction SilentlyContinue } }
 
 $commit = (git -C $root rev-parse --short HEAD) 2>$null
 python -I (Join-Path $PSScriptRoot "bench_summary.py") $log --label $Label "--env=$Env $VictoryArgs" --commit "$commit" `

@@ -25,7 +25,14 @@ while ($true) {
         $f = [IO.File]::Open($lock, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
         $b = [Text.Encoding]::UTF8.GetBytes("shots.ps1 $Label $(Get-Date -Format s) pid=$PID")
         $f.Write($b, 0, $b.Length); $f.Close(); break
-    } catch { Start-Sleep 15 }
+    } catch {
+        # A lock whose holder wrote pid=N and is gone (its window was closed) is stale.
+        $held = Get-Content $lock -Raw -ErrorAction SilentlyContinue
+        if ($held -match 'pid=(\d+)' -and -not (Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue)) {
+            Remove-Item $lock -ErrorAction SilentlyContinue; continue
+        }
+        Write-Output "waiting for GAME_RUN.lock: $held"; Start-Sleep 15
+    }
 }
 $out = Join-Path $root "shots\$((Get-Date).ToString('yyyyMMdd_HHmmss'))_$Label"
 New-Item -ItemType Directory -Force $out | Out-Null
@@ -50,6 +57,6 @@ try {
     if (-not $p.WaitForExit($Seconds * 1000)) { $p | Stop-Process -Force -Confirm:$false }
     Start-Sleep 2
 }
-finally { Remove-Item $lock -ErrorAction SilentlyContinue }
+finally { if ((Get-Content $lock -Raw -ErrorAction SilentlyContinue) -match "pid=$PID\b") { Remove-Item $lock -ErrorAction SilentlyContinue } }
 Write-Output "$Label -> $out"
 Get-ChildItem $out -Filter *.png | Select-Object -ExpandProperty Name
