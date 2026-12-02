@@ -32,7 +32,7 @@ try {
         $traceOut = Join-Path $Out "trace"
         New-Item -ItemType Directory -Force $traceOut | Out-Null
         $tlog = Join-Path $Out "trace.log"
-        & "$bin\ngfx.exe" --no-timeout --activity "GPU Trace Profiler" --output-dir $traceOut --replay "--no-block-on-incompatibility `"$cap`"" `
+        & "$bin\ngfx.exe" --no-timeout --activity "GPU Trace Profiler" --output-dir $traceOut --replay $cap --args "--no-block-on-incompatibility" `
             --start-on-replay-begin --stop-on-replay-end --auto-export *> $tlog
         if (Select-String -Path $tlog -Pattern "Counters unavailable" -Quiet) { Write-Output "trace FAILED: GPU performance counters unavailable"; $code = 1 }
         elseif (Select-String -Path $tlog -Pattern "Succeeded to export" -Quiet) { Write-Output "trace done: $traceOut" }

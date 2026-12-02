@@ -20,7 +20,7 @@ $ok = $false
 try {
     $bin = "C:\Program Files\NVIDIA Corporation\Nsight Graphics 2026.4.0\host\windows-desktop-nomad-x64"
     Write-Output "tracing $cap into $Out (about 2 minutes)"
-    & "$bin\ngfx.exe" --no-timeout --activity "GPU Trace Profiler" --output-dir $Out --replay "--no-block-on-incompatibility `"$cap`"" `
+    & "$bin\ngfx.exe" --no-timeout --activity "GPU Trace Profiler" --output-dir $Out --replay $cap --args "--no-block-on-incompatibility" `
         --start-on-replay-begin --stop-on-replay-end --auto-export *> (Join-Path $Out "trace.log")
     $log = Join-Path $Out "trace.log"
     if (Select-String -Path $log -Pattern "Counters unavailable" -Quiet) { Write-Output "FAILED: GPU performance counters unavailable (run as administrator)" }
