@@ -43,6 +43,9 @@ use crate::host::{HostList, host, transition};
 pub(crate) mod batch;
 
 const SOURCE: &str = r#"
+#ifndef ONE_DIM
+#define ONE_DIM 0
+#endif
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Record : register(b0) {
     uint kind;
@@ -140,7 +143,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        // With ONE_DIM the counts after the first mean nothing (`one_dim`).
+        bool one = ONE_DIM && g.x > 0;
+        g = uint3(min(g.x, 65535u), one ? 1u : min(g.y, 1u), one ? 1u : min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -305,12 +310,30 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// Whether an indirect mesh record is its first count alone, run as `(x, 1,
+/// 1)` whatever its other two counts hold (`VICTORY_MESH_ONE_DIM=1`; off by
+/// default: multiplied by them, each at most 1, as before). From ReVIctory
+/// f165475: the title's terrain tessellation (`CS_CalcChunkOffsets` ->
+/// `MST_DS_TerrainTransform`) stores its records as `(n, 0, 0, 0)` (the
+/// console's `DISPATCH_MESH_X` shape: a count, two reserved words, the
+/// payload's address), so multiplied out every tessellated terrain draw ran
+/// empty while the depth of the same ground was there: black sand there.
+/// A direct mesh dispatch has always run `(x, 1, 1)`.
+pub(crate) fn one_dim() -> u32 {
+    u32::from(std::env::var("VICTORY_MESH_ONE_DIM").is_ok_and(|v| v == "1"))
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     #[cfg(feature = "diagnostics")]
     let batched = source == batch::SOURCE;
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n{source}",
+        widest(amd(device)),
+        rest(),
+        one_dim()
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.

@@ -30,6 +30,9 @@ pub(crate) const SOURCES: usize = 4;
 pub(crate) const TIMES: u32 = 31;
 
 pub(crate) const SOURCE: &str = r#"
+#ifndef ONE_DIM
+#define ONE_DIM 0
+#endif
 #define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)"
 ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
@@ -100,8 +103,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[2] = 0;
             }
             asked = record[0];
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
+            // With ONE_DIM the counts after the first mean nothing (`super::one_dim`).
+            bool one = ONE_DIM && record[0] > 0;
+            record[1] = one ? 1u : min(record[1], 1u);
+            record[2] = one ? 1u : min(record[2], 1u);
             cost = record[0] * record[1] * record[2] * 128u;
         }
         cost *= job.x >> 16;
