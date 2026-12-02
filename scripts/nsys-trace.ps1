@@ -1,5 +1,5 @@
 # Nsight Systems CPU+GPU timeline of Nezon (submit thread, D3D12 calls, OS runtime, context switches,
-# CPU samples): runs the diag exe on the 70% save copy with the Play preset under `nsys profile`,
+# CPU samples in an admin shell): runs the diag exe on the 70% save copy with the Play preset under `nsys profile`,
 # holding GAME_RUN.lock (scripts\gamelock.ps1), then exports `nsys stats` CSVs next to the report.
 # Output: F:\ProjectModding\captures\nsys\<stamp>_<label>\report.nsys-rep (+ stats_*.csv).
 #   powershell -File scripts\nsys-trace.ps1 -Delay 120 -Duration 20
@@ -26,6 +26,12 @@ if (-not $nsys) {
 }
 if (-not (Test-Path $Exe)) { Write-Error "no exe: $Exe"; exit 2 }
 
+# Windows nsys (2026.6): --trace takes dx12 / dx12-annotations / nvtx / wddm (no d3d12, no osrt). CPU samples and
+# context switches (process-tree) need an elevated shell; a normal shell gets the D3D12/NVTX timeline only.
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$cpu = $(if ($admin) { "process-tree" } else { "none" })
+$trace = $(if ($admin) { "dx12,dx12-annotations,nvtx,wddm" } else { "dx12,dx12-annotations,nvtx" })
+if (-not $admin) { Write-Warning "not elevated: no CPU samples / context switches / WDDM queues (run from an admin PowerShell for those)" }
 try { Enter-GameLock -Owner "Nsight Systems trace (nsys-trace.ps1 $Label)" -NoWait:$NoWait } catch { Write-Error $_; exit 2 }
 $started = Get-Date
 $code = 1
@@ -39,7 +45,7 @@ try {
     Write-Output "nsys $($nsys.FullName): collecting $Duration s after $Delay s into $out"
     Push-Location (Split-Path $script:GameExe)
     try {
-        & $nsys.FullName profile --trace=d3d12,dx12-annotations,osrt,nvtx --sample=cpu --cpuctxsw=process-tree `
+        & $nsys.FullName profile "--trace=$trace" "--sample=$cpu" "--cpuctxsw=$cpu" `
             --delay $Delay --duration $Duration --kill=true --force-overwrite=true -o $report $Exe @vargs *> (Join-Path $out "nsys.log")
         $code = $LASTEXITCODE
     } finally { Pop-Location }
