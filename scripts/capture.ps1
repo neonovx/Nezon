@@ -32,7 +32,10 @@ param(
     [string]$VictoryArgs = "",
     [switch]$NoWait,
     # Nsight diagnostic mode + verbose embedded logging (to find what an incompatibility is).
-    [switch]$Diagnostic
+    [switch]$Diagnostic,
+    # Keep the ReBAR windows (D3D12_HEAP_TYPE_GPU_UPLOAD, on by default in the code): Nsight 2026.4 replays of
+    # such captures die with "Fatal Exception: 0xebadbeef", so captures turn them off unless this is given.
+    [switch]$KeepBar
 )
 . (Join-Path $PSScriptRoot "gamelock.ps1")
 $ngfx = "C:\Program Files\NVIDIA Corporation\Nsight Graphics 2026.4.0\host\windows-desktop-nomad-x64\ngfx-capture.exe"
@@ -53,6 +56,7 @@ try {
 
     Set-RunEnv -Data $saves.Data -Cache $saves.Cache -Keys $Keys -Preset $Preset -Env $Env
     $env:VICTORY_D3D12_DRED = "1"
+    if (-not $KeepBar -and $Env -notmatch 'VICTORY_WINDOWS_BAR_MB=') { $env:VICTORY_WINDOWS_BAR_MB = "0"; Write-Output "VICTORY_WINDOWS_BAR_MB=0 (GPU-upload heaps break ngfx-replay; -KeepBar to keep them)" }
     if ($env:VICTORY_LOG -and $Env -notmatch 'VICTORY_LOG=') { $env:VICTORY_LOG += ",victory_gpu::capture=info" }
 
     $log = Join-Path $out "run.log"
