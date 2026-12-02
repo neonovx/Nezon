@@ -13,13 +13,23 @@ $script:AssetDirDefault = "F:\ProjectModding\tools\GameBuild\out\assets\shards"
 $script:AotDirDefault = "F:\ProjectModding\tools\GameBuild\out\shaders"
 
 # Takes GAME_RUN.lock for this process. -NoWait throws "GPU busy: <holder>" instead of waiting.
+# Re-entrant within one process: when the lock already names this pid (ab.ps1 holds it for a slice and runs
+# bench.ps1 in-process), it only counts a level, and the matching Exit-GameLock leaves the lock in place.
+if ($null -eq $global:NezonGameLockDepth) { $global:NezonGameLockDepth = 0; $global:NezonGameLockHeld = $false }
 function Enter-GameLock {
     param([Parameter(Mandatory)][string]$Owner, [switch]$NoWait)
+    if ((Get-Content $script:GameLock -Raw -ErrorAction SilentlyContinue) -match "pid=$PID\b") {
+        # Ours: an outer Enter-GameLock of this process holds it (count a level), or a run of this shell that
+        # was stopped left it behind (take it over).
+        if ($global:NezonGameLockHeld) { $global:NezonGameLockDepth++ } else { $global:NezonGameLockHeld = $true; $global:NezonGameLockDepth = 0 }
+        return
+    }
+    $global:NezonGameLockDepth = 0; $global:NezonGameLockHeld = $false
     while ($true) {
         try {
             $f = [IO.File]::Open($script:GameLock, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
             $b = [Text.Encoding]::UTF8.GetBytes("$Owner $(Get-Date -Format s) pid=$PID")
-            $f.Write($b, 0, $b.Length); $f.Close(); return
+            $f.Write($b, 0, $b.Length); $f.Close(); $global:NezonGameLockHeld = $true; return
         } catch {
             $held = Get-Content $script:GameLock -Raw -ErrorAction SilentlyContinue
             if ($held -match 'pid=(\d+)' -and -not (Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue)) {
@@ -31,8 +41,10 @@ function Enter-GameLock {
     }
 }
 
-# Releases GAME_RUN.lock only if it still names this process.
+# Releases GAME_RUN.lock only if it still names this process (and this is the outermost Enter-GameLock).
 function Exit-GameLock {
+    if ($global:NezonGameLockDepth -gt 0) { $global:NezonGameLockDepth--; return }
+    $global:NezonGameLockHeld = $false
     if ((Get-Content $script:GameLock -Raw -ErrorAction SilentlyContinue) -match "pid=$PID\b") {
         Remove-Item $script:GameLock -ErrorAction SilentlyContinue
     }
