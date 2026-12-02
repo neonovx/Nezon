@@ -128,6 +128,7 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
+    ngfx_trigger(drawn.saturating_sub(before));
     if world_on()
         && drawn.saturating_sub(before) >= 500
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
@@ -861,6 +862,84 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+/// The draws a presented frame runs on the host that make it the heavy
+/// scene's first, for [`ngfx_trigger`].
+const HEAVY_DRAWS: u64 = 1_000;
+
+/// `VICTORY_NGFX_HEAVY_MS=<ms>`: under Nsight Graphics' capture launcher
+/// (`scripts\capture.ps1 -AfterHeavyMs`), the milliseconds after the heavy
+/// scene's first frame (a presented frame of [`HEAVY_DRAWS`] draws or more)
+/// at which the next frame is captured, asked of the launcher's library
+/// through its programmatic capture calls (Nsight Graphics SDK): a capture
+/// point tied to the scene rather than to the launch, whose loading time
+/// varies. Off (returns at once) unless the variable is set. Ported from
+/// branch `capture` (e5f6112c), lost when `unified` moved to its new base.
+fn ngfx_trigger(draws: u64) {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static AFTER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let Some(after) = *AFTER.get_or_init(|| {
+        std::env::var("VICTORY_NGFX_HEAVY_MS").ok().and_then(|v| v.trim().parse().ok())
+    }) else {
+        return;
+    };
+    /// When the heavy scene started; whether the capture was asked for.
+    static STATE: Mutex<(Option<Instant>, bool)> = Mutex::new((None, false));
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    match *state {
+        (None, _) if draws >= HEAVY_DRAWS => {
+            state.0 = Some(now);
+            tracing::info!(draws, after, "heavy scene started: Nsight capture in {after} ms (VICTORY_NGFX_HEAVY_MS)");
+        }
+        (Some(start), false) if now.duration_since(start) >= Duration::from_millis(after) => {
+            state.1 = true;
+            let result = ngfx_request_capture();
+            tracing::info!(?result, "asked Nsight Graphics to capture the next frame");
+        }
+        _ => {}
+    }
+}
+
+/// Asks the injected Nsight Graphics capture library for one frame, from
+/// the next present on (`NGFX_GraphicsCapture_InitializeCaptureActivityD3D12`
+/// and `NGFX_GraphicsCapture_RequestCaptureD3D12` of its SDK, whose
+/// parameter blocks begin with a version word: size | version << 16).
+fn ngfx_request_capture() -> Result<(), String> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    type Call = unsafe extern "C" fn(*mut u32) -> i32;
+    let name: Vec<u16> = "ngfx-capture-interception.dll".encode_utf16().chain([0]).collect();
+    // SAFETY: a module name; no reference is taken.
+    let lib = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if lib.is_null() {
+        return Err("not launched by ngfx-capture (its library is not loaded)".into());
+    }
+    let find = |symbol: &[u8]| -> Result<Call, String> {
+        // SAFETY: a loaded module and a NUL-terminated name; the export has
+        // the SDK's signature.
+        unsafe { GetProcAddress(lib, symbol.as_ptr()) }
+            .map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, Call>(f) })
+            .ok_or_else(|| format!("{} not exported", String::from_utf8_lossy(&symbol[..symbol.len() - 1])))
+    };
+    let init = find(b"NGFX_GraphicsCapture_InitializeCaptureActivityD3D12\0")?;
+    let request = find(b"NGFX_GraphicsCapture_RequestCaptureD3D12\0")?;
+    // { version }
+    let mut init_params = [4 | 1 << 16];
+    // SAFETY: the SDK's parameter block, by its layout.
+    let r = unsafe { init(init_params.as_mut_ptr()) };
+    if r != 0 {
+        return Err(format!("InitializeActivity returned {r}"));
+    }
+    // { version, delimiter: Present, framesBeforeStart: 0, framesToCapture: 1 }
+    let mut request_params = [16 | 1 << 16, 0, 0, 1];
+    // SAFETY: as above.
+    let r = unsafe { request(request_params.as_mut_ptr()) };
+    if r != 0 {
+        return Err(format!("RequestCapture returned {r}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
