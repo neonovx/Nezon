@@ -27,7 +27,7 @@ if ($Preset -eq "coolfox") {
         VICTORY_CARD_REHASH_RUNS='1'; VICTORY_JOIN_COPIES='1'; VICTORY_INDIRECT_WINDOW='1'; VICTORY_RELAY_COPY='1'
         VICTORY_CARD_STEPS='2'; VICTORY_INDIRECT_BATCH='2'; VICTORY_MAP_THREADS='1'; VICTORY_CARD_AWAKE='1'
         VICTORY_SHOW_AFTER='1'; VICTORY_AMBIENT='1.1'; VICTORY_AMBIENT_SKY='3'; VICTORY_AMBIENT_REFLECT_GLASS='1'; VICTORY_AMBIENT_SPECULAR='0.8,0.6,3'; SCARLETT_SKIP_TEX_MAP='1'; SCARLETT_AOT_TEXTURES='3'; VICTORY_THIN='1'; VICTORY_JOIN_PARTS='8'
-        VICTORY_UPLOAD_AHEAD='1'; VICTORY_LEVELS_ON_DEMAND='0'; VICTORY_CARD_BUFFERS_MIN_KB='64'; VICTORY_LOG='warn'
+        VICTORY_UPLOAD_AHEAD='1'; VICTORY_LEVELS_ON_DEMAND='0'; VICTORY_CARD_BUFFERS_MIN_KB='64'; VICTORY_LOG='warn,victory_gpu::host=info'
         VICTORY_PIPELINE_BOOK='1'; VICTORY_TEXTURE_ROOM_PERCENT='95'
         VICTORY_TEXTURE_STAGE_MS='40'; VICTORY_TEXTURE_CATCHUP='0'; VICTORY_PLACED_NORMAL='1'
         VICTORY_TAKE_BLOCKS='1'; VICTORY_WC_NO_BACK='1'; VICTORY_GPU_RO_SKIP='1'; VICTORY_REFRESH_MEMO='2'; VICTORY_MEMO_FINE='1' }
@@ -39,6 +39,7 @@ foreach ($v in "VICTORY_KEYS", "VICTORY_CAPTURE", "VICTORY_CAPTURE_FRAMES", "VIC
 New-Item -ItemType Directory -Force $Cache, $Data | Out-Null
 $env:VICTORY_CACHE_DIR = $Cache
 $env:VICTORY_DATA_DIR = $Data
+if (-not $env:SCARLETT_ASSET_DIR) { $env:SCARLETT_ASSET_DIR = "F:\ProjectModding\tools\GameBuild\out\assets\shards" }; if (-not $env:SCARLETT_AOT_DIR) { $env:SCARLETT_AOT_DIR = "F:\ProjectModding\tools\GameBuild\out\shaders" } # GameBuild moved to tools\ (2026-12-02); the exe's compiled default is the old path
 # Shader preload (after Whiplash's "Warm up & Launch"): the first run of a new build or driver,
 # or any run with -Preload, first translates every shader into the cache and then makes the
 # pipelines earlier runs drew with (victory preload = `shaders` + `warm --used`, the pipelines in

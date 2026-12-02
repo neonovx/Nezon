@@ -67,6 +67,7 @@ try {
     $env:VICTORY_CARD_SPANS = "1"
     $env:VICTORY_KEYS = $Keys
     $env:VICTORY_CACHE_DIR = "$base\cache"; $env:VICTORY_DATA_DIR = $(if ($Data) { $Data } else { "$base\data" })
+    if (-not $env:SCARLETT_ASSET_DIR) { $env:SCARLETT_ASSET_DIR = "F:\ProjectModding\tools\GameBuild\out\assets\shards" }; if (-not $env:SCARLETT_AOT_DIR) { $env:SCARLETT_AOT_DIR = "F:\ProjectModding\tools\GameBuild\out\shaders" } # GameBuild moved to tools\ (2026-12-02); the exe's compiled default is the old path
     if ($Preset -eq "coolfox") {
         $fast = @{ VICTORY_AMBIENT_AIR='1.5'; VICTORY_TEXTURE_NO_WAIT='1'; VICTORY_RELAY='2'; VICTORY_WIDE_BACK='1'
             VICTORY_CARD_REHASH_RUNS='1'; VICTORY_JOIN_COPIES='1'; VICTORY_INDIRECT_WINDOW='1'; VICTORY_RELAY_COPY='1'

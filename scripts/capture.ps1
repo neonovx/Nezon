@@ -48,6 +48,7 @@ try {
     $env:VICTORY_SHADER_LOOP_LIMIT = "128"; $env:VICTORY_D3D12_DRED = "1"; $env:VICTORY_PIPELINE_WAIT_MS = "2000"
     $env:VICTORY_KEYS = $Keys
     $env:VICTORY_CACHE_DIR = "$base\cache"; $env:VICTORY_DATA_DIR = "$base\data"
+    if (-not $env:SCARLETT_ASSET_DIR) { $env:SCARLETT_ASSET_DIR = "F:\ProjectModding\tools\GameBuild\out\assets\shards" }; if (-not $env:SCARLETT_AOT_DIR) { $env:SCARLETT_AOT_DIR = "F:\ProjectModding\tools\GameBuild\out\shaders" } # GameBuild moved to tools\ (2026-12-02); the exe's compiled default is the old path
     foreach ($kv in ($Env -split ';')) { if ($kv -match '^\s*([^=]+)=(.*)$') { Set-Item "Env:$($Matches[1].Trim())" $Matches[2] } }
 
     $log = Join-Path $out "run.log"

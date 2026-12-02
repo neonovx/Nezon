@@ -34,6 +34,7 @@ try {
     $env:VICTORY_SHADER_LOOP_LIMIT = "128"; $env:VICTORY_PIPELINE_WAIT_MS = "2000"
     $env:VICTORY_KEYS = $Keys
     $env:VICTORY_CACHE_DIR = "$env:LOCALAPPDATA\nezon-capture\cache"; $env:VICTORY_DATA_DIR = $Data
+    if (-not $env:SCARLETT_ASSET_DIR) { $env:SCARLETT_ASSET_DIR = "F:\ProjectModding\tools\GameBuild\out\assets\shards" }; if (-not $env:SCARLETT_AOT_DIR) { $env:SCARLETT_AOT_DIR = "F:\ProjectModding\tools\GameBuild\out\shaders" } # GameBuild moved to tools\ (2026-12-02); the exe's compiled default is the old path
     $env:VICTORY_CAPTURE = $out; $env:VICTORY_CAPTURE_WORLD = "1"; $env:VICTORY_CAPTURE_WORLD_ALSO = $Frames
     if ($Preset -eq "coolfox") {
         $fast = @{ VICTORY_AMBIENT_AIR='1.5'; VICTORY_TEXTURE_NO_WAIT='1'; VICTORY_RELAY='2'; VICTORY_WIDE_BACK='1'

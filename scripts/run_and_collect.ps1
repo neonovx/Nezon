@@ -31,6 +31,7 @@ $job = Start-Job -ScriptBlock {
     if ($frames) { $env:VICTORY_CAPTURE_FRAMES = $frames }
     foreach ($kv in ($extra -split ';')) { if ($kv -match '^\s*([^=]+)=(.*)$') { Set-Item "Env:$($Matches[1].Trim())" $Matches[2] } }
     $env:VICTORY_CACHE_DIR = "$env:LOCALAPPDATA\ztrx\cache"; $env:VICTORY_DATA_DIR = "$env:LOCALAPPDATA\ztrx\data"
+    if (-not $env:SCARLETT_ASSET_DIR) { $env:SCARLETT_ASSET_DIR = "F:\ProjectModding\tools\GameBuild\out\assets\shards" }; if (-not $env:SCARLETT_AOT_DIR) { $env:SCARLETT_AOT_DIR = "F:\ProjectModding\tools\GameBuild\out\shaders" } # GameBuild moved to tools\ (2026-12-02); the exe's compiled default is the old path
     & "$exeRoot\target\diag\victory.exe" run "F:\xboxgame1234\game_scarlett_master.exe" --execute 2>&1 | Out-File "$env:TEMP\ztrx.log" -Encoding utf8
 } -ArgumentList $exeRoot, $Keys, $capture, $Frames, $Env
 $done = Wait-Job $job -Timeout $Seconds
