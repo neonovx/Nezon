@@ -25,8 +25,14 @@ param(
     [switch]$NoWait,
     # hotspots sampling: "auto" = hw in an elevated (admin) shell, else sw (user-mode sampling; VTune refuses
     # hardware event sampling from a normal shell on this PC even with the sampling driver loaded); "hw"; "sw".
-    [ValidateSet("auto", "hw", "sw")][string]$SamplingMode = "auto"
+    [ValidateSet("auto", "hw", "sw")][string]$SamplingMode = "auto",
+    # VTune is set aside (Neon, 2026-12-02: it slowed the PC a lot during a test run). Off unless -Enable.
+    [switch]$Enable
 )
+if (-not $Enable) {
+    Write-Output "VTune is set aside by Neon (2026-12-02); pass -Enable to run it"
+    exit 0
+}
 . (Join-Path $PSScriptRoot "gamelock.ps1")
 $savedEnv = Save-RunEnv
 $vtune = @("C:\Program Files (x86)\Intel\oneAPI\vtune\latest\bin64\vtune.exe", "C:\Program Files\Intel\oneAPI\vtune\latest\bin64\vtune.exe") |
