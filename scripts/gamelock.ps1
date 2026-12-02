@@ -82,3 +82,12 @@ function Get-SaveCopy {
     New-Item -ItemType Directory -Force "$base\cache" | Out-Null
     return @{ Data = "$base\data"; Cache = "$base\cache" }
 }
+
+# The newest Nsight capture: captures\nsight first, then the pre-2026-12-02 ones in archive\Nezon-capture\captures.
+function Find-NgfxCapture {
+    foreach ($dir in "F:\ProjectModding\captures\nsight", "F:\ProjectModding\archive\Nezon-capture\captures") {
+        $c = Get-ChildItem $dir -Filter *.ngfx-capture -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($c) { return $c.FullName }
+    }
+    throw "no .ngfx-capture in captures\nsight or archive\Nezon-capture\captures: run scripts\capture.ps1 first"
+}
