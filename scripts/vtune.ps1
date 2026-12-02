@@ -22,7 +22,10 @@ param(
     [string]$Env = "",
     [string]$Preset = "play",
     [string]$VictoryArgs = "",
-    [switch]$NoWait
+    [switch]$NoWait,
+    # hotspots sampling: "auto" = hw in an elevated (admin) shell, else sw (user-mode sampling; VTune refuses
+    # hardware event sampling from a normal shell on this PC even with the sampling driver loaded); "hw"; "sw".
+    [ValidateSet("auto", "hw", "sw")][string]$SamplingMode = "auto"
 )
 . (Join-Path $PSScriptRoot "gamelock.ps1")
 $savedEnv = Save-RunEnv
@@ -39,8 +42,13 @@ if (-not $vtune) {
 if (-not (Test-Path $Exe)) { Write-Error "no exe: $Exe"; exit 2 }
 if (-not (Test-Path ([IO.Path]::ChangeExtension($Exe, ".pdb")))) { Write-Warning "no .pdb next to ${Exe}: functions will show as addresses" }
 
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($SamplingMode -eq "auto") { $SamplingMode = $(if ($admin) { "hw" } else { "sw" }) }
+if (-not $admin -and ($Analysis -ne "hotspots" -or $SamplingMode -eq "hw")) {
+    Write-Warning "$Analysis$(if ($Analysis -eq 'hotspots') { ' (hw)' }) uses hardware event sampling, which VTune allows only from an elevated (admin) shell: run this from an admin PowerShell, or use -Analysis hotspots -SamplingMode sw"
+}
 $knobs = switch ($Analysis) {
-    "hotspots" { @("-knob", "sampling-mode=hw", "-knob", "enable-stack-collection=true") }
+    "hotspots" { @("-knob", "sampling-mode=$SamplingMode") + $(if ($SamplingMode -eq "hw") { @("-knob", "enable-stack-collection=true") } else { @() }) }
     "memory-access" { @("-knob", "analyze-mem-objects=true") }
     default { @() }
 }
