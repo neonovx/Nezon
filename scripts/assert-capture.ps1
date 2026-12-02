@@ -8,3 +8,4 @@ if (-not $s.Contains('VICTORY_CAPTURE_WORLD')) {
     exit 3
 }
 "capture ok: $Exe"
+exit 0   # reset $LASTEXITCODE for in-process callers (shots.ps1 checks it; a stale robocopy 3 made it quit)
