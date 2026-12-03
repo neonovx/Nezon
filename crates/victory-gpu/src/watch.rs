@@ -727,6 +727,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let mut granularity = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let d2 = crate::askstat::call_began();
         let keep = no_reset();
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
@@ -744,6 +746,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(10, u64::from(failed));
             tally(11, started.elapsed().as_nanos() as u64);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::askstat::call_ended(d2, (last - first) * PAGE, (!failed).then_some(count));
         if failed {
             // (On the timeline: how many askings the kernel refuses.)
             crate::timeline::span("asking refused").end();
@@ -857,7 +861,20 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         runs.push(i..k);
         i = k;
     }
+    #[cfg(feature = "diagnostics")]
+    crate::askstat::asked(
+        runs.iter()
+            .filter(|r| r.len() >= 2)
+            .map(|r| {
+                let first = pieces[r.start].0;
+                let last = pieces[r.clone()].iter().map(|p| p.1).max().unwrap_or(first);
+                ((last - first) * PAGE) as u64
+            })
+            .sum(),
+    );
     for (a, w) in spread_each(runs.len(), |r| {
+        #[cfg(feature = "diagnostics")]
+        let _kind = crate::askstat::kind(crate::askstat::Kind::Run);
         let (mut a, mut w) = (Vec::new(), Vec::new());
         ask_run(&pieces[runs[r].clone()], &mut a, &mut w);
         (a, w)
@@ -1279,8 +1296,12 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         }
     }
     let mut ahead = held_ahead.take();
+    #[cfg(feature = "diagnostics")]
+    crate::askstat::asked(alone_ranges.iter().map(|&(first, last)| ((last - first) * PAGE) as u64).sum());
     let answers = spread_each(alone_ranges.len(), |r| {
         let (first, last) = alone_ranges[r];
+        #[cfg(feature = "diagnostics")]
+        let _kind = crate::askstat::kind(crate::askstat::Kind::Alone);
         #[cfg(feature = "diagnostics")]
         let asking = std::time::Instant::now();
         let found = kernel_written(first, last);
@@ -1429,6 +1450,8 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
+    #[cfg(feature = "diagnostics")]
+    let _kind = crate::askstat::kind(crate::askstat::Kind::Half);
     ask_run(a, asked, written);
     ask_run(b, asked, written);
 }
@@ -1487,6 +1510,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
+    // (Lever #2 D2: a flush span the standing asking does not hold.)
+    #[cfg(feature = "diagnostics")]
+    let _kind = crate::askstat::kind(if journal().kept {
+        crate::askstat::Kind::NotHeld
+    } else {
+        crate::askstat::Kind::Other
+    });
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse. With
     // renderer port #6 also view memory known as such, [`VIEWS`].)
@@ -3375,6 +3405,8 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let _d2 = crate::askstat::protecting();
     // SAFETY: title view memory; only its protection changes.
     let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
     #[cfg(feature = "diagnostics")]
@@ -3407,6 +3439,8 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let _d2 = crate::askstat::protecting();
         // SAFETY: title view memory; only its protection changes.
         let mut done = unsafe {
             VirtualProtect(
@@ -3562,6 +3596,8 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     }
     for &block in blocks {
         let mut old = 0;
+        #[cfg(feature = "diagnostics")]
+        let _d2 = crate::askstat::protecting();
         // SAFETY: a block we made read-only.
         unsafe {
             if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0

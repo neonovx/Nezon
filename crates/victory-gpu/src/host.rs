@@ -6212,6 +6212,9 @@ impl Host {
                 }
             }
             let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+            // Lever #2 D2: the exact ranges refreshed against the spans asked.
+            #[cfg(feature = "diagnostics")]
+            d2_gathered(runs);
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
@@ -8310,9 +8313,40 @@ impl Split {
     }
 }
 
+/// Lever #2 D2 (results\lever2-write-watch-design.md section 2): for one
+/// submission's one asking, the bytes its refreshes cover (exact ranges,
+/// joined per copy) against the per-copy min..max spans it asks about.
+#[cfg(feature = "diagnostics")]
+fn d2_gathered(runs: &[&HostList]) {
+    let mut by_copy: ByCopy<(u64, Vec<(usize, usize)>)> = ByCopy::default();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, address, len) = step
+                && shadow.asked_ahead()
+            {
+                by_copy
+                    .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                    .or_insert_with(|| (shadow.id(), Vec::new()))
+                    .1
+                    .push((*address, *address + *len));
+            }
+        }
+    }
+    let (mut refreshed, mut spans) = (0u64, 0u64);
+    for (_, (id, mut ranges)) in by_copy {
+        let span = (ranges.iter().map(|r| r.1).max().unwrap_or(0) - ranges.iter().map(|r| r.0).min().unwrap_or(0)) as u64;
+        let joined = crate::askstat::joined_bytes(&mut ranges);
+        crate::askstat::copy(id, span, joined);
+        refreshed += joined;
+        spans += span;
+    }
+    crate::askstat::gathered(refreshed, spans);
+}
+
 /// The split of the preparing, per frame, for the frame-rate line.
 #[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
+    crate::askstat::line(frames);
     let ms: Vec<f64> = SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let f: Vec<f64> = FLUSHES.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let e: Vec<f64> = crate::watch::early_asks().iter().map(|&n| n as f64 / frames).collect();
