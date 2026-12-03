@@ -1,12 +1,16 @@
-//! Diagnostics: the run's numbers on the picture (`VICTORY_PANEL=1`; off by
-//! default; F3 shows and hides it while our window has the focus): white
+//! The stats panel, in every build: the run's numbers and the PC's parts on
+//! the picture (hidden at start unless `VICTORY_PANEL=1`; a key, F3 unless
+//! `VICTORY_PANEL_KEY` names another (F1-F24, PAUSE, SCROLL, INSERT, HOME,
+//! END) or OFF, shows and hides it while our window has the focus): white
 //! text on a black box in the upper left corner of what is shown, so that a
 //! screenshot carries them, with what it costs itself on the submitting
 //! thread. Made again twice a second from the counters of
-//! the frame-rate line, memory and textures; a frame itself only copies the
-//! box out of a buffer in the card's memory. Copied onto the swap chain's
-//! buffer, behind the title's picture: saved frames and the frame recorder
-//! see the title's own.
+//! the frame-rate line, memory, textures and CPU use, with the PC's CPU,
+//! memory and card (`specs.rs`); a frame itself only copies the box out of a
+//! buffer in the card's memory. Hidden it costs one look at the key a frame.
+//! Copied onto the swap chain's buffer, behind the title's picture: saved
+//! frames and the frame recorder see the title's own. The time spent
+//! recording is counted in diagnostics builds only.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
+use super::specs;
 use super::{Host, HostList, transition};
 
 /// How often the numbers change.
@@ -26,8 +31,8 @@ const EVERY: Duration = Duration::from_millis(500);
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
-const COLUMNS: u32 = 40;
-const LINES: u32 = 9;
+const COLUMNS: u32 = 44;
+const LINES: u32 = 16;
 const RIM: u32 = 3;
 
 /// The texts are put into one of these in turn: the card reads the others,
@@ -45,11 +50,57 @@ fn shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }
 
-/// F3 was pressed since the last call, with one of our windows in front.
+/// The key that shows and hides it (`VICTORY_PANEL_KEY`, F3 without it),
+/// none with OFF.
+fn key() -> Option<u16> {
+    static KEY: OnceLock<Option<u16>> = OnceLock::new();
+    *KEY.get_or_init(|| {
+        let asked = std::env::var("VICTORY_PANEL_KEY").ok();
+        let key = match asked.as_deref().map(parse_key) {
+            None => Some(VK_F3),
+            Some(Some(key)) => key,
+            Some(None) => {
+                tracing::warn!("VICTORY_PANEL_KEY={:?} is no key the panel knows: F3 instead", asked.unwrap_or_default());
+                Some(VK_F3)
+            }
+        };
+        match key {
+            Some(vk) => tracing::info!("stats panel: virtual key 0x{vk:02X} shows and hides it (VICTORY_PANEL_KEY)"),
+            None => tracing::info!("stats panel: no key shows it (VICTORY_PANEL_KEY=OFF)"),
+        }
+        key
+    })
+}
+
+/// A `VICTORY_PANEL_KEY` value's virtual key (inner none: OFF); none for a
+/// name it does not know.
+fn parse_key(value: &str) -> Option<Option<u16>> {
+    let value = value.trim().to_ascii_uppercase();
+    Some(Some(match value.as_str() {
+        "" => VK_F3,
+        "OFF" | "NONE" | "0" => return Some(None),
+        "PAUSE" => 0x13,
+        "SCROLL" | "SCROLLLOCK" => 0x91,
+        "INSERT" | "INS" => 0x2D,
+        "HOME" => 0x24,
+        "END" => 0x23,
+        _ => {
+            let n: u16 = value.strip_prefix('F')?.parse().ok()?;
+            if !(1..=24).contains(&n) {
+                return None;
+            }
+            // VK_F1 is 0x70, and the others follow it.
+            0x6F + n
+        }
+    }))
+}
+
+/// The key was pressed since the last call, with one of our windows in front.
 fn pressed() -> bool {
     static DOWN: AtomicBool = AtomicBool::new(false);
+    let Some(key) = key() else { return false };
     // SAFETY: a plain query.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
+    let down = unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
     if DOWN.swap(down, Ordering::Relaxed) || !down {
         return false;
     }
@@ -102,6 +153,7 @@ const fn glyph(c: u8) -> [u8; 7] {
         b'.' => [0, 0, 0, 0, 0, 0b01100, 0b01100],
         b'/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
         b'-' => [0, 0, 0, 0b11111, 0, 0, 0],
+        b'%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
         b' ' => [0; 7],
         _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
     }
@@ -177,8 +229,11 @@ const COUNTERS: usize = 11;
 impl Counters {
     fn now() -> Counters {
         use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
-        use crate::copystat::{C, peek};
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        let recording = crate::copystat::peek(crate::copystat::C::RecordNs);
+        #[cfg(not(feature = "diagnostics"))]
+        let recording = 0;
         Counters([
             super::worked(),
             get(&CARD_CLOCK_US[0]),
@@ -189,7 +244,7 @@ impl Counters {
             get(&COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
             crate::draw::dropped_now(),
-            peek(C::RecordNs),
+            recording,
             crate::draw::drawn(),
         ])
     }
@@ -205,24 +260,54 @@ impl Counters {
     }
 }
 
-/// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
-/// longest frame's, `cost` what this takes of a frame, in microseconds.
-fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec<String> {
+/// What the text is made of besides the counters.
+struct Look {
+    /// A frame's time and the longest frame's, in milliseconds.
+    ms: f64,
+    worst: f64,
+    /// What this takes of a frame, in microseconds.
+    cost: f64,
+    /// Percent of the CPU in use, all and ours ([`specs::CpuUse`]).
+    cpu: Option<(f64, f64)>,
+    /// The picture's size.
+    output: Option<(u32, u32)>,
+}
+
+/// The text. `c`: [`Counters`] per frame.
+fn text(c: &[f64; COUNTERS], look: &Look, host: &Host) -> Vec<String> {
+    let Look { ms, worst, cost, cpu, output } = *look;
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (working, private) = crate::copystat::process_memory();
+    let (working, private) = specs::process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
-    vec![
+    let copy_back = if cfg!(feature = "diagnostics") {
+        format!("RECORDING {:.0} MS  COPY BACK {:.1}", c[9] / 1e6, c[5] / 1e3)
+    } else {
+        format!("COPY BACK {:.1} MS", c[5] / 1e3)
+    };
+    let cpu = match cpu {
+        Some((all, ours)) => format!("CPU USE {all:.0}%  NEZON {ours:.0}%"),
+        None => "CPU USE -".to_owned(),
+    };
+    let mut lines = vec![
         format!("FPS {:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}", 1e3 / ms.max(0.001)),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
         format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3),
         format!("GPU BUSY {:.1}  IDLE BEHIND US {:.1}", ms - idle, c[2] / 1e3),
-        format!("RECORDING {:.0} MS  COPY BACK {:.1}", c[9] / 1e6, c[5] / 1e3),
+        copy_back,
         format!("MB UP {:.0}  TEXTURES {:.0}  BACK {:.0}", c[7] / 1e6, c[4] / 1e6, c[6] / 1e6),
         format!("RAM {:.1} GB  IN MEMORY {:.1}", gb(private), gb(working)),
         format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
-        format!("THIS PANEL {:.0} US A FRAME", cost),
-    ]
+        cpu,
+        format!("THIS PANEL {cost:.0} US A FRAME"),
+        String::new(),
+    ];
+    lines.extend(specs::lines(host, COLUMNS as usize));
+    if let Some((width, height)) = output {
+        lines.push(format!("OUTPUT {width}X{height}"));
+    }
+    lines.truncate(LINES as usize);
+    lines
 }
 
 /// The buffers of a box that size and format.
@@ -294,6 +379,9 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    cpu: specs::CpuUse,
+    /// The size of the picture drawn on last.
+    output: Option<(u32, u32)>,
 }
 
 impl Panel {
@@ -310,6 +398,8 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
+            cpu: specs::CpuUse::default(),
+            output: None,
         }
     }
 
@@ -328,6 +418,7 @@ impl Panel {
             // (Shown from here on.)
             (self.since, self.last, self.worst, self.before) = (now, now, 0.0, Counters::now());
             self.frames = 0;
+            self.cpu.sample();
         }
         self.frames += 1;
         self.worst = self.worst.max((now - self.last).as_secs_f64() * 1e3);
@@ -341,8 +432,14 @@ impl Panel {
         let counters = Counters::now();
         let c = counters.since(self.before, frames);
         self.before = counters;
-        let cost = self.cost.as_secs_f64() * 1e6 / frames;
-        self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, cost, host);
+        let look = Look {
+            ms: elapsed.as_secs_f64() * 1e3 / frames,
+            worst: self.worst,
+            cost: self.cost.as_secs_f64() * 1e6 / frames,
+            cpu: self.cpu.sample(),
+            output: self.output,
+        };
+        self.lines = text(&c, &look, host);
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();
@@ -362,7 +459,9 @@ impl Panel {
             return;
         }
         let began = Instant::now();
+        self.output = Some((width, height));
         // Not the title's: the frame recorder leaves it out.
+        #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
@@ -431,7 +530,7 @@ mod tests {
     /// alike.
     #[test]
     fn characters_differ() {
-        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./- ").collect();
+        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./-% ").collect();
         for (i, a) in used.iter().enumerate() {
             assert_ne!(glyph(*a), glyph(b'#'), "{} has a picture", *a as char);
             assert!(glyph(*a).iter().all(|row| row >> GLYPH.0 == 0));
@@ -461,6 +560,25 @@ mod tests {
             // Nothing past a line's end.
             assert_eq!(at((RIM + CELL.0 * 2 + 2) * scale, (RIM + CELL.1) * scale), colours[0]);
         }
+    }
+
+    #[test]
+    fn panel_keys_by_name() {
+        assert_eq!(parse_key("f3"), Some(Some(VK_F3)));
+        assert_eq!(parse_key(" F1 "), Some(Some(0x70)));
+        assert_eq!(parse_key("F12"), Some(Some(0x7B)));
+        assert_eq!(parse_key("pause"), Some(Some(0x13)));
+        assert_eq!(parse_key("OFF"), Some(None));
+        assert_eq!(parse_key("F0"), None);
+        assert_eq!(parse_key("F25"), None);
+        assert_eq!(parse_key("CTRL"), None);
+    }
+
+    #[test]
+    fn the_text_fits_the_box() {
+        let lines = ["FPS 22.1  FRAME 45.2 MS  LONGEST 61", "CPU USE 37%  NEZON 18%"];
+        assert!(lines.iter().all(|l| l.len() <= COLUMNS as usize));
+        assert!(specs::drawable("Ryzen™ 9 7950X3D").bytes().all(|c| glyph(c) != glyph(b'#')));
     }
 
     #[test]
