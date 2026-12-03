@@ -238,6 +238,12 @@ fn virtual_alloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    // A write-watched reservation of our choosing: where its kernel askings
+    // must end (`VICTORY_ASK_SPANS=2`; noted whatever the switch, which only
+    // reads it).
+    if !at.is_null() && constrained && kind & MEM_WRITE_WATCH != 0 {
+        victory_gpu::title_memory_reserved(at as usize, size);
+    }
     // Write-combined (the console's 0x400): memory the title's CPU writes and
     // does not read (`VICTORY_WC_NO_BACK`).
     if !at.is_null() && asked & 0x400 != 0 {

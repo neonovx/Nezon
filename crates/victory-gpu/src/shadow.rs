@@ -3281,6 +3281,24 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Lever #2 D3 (diagnostics): the title range and what kind of copy it
+    /// is, for the "most asked copies" line.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn d3_describe(&self) -> (usize, usize, String) {
+        let kind = if self.place.is_some() {
+            "in place".to_string()
+        } else {
+            format!(
+                "card {} window {} mapped {} watched {}",
+                self.card.is_some(),
+                self.window,
+                self.mapped,
+                self.watched.load(Ordering::Relaxed)
+            )
+        };
+        (self.start as usize, self.len as usize, kind)
+    }
+
     /// Whether a submission asks the kernel about the copy's ranges ahead:
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).

@@ -8318,7 +8318,7 @@ impl Split {
 /// joined per copy) against the per-copy min..max spans it asks about.
 #[cfg(feature = "diagnostics")]
 fn d2_gathered(runs: &[&HostList]) {
-    let mut by_copy: ByCopy<(u64, Vec<(usize, usize)>)> = ByCopy::default();
+    let mut by_copy: ByCopy<(u64, (usize, usize, String), Vec<(usize, usize)>)> = ByCopy::default();
     for list in runs {
         for step in &list.deferred().copies {
             if let Step::Refresh(shadow, address, len) = step
@@ -8326,17 +8326,17 @@ fn d2_gathered(runs: &[&HostList]) {
             {
                 by_copy
                     .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                    .or_insert_with(|| (shadow.id(), Vec::new()))
-                    .1
+                    .or_insert_with(|| (shadow.id(), shadow.d3_describe(), Vec::new()))
+                    .2
                     .push((*address, *address + *len));
             }
         }
     }
     let (mut refreshed, mut spans) = (0u64, 0u64);
-    for (_, (id, mut ranges)) in by_copy {
+    for (_, (id, (start, len, kind), mut ranges)) in by_copy {
         let span = (ranges.iter().map(|r| r.1).max().unwrap_or(0) - ranges.iter().map(|r| r.0).min().unwrap_or(0)) as u64;
         let joined = crate::askstat::joined_bytes(&mut ranges);
-        crate::askstat::copy(id, span, joined);
+        crate::askstat::copy(id, span, joined, (start, len, kind));
         refreshed += joined;
         spans += span;
     }

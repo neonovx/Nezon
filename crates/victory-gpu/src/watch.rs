@@ -712,6 +712,21 @@ fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
     out.into_iter().filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
 }
 
+/// Lever #2 D3 (diagnostics): what memory `[start, end)` is: a write-watched
+/// reservation xmem made, view memory, or neither known.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn d3_class(start: usize, end: usize) -> &'static str {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let in_reserved = reservation_end(&RESERVED.read().unwrap_or_else(|e| e.into_inner()), first).is_some_and(|e| e >= last);
+    if in_reserved {
+        "write-watched reservation"
+    } else if known_views(first, last) || published(start, end) {
+        "view memory"
+    } else {
+        "other"
+    }
+}
+
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
@@ -774,6 +789,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 _ => pages.push((page, part)),
             }
         }
+        #[cfg(feature = "diagnostics")]
+        crate::askstat::found_pages(&pages);
         if crate::scarlett_mem::on() {
             for &(page, parts) in &pages {
                 crate::scarlett_mem::written(page * PAGE, parts.count_ones());
@@ -790,6 +807,48 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
+
+/// Lever #2 (`VICTORY_ASK_SPANS=2`; off by default; A/B-able in one run
+/// with `VICTORY_AB=<s>,VICTORY_ASK_SPANS` in diagnostics builds): a
+/// submission's joined askings end where a write-watched reservation ends
+/// ([`RESERVED`]), so a run never spans two reservations. Such a run was
+/// refused by the kernel and asked again by halves ([`ask_run`]): in D2
+/// (results\lever2-write-watch-design.md 10a) 144 refused calls and 138
+/// refused halves a frame under full RT, ~1.2 ms. The same pages are asked
+/// either way (each piece is asked; only which pieces share a call changes),
+/// so nothing a refresh reads goes unasked.
+fn ask_spans() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_ASK_SPANS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ASK_SPANS").is_ok_and(|v| v.trim() == "2"))
+}
+
+/// The write-watched reservations xmem made (by [`PAGE`]: start -> end).
+static RESERVED: std::sync::RwLock<BTreeMap<usize, usize>> = std::sync::RwLock::new(BTreeMap::new());
+
+/// xmem reserved `[at, at + len)` with `MEM_WRITE_WATCH` (whatever
+/// `VICTORY_ASK_SPANS` is: only [`ask_spans`] reads the table).
+pub fn title_memory_reserved(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    let mut all = RESERVED.write().unwrap_or_else(|e| e.into_inner());
+    // A new reservation over old ones' addresses: they were let go.
+    let gone: Vec<usize> = all.range(..last).filter(|&(_, &end)| end > first).map(|(&s, _)| s).collect();
+    for s in gone {
+        all.remove(&s);
+    }
+    all.insert(first, last);
+}
+
+/// The end (by [`PAGE`]) of the known reservation that holds `page`.
+fn reservation_end(all: &BTreeMap<usize, usize>, page: usize) -> Option<usize> {
+    all.range(..=page).next_back().and_then(|(_, &end)| (end > page).then_some(end))
+}
 
 /// (Neptune) `VICTORY_UM_WATCH=1` merges `GetWriteWatch` queries up to 64 MiB apart
 /// (or `VICTORY_ASK_WIDE_MB=<mb>`) to slash 30-70 us kernel TLB-flush calls.
@@ -847,13 +906,23 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     let mut runs = Vec::new();
     let mut i = 0;
     let (ahead_gap, ahead_max) = ahead_limits();
+    // `VICTORY_ASK_SPANS=2`: runs end with their reservation.
+    let reserved = ask_spans().then(|| RESERVED.read().unwrap_or_else(|e| e.into_inner()));
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
+        let limit = reserved.as_ref().map(|all| reservation_end(all, first));
         let mut k = i + 1;
         while k < pieces.len()
             && pieces[k].0 <= last + ahead_gap
             && last.max(pieces[k].1) - first <= ahead_max
+            && match (&reserved, limit) {
+                (None, _) => true,
+                // Inside the reservation `first` is in.
+                (Some(_), Some(Some(end))) => pieces[k].1 <= end,
+                // `first` in no known reservation: not into a known one.
+                (Some(all), _) => reservation_end(all, pieces[k].0).is_none(),
+            }
         {
             last = last.max(pieces[k].1);
             k += 1;
@@ -861,6 +930,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         runs.push(i..k);
         i = k;
     }
+    drop(reserved);
     #[cfg(feature = "diagnostics")]
     crate::askstat::asked(
         runs.iter()
@@ -4471,6 +4541,23 @@ fn writable(at: usize) -> bool {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+#[cfg(test)]
+mod ask_spans_tests {
+    use super::*;
+
+    #[test]
+    fn reservation_end_finds_the_reservation_that_holds_a_page() {
+        let all: BTreeMap<usize, usize> = [(10, 20), (20, 25), (40, 50)].into_iter().collect();
+        assert_eq!(reservation_end(&all, 9), None);
+        assert_eq!(reservation_end(&all, 10), Some(20));
+        assert_eq!(reservation_end(&all, 19), Some(20));
+        assert_eq!(reservation_end(&all, 20), Some(25));
+        assert_eq!(reservation_end(&all, 30), None);
+        assert_eq!(reservation_end(&all, 49), Some(50));
+        assert_eq!(reservation_end(&all, 50), None);
+    }
 }
 
 #[cfg(test)]

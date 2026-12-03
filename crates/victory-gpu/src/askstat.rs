@@ -1,4 +1,4 @@
-//! Lever #2 D2 counters (diagnostics builds only; no behaviour change).
+//! Lever #2 D2/D3 counters (diagnostics builds only; no behaviour change).
 //!
 //! Splits the submission's write-watch asking by kind, size and cost, so the
 //! question "is a `GetWriteWatch` call slow per call or per byte?" has an
@@ -144,16 +144,45 @@ pub(crate) fn asked(bytes: u64) {
     SUBMISSION[3].fetch_add(bytes, Relaxed);
 }
 
-/// Per copy (its number): the bytes of its spans and refreshes, summed since
-/// the last line.
-static COPIES: Mutex<Option<std::collections::HashMap<u64, (u64, u64, u64)>>> = Mutex::new(None);
+/// A copy in the asking since the last line: submissions, span bytes,
+/// refreshed bytes, and (D3) its title range and kind.
+#[derive(Default)]
+struct CopySeen {
+    n: u64,
+    span: u64,
+    refreshed: u64,
+    start: usize,
+    len: usize,
+    kind: String,
+}
+
+/// Per copy (its number), since the last line.
+static COPIES: Mutex<Option<std::collections::HashMap<u64, CopySeen>>> = Mutex::new(None);
 
 /// Copy `id` was in a submission's asking with a span of `span` bytes, of
-/// which its refreshes cover `refreshed`.
-pub(crate) fn copy(id: u64, span: u64, refreshed: u64) {
+/// which its refreshes cover `refreshed`; `(start, len, kind)` describe it
+/// (Lever #2 D3).
+pub(crate) fn copy(id: u64, span: u64, refreshed: u64, (start, len, kind): (usize, usize, String)) {
     let mut all = COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let e = all.get_or_insert_with(Default::default).entry(id).or_default();
-    *e = (e.0 + 1, e.1 + span, e.2 + refreshed);
+    if e.n == 0 {
+        (e.start, e.len, e.kind) = (start, len, kind);
+    }
+    e.n += 1;
+    e.span += span;
+    e.refreshed += refreshed;
+}
+
+/// D3: the 64 KiB pages kernel askings found written since the last line
+/// (a page once per asking that found it).
+static FOUND: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// A kernel asking found `pages` (64 KiB page, its written 4 KiB parts).
+pub(crate) fn found_pages(pages: &[(usize, u16)]) {
+    if pages.is_empty() {
+        return;
+    }
+    FOUND.lock().unwrap_or_else(|e| e.into_inner()).extend(pages.iter().map(|p| p.0));
 }
 
 /// Exact ranges `(start, end)` joined where they touch or overlap, in bytes.
@@ -209,15 +238,35 @@ pub(crate) fn line(frames: f64) {
     let [oc, ons, rc, rns] = take(&OVERLAP);
     let each = |ns: u64, n: u64| if n == 0 { 0.0 } else { ns as f64 / 1e3 / n as f64 };
     let [subs, refreshed, spans, asked] = take(&SUBMISSION);
-    let mut top: Vec<(u64, (u64, u64, u64))> =
+    let mut top: Vec<(u64, CopySeen)> =
         COPIES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().collect();
-    top.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v.1));
+    top.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v.span));
+    let mut found = std::mem::take(&mut *FOUND.lock().unwrap_or_else(|e| e.into_inner()));
+    found.sort_unstable();
+    const PAGE: usize = crate::watch::PAGE;
     let top: Vec<String> = top
         .iter()
         .take(10)
-        .map(|(id, (n, span, refr))| format!("copy {id}: {:.1}x span {:.0} MiB refreshed {:.1} MiB", pf(*n), mb(*span), mb(*refr)))
+        .map(|(id, c)| {
+            // D3: pages found written inside the copy, per asking of it.
+            let (first, last) = (c.start / PAGE, (c.start + c.len).div_ceil(PAGE));
+            let inside = found.partition_point(|&p| p < last) - found.partition_point(|&p| p < first);
+            format!(
+                "copy {id} at {:#x}+{:#x} ({}; {}): {:.1}x span {:.0} MiB refreshed {:.1} MiB, {:.1} pages of 64 KiB found written per asking",
+                c.start,
+                c.len,
+                crate::watch::d3_class(c.start, c.start + c.len),
+                c.kind,
+                pf(c.n),
+                mb(c.span),
+                mb(c.refreshed),
+                if c.n == 0 { 0.0 } else { inside as f64 / c.n as f64 }
+            )
+        })
         .collect();
+    // (Under the host's target: the Play preset's VICTORY_LOG shows it.)
     tracing::info!(
+        target: "victory_gpu::host",
         "lever2 D2 askings per frame (VICTORY lever2 counters): {:.1} submissions asking, refreshed {:.0} MiB, spans {:.0} MiB, \
          asked {:.0} MiB; by kind: {}; by size: {}; overlapping a protection change {:.1} calls {:.1} us each, not {:.1} calls \
          {:.1} us each; the most asked copies: {}",
