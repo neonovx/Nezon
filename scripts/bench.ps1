@@ -40,6 +40,8 @@ param(
 $root = Split-Path $PSScriptRoot -Parent
 if (-not $Exe) { $Exe = Join-Path $root "target\diag\victory.exe" }
 if (-not (Test-Path $Exe)) { Write-Error "no exe at $Exe"; exit 2 }
+# The exe's build time against the HEAD it was built from (a warning only).
+. (Join-Path $PSScriptRoot "exe-age.ps1"); Write-ExeAge -Exe $Exe -Fallback $root
 . (Join-Path $PSScriptRoot "gamelock.ps1")
 $benchDir = Join-Path $root "bench"
 New-Item -ItemType Directory -Force $benchDir | Out-Null

@@ -4800,7 +4800,17 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 pub fn title_memory_freed(at: usize, len: usize) {
     // (`VICTORY_WC_NO_BACK`: write-combined regions in it are forgotten.)
     crate::shadow::write_combined_freed(at, len);
-    crate::shadow::gpu_readonly_freed(at, len);
+    // A whole release clears the allocation's own length from the
+    // GPU-read-only map. Why: notes of touching allocations are merged into
+    // one interval, which need not start at `at`. (Called before the free, so
+    // the allocation can still be asked for its end; `at` alone, the exact
+    // start match, only when it cannot.)
+    let ro_len = if len == 0 && crate::shadow::gpu_readonly_above(at) {
+        allocation_end(at, at) - at
+    } else {
+        len
+    };
+    crate::shadow::gpu_readonly_freed(at, ro_len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {

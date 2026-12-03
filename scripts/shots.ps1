@@ -23,6 +23,8 @@ $root = Split-Path $PSScriptRoot -Parent
 if (-not $Exe) { $Exe = Join-Path $root "target\diag\victory.exe" }
 # A release exe saves no PNGs (VICTORY_CAPTURE is diagnostics-only): stop before taking the lock.
 & (Join-Path $PSScriptRoot "assert-capture.ps1") -Exe $Exe; if ($LASTEXITCODE -eq 3) { exit 3 }
+# The exe's build time against the HEAD it was built from (a warning only).
+. (Join-Path $PSScriptRoot "exe-age.ps1"); Write-ExeAge -Exe $Exe -Fallback $root
 . (Join-Path $PSScriptRoot "gamelock.ps1")
 $savedEnv = Save-RunEnv
 try { Enter-GameLock -Owner "shots.ps1 $Label" -NoWait:$NoWait } catch { Write-Error $_; exit 2 }
