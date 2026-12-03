@@ -133,6 +133,56 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
     })
 }
 
+/// What shaders and copies recorded so far wrote into `buffer` is done, and
+/// seen by a copy that reads it next: a buffer barrier on it alone where
+/// enhanced barriers are supported, else [`wait_for_all`].
+///
+/// # Safety
+/// An open list; a live buffer.
+unsafe fn writes_seen_by_copy(host: &Host, list: &ID3D12GraphicsCommandList, buffer: &ID3D12Resource) {
+    // SAFETY: the caller's.
+    unsafe {
+        if enhanced(host) && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
+            let barrier = [D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+                AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                // A borrowed pointer; the barrier never releases it.
+                pResource: std::mem::transmute_copy(buffer),
+                Offset: 0,
+                Size: u64::MAX,
+            }];
+            list.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: barrier.as_ptr(),
+                },
+            }]);
+            return;
+        }
+        wait_for_all(host, list);
+    }
+}
+
+/// Whether the device takes enhanced barriers.
+fn enhanced(host: &Host) -> bool {
+    static ENHANCED: OnceLock<bool> = OnceLock::new();
+    *ENHANCED.get_or_init(|| {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let known = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        };
+        known.is_ok() && o.EnhancedBarriersSupported.as_bool()
+    })
+}
+
 /// Everything recorded so far is done, and seen, before what follows.
 ///
 /// # Safety
@@ -724,9 +774,17 @@ impl HostList {
         // `back` until the list is reset), ranges inside them (the copy's
         // destination lies in its host copy; slices lie in their buffers).
         unsafe {
-            // What the copy at its place and everything since wrote, first
-            // (and earlier readers of other slices of this buffer).
-            wait_for_all(host, &self.list);
+            // The copy at its place ended with a wait for everything recorded
+            // before ([`HostList::place_copy`]), so its bytes are there for
+            // this copy without another (a full wait here stood behind the
+            // frame's ray tracing ten times a frame: +19 ms with the card
+            // saturated, results\lever1-fill-at-place.md). Shader writes
+            // declared over these bytes since: those are waited for, in this
+            // host copy alone.
+            if under_gpu {
+                writes_seen_by_copy(host, &self.list, &shadow.buffer);
+            }
+            // Earlier readers of other slices of this buffer: its transition.
             // New to the list: common, and the copy promotes it.
             if let Some(was) = was {
                 self.list.ResourceBarrier(&[transition(&between, was, D3D12_RESOURCE_STATE_COPY_DEST)]);
