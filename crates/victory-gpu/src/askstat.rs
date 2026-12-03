@@ -322,6 +322,7 @@ pub(crate) fn line(frames: f64) {
     );
     // D3: which ranges the 'alone' askings are.
     crate::watch::alone_line(frames);
+    crate::adapt::line(frames);
 }
 
 #[cfg(test)]

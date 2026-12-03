@@ -22,6 +22,8 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+#[cfg(windows)]
+mod adapt;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod askstat;
 #[cfg(all(windows, feature = "diagnostics"))]
