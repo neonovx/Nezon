@@ -1701,10 +1701,42 @@ fn adapt_audit(s: &mut crate::adapt::State) {
 
 /// Lever #2 ADAPTIVE switched off (an A/B's other arm): every cold block
 /// opened, a protection change a run, as [`unguard`] does a block.
+///
+/// A run of adjacent cold blocks can span two reservations (adjacent arenas),
+/// and one `VirtualProtect` cannot cross a reservation: then the run is opened
+/// a block at a time. A block's bits are cleared only once it is writable
+/// again (a block left read-only with its bits gone faults past the handler:
+/// the crash of the first in-run A/B, 2026-12-03); one that cannot be opened
+/// stays cold (the next frame tries again). We are the asking thread, so a
+/// write between the protection change and the bits is still asked of the
+/// kernel at the next asking.
 fn adapt_all_hot(s: &mut crate::adapt::State) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
-    let g = guards();
     let cold: Vec<usize> = COLD.set_in(0, usize::MAX).collect();
+    let opened = open_cold(&cold);
+    crate::adapt::all_hot(opened);
+    if opened == cold.len() {
+        s.table.all_hot();
+    }
+}
+
+/// [`adapt_all_hot`]'s opening of the cold blocks `cold` (sorted): how many
+/// were opened.
+fn open_cold(cold: &[usize]) -> usize {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    // SAFETY (both): blocks we made read-only; another protection found there
+    // (not ours) is put back.
+    let make_writable = |from: usize, to: usize| unsafe {
+        let mut old = 0;
+        if VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READWRITE, &mut old) == 0 {
+            return false;
+        }
+        if !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+            VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old);
+        }
+        true
+    };
+    let g = guards();
+    let mut opened = 0;
     let mut i = 0;
     while i < cold.len() {
         let mut k = i + 1;
@@ -1712,29 +1744,35 @@ fn adapt_all_hot(s: &mut crate::adapt::State) {
             k += 1;
         }
         let (from, to) = (cold[i], cold[k - 1] + 1);
-        for block in from..to {
+        let done: Vec<usize> = if make_writable(from, to) {
+            (from..to).collect()
+        } else {
+            (from..to).filter(|&block| make_writable(block, block + 1)).collect()
+        };
+        if done.len() < to - from {
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let n = (to - from - done.len()) as u64;
+            if n >= SAID.load(std::sync::atomic::Ordering::Relaxed) {
+                SAID.store(n.saturating_mul(2), std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    target: "victory_gpu::host",
+                    address = format_args!("{:#x}", from * BLOCK),
+                    blocks = n,
+                    "lever2 ADAPTIVE switched off: cold blocks that could not be opened stay cold"
+                );
+            }
+        }
+        for &block in &done {
             g.protected.remove(block);
             g.clean.remove(block);
             PUBLISHED.clear(block);
             COLD.clear(block);
-        }
-        let mut old = 0;
-        // SAFETY: blocks we made read-only.
-        unsafe {
-            if VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READWRITE, &mut old) != 0
-                && !matches!(old, PAGE_READONLY | PAGE_READWRITE)
-            {
-                VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old);
-            }
-        }
-        for block in from..to {
             PROTECTED.clear(block);
         }
+        opened += done.len();
         i = k;
     }
-    drop(g);
-    crate::adapt::all_hot(cold.len());
-    s.table.all_hot();
+    opened
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
@@ -5135,6 +5173,54 @@ mod adaptive_tests {
         assert_eq!(hot_pieces(first, first + 6), vec![(first, first + 1), (first + 3, first + 4), (first + 5, first + 6)]);
         title_memory_freed(at, 6 * BLOCK);
         assert!(!COLD.any(first, first + 6));
+    }
+
+    /// Switched off: cold blocks of two adjacent reservations (one run of
+    /// blocks that no one `VirtualProtect` covers) are all opened, and written
+    /// with no fault past the handler.
+    #[test]
+    fn switched_off_opens_cold_runs_across_adjacent_reservations() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // Two reservations of 2 blocks each, back to back (retried if another
+        // thread takes the addresses in between).
+        let (a, b) = (0..16)
+            .find_map(|_| {
+                // SAFETY: fresh allocations of our own, let go or kept below.
+                unsafe {
+                    let at = VirtualAlloc(std::ptr::null(), 4 * BLOCK, MEM_RESERVE, PAGE_READWRITE) as usize;
+                    assert!(at != 0);
+                    VirtualFree(at as *mut _, 0, MEM_RELEASE);
+                    let flags = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+                    let a = VirtualAlloc(at as *const _, 2 * BLOCK, flags, PAGE_READWRITE) as usize;
+                    let b = VirtualAlloc((at + 2 * BLOCK) as *const _, 2 * BLOCK, flags, PAGE_READWRITE) as usize;
+                    if a == at && b == at + 2 * BLOCK {
+                        return Some((a, b));
+                    }
+                    for p in [a, b] {
+                        if p != 0 {
+                            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+                        }
+                    }
+                    None
+                }
+            })
+            .expect("adjacent reservations");
+        let first = a / BLOCK;
+        for at in [a, b] {
+            let found = make_cold(at / BLOCK, at / BLOCK + 2).expect("made cold");
+            crate::adapt::went_cold(2, found.len());
+        }
+        assert!(COLD.all(first, first + 4) && PROTECTED.all(first, first + 4));
+        // One run of 4 blocks over both reservations.
+        assert_eq!(open_cold(&(first..first + 4).collect::<Vec<_>>()), 4);
+        crate::adapt::all_hot(4);
+        assert!(!COLD.any(first, first + 4) && !PROTECTED.any(first, first + 4));
+        for at in [a, a + BLOCK + 8, b, b + BLOCK + 8] {
+            // SAFETY: our own memory, writable again.
+            unsafe { (at as *mut u8).write(3) };
+        }
+        title_memory_freed(a, 4 * BLOCK);
     }
 
     /// Memory that is not committed private read-write is never made cold.
