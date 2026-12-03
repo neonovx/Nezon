@@ -4247,6 +4247,7 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
 pub(crate) mod indirects;
+mod font;
 mod panel;
 mod specs;
 mod place;

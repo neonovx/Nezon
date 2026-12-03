@@ -1,8 +1,8 @@
 //! The PC's parts and use for the stats panel (`panel.rs`): the CPU's name,
 //! threads and base clock, the memory's size, speed and sticks, the card's
-//! name and own memory, read once; and the share of the CPU in use (the
-//! whole PC's and this process's), read at each text from the system's own
-//! time counters (no performance-counter query on the presenting thread).
+//! name and own memory, read once; and at each text the share of the CPU in
+//! use (the whole PC's and this process's, from the system's time counters),
+//! the CPU's clock now (one performance-counter query) and the memory free.
 //! After Darner's `DARNER_PANEL_SPECS`, written for this tree.
 
 use std::sync::OnceLock;
@@ -187,10 +187,67 @@ fn card(host: &super::Host) -> Option<(String, u64)> {
     .clone()
 }
 
-/// The panel's lines of the PC's parts, each at most `columns` long.
+/// The processors' performance now against their base clock, in percent
+/// (`\Processor Information(_Total)\% Processor Performance`, what Task
+/// Manager's speed is made of); none at the first call, which starts the count.
+fn performance() -> Option<f64> {
+    use std::sync::Mutex;
+    use windows_sys::Win32::System::Performance::{
+        PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PdhAddEnglishCounterW, PdhCollectQueryData, PdhGetFormattedCounterValue,
+        PdhOpenQueryW,
+    };
+    /// The query's and the counter's handles, kept for the process's life.
+    struct Query(usize, usize);
+    static QUERY: OnceLock<Option<Mutex<Query>>> = OnceLock::new();
+    let query = QUERY.get_or_init(|| {
+        let (mut q, mut c) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let path = wide("\\Processor Information(_Total)\\% Processor Performance");
+        // SAFETY: room for the handles; a NUL-terminated path.
+        unsafe {
+            if PdhOpenQueryW(std::ptr::null(), 0, &mut q) != 0 || PdhAddEnglishCounterW(q, path.as_ptr(), 0, &mut c) != 0 {
+                return None;
+            }
+            PdhCollectQueryData(q);
+        }
+        Some(Mutex::new(Query(q as usize, c as usize)))
+    });
+    let q = query.as_ref()?.lock().ok()?;
+    // SAFETY: plain data the call fills in.
+    let mut value: PDH_FMT_COUNTERVALUE = unsafe { std::mem::zeroed() };
+    // SAFETY: the query's own handles.
+    unsafe {
+        if PdhCollectQueryData(q.0 as _) != 0 {
+            return None;
+        }
+        if PdhGetFormattedCounterValue(q.1 as _, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut value) != 0 || value.CStatus > 1 {
+            return None;
+        }
+        Some(value.Anonymous.doubleValue)
+    }
+}
+
+/// The PC's memory in bytes: physical memory free and in all, and what is
+/// left to commit (memory and page file).
+pub(super) fn pc_memory() -> (u64, u64, u64) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    unsafe { GlobalMemoryStatusEx(&mut m) };
+    (m.ullAvailPhys, m.ullTotalPhys, m.ullAvailPageFile)
+}
+
+/// The panel's lines of the PC's parts, each at most `columns` long. The
+/// CPU's clock is the one now where the system reports it, else its base.
 pub(super) fn lines(host: &super::Host, columns: usize) -> Vec<String> {
     let f = fixed();
-    let clock = if f.base_mhz > 0 { format!("  BASE {:.2} GHZ", f64::from(f.base_mhz) / 1000.0) } else { String::new() };
+    let base = f64::from(f.base_mhz) / 1000.0;
+    let clock = match performance() {
+        Some(p) if f.base_mhz > 0 => format!("  {:.2} GHZ", base * p / 100.0),
+        _ if f.base_mhz > 0 => format!("  BASE {base:.2} GHZ"),
+        _ => String::new(),
+    };
     let ram = match f.ram_speed {
         Some((speed, sticks)) if speed > 0 => format!("RAM {:.0} GB  {speed} MT/S  {sticks} STICKS", f.ram_gb),
         Some((_, sticks)) => format!("RAM {:.0} GB  {sticks} STICKS", f.ram_gb),
@@ -201,6 +258,7 @@ pub(super) fn lines(host: &super::Host, columns: usize) -> Vec<String> {
         None => "GPU UNKNOWN".to_owned(),
     };
     let mut out = vec![format!("CPU {}", f.cpu), format!("CPU {} THREADS{clock}", f.threads), ram, gpu];
+    out.retain(|l| !l.is_empty());
     for line in &mut out {
         line.truncate(columns);
     }
