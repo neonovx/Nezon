@@ -596,6 +596,22 @@ fn twin_texture(
     }))
 }
 
+/// Whether D3D12's `CopyTextureRegion` takes texels of DXGI format `src`
+/// into a texture of format `dst`: one family, or a block-compressed format
+/// and the uncompressed one of its block's size (BC1 / BC4 with R16G16B16A16
+/// or R32G32, BC2 / BC3 / BC5 / BC6H / BC7 with R32G32B32A32), or
+/// R9G9B9E5_SHAREDEXP and R32. Any other pair the list refuses at its
+/// close (0x80070057), losing the whole list.
+pub(crate) fn copyable(src: u32, dst: u32) -> bool {
+    let (a, b) = (family(src), family(dst));
+    // Typeless numbers: R32G32B32A32 1, R16G16B16A16 9, R32G32 15, R32 39;
+    // BC1 70, BC2 73, BC3 76, BC4 79, BC5 82, BC6H 94, BC7 97; R9G9B9E5 67.
+    let alike = |c: u32, plain: u32| {
+        (matches!(c, 70 | 79) && matches!(plain, 9 | 15)) || (matches!(c, 73 | 76 | 82 | 94 | 97) && plain == 1) || (c == 67 && plain == 39)
+    };
+    a == b || alike(a, b) || alike(b, a)
+}
+
 /// The typeless format of a format's family (itself if it has none).
 pub(crate) fn family(format: u32) -> u32 {
     const FAMILIES: [(u32, u32); 22] = [
@@ -685,6 +701,11 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    /// Its format (DXGI's number, as the host copy is given it).
+    pub(crate) fn format(&self) -> u32 {
+        self.format
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
@@ -3584,6 +3605,25 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// What `CopyTextureRegion` takes: one family, or a block-compressed
+    /// format and the uncompressed one of its block's size; never two block
+    /// formats of different kinds (the close-fail of BC3 into BC5).
+    #[test]
+    fn copies_go_only_between_formats_d3d12_takes() {
+        // BC3_UNORM 77, BC3_TYPELESS 76, BC5_TYPELESS 82, BC7_UNORM 98,
+        // BC1_UNORM 71, BC4_UNORM 80, R32G32B32A32_UINT 3, R16G16B16A16_UINT 12,
+        // R32G32_UINT 17, R8G8B8A8_UNORM 28, R9G9B9E5 67, R32_FLOAT 41.
+        assert!(copyable(76, 77) && copyable(77, 76));
+        assert!(!copyable(76, 82), "BC3 into BC5");
+        assert!(!copyable(77, 98) && !copyable(71, 80), "BC3 into BC7, BC1 into BC4");
+        assert!(copyable(3, 77) && copyable(98, 3) && copyable(3, 82), "16-byte blocks and R32G32B32A32");
+        assert!(copyable(12, 71) && copyable(80, 17), "8-byte blocks and R16G16B16A16 / R32G32");
+        assert!(!copyable(3, 71) && !copyable(12, 77), "a block of another size");
+        assert!(!copyable(28, 77));
+        assert!(copyable(67, 41) && copyable(41, 67));
+        assert!(copyable(28, 28) && copyable(28, 29));
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

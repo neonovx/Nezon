@@ -1081,6 +1081,8 @@ extern "system" fn copy_texture_region(
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
+        // The source's DXGI format, for the copies into placed twins below.
+        let src_format: u32;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
@@ -1107,6 +1109,7 @@ extern "system" fn copy_texture_region(
             };
             from.resource = buffer.as_raw().cast_const().cast();
             from.footprint.offset = 0;
+            src_format = src.footprint.format();
             #[cfg(feature = "diagnostics")]
             {
                 // SAFETY: a live buffer.
@@ -1132,6 +1135,8 @@ extern "system" fn copy_texture_region(
             if !same {
                 ensure_state(list, src.resource, COPY_SOURCE);
             }
+            // SAFETY: a live texture.
+            src_format = unsafe { texture.GetDesc() }.Format.0 as u32;
             from.resource = texture.as_raw().cast_const().cast();
         }
         // A depth texture shaders also write: what they wrote, first (the
@@ -1278,6 +1283,22 @@ extern "system" fn copy_texture_region(
                 crate::resource::twin_copy_left_out(twin, twin_sub, "level not held");
                 continue;
             };
+            // A twin of another block format than the copy's source (a BC5
+            // view over a BC3 texture's memory, both 16 bytes a block):
+            // D3D12 copies only within a family, or between a
+            // block-compressed format and the uncompressed one of its block's
+            // size, and a copy from BC3 into BC5 made the list fail to close
+            // (0x80070057, the debug layer: "source BC3_TYPELESS and
+            // destination BC5_TYPELESS are incompatible"), losing the run at
+            // the menu-to-world load. Such a twin is left out, as one whose
+            // level is not held (VICTORY_TWIN_FORMAT_CHECK=0: copied, as
+            // before).
+            // SAFETY: a live texture.
+            let twin_format = unsafe { other.GetDesc() }.Format.0 as u32;
+            if twin_format_check() && !crate::resource::copyable(src_format, twin_format) {
+                crate::resource::twin_copy_left_out(twin, twin_sub, "format not copyable from the source");
+                continue;
+            }
             crate::texture::host_written(twin);
             crate::texture::host_write_listed(list, twin);
             ensure_state(list, twin, COPY_DEST);
@@ -1300,6 +1321,15 @@ extern "system" fn copy_texture_region(
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
+}
+
+/// Whether copies into placed twins leave out a twin whose format the copy's
+/// source cannot be copied into (`VICTORY_TWIN_FORMAT_CHECK`, on unless
+/// `0`): only copies the host refuses are left out.
+#[cfg(windows)]
+fn twin_format_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TWIN_FORMAT_CHECK").is_none_or(|v| v != "0"))
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
