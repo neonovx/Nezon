@@ -4311,6 +4311,23 @@ impl Shadow {
                 }
                 return copied;
             }
+            // Lever #2 ADAPTIVE (N11c): a copy watched until now that goes
+            // unwatched is copied whole at every refresh from here on; said at
+            // 1, 2, 4, ... times with the switch armed.
+            if crate::adapt::armed() {
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::warn!(
+                        times = n,
+                        copy = self.id,
+                        copy_start = format_args!("{:#x}", self.start),
+                        copy_bytes = self.len,
+                        refreshed = format_args!("{from:#x}..{to:#x}"),
+                        "lever2 ADAPTIVE: a watched host copy goes unwatched (copied whole at every refresh from now on)"
+                    );
+                }
+            }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
             self.memo.bump();
         }

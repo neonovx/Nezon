@@ -2068,6 +2068,18 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
                     written = Some(pages);
                 }
             }
+            if written.is_none() && protected && adapt_fallback() {
+                // Lever #2 ADAPTIVE (N11c): refused for a block read-only by our
+                // hand that the guards do not take for view memory: one of
+                // write-watched memory (a cold block being opened, say), which
+                // the kernel answers for. Asked: else the caller takes the
+                // memory for unwatched and copies it whole from then on.
+                adapt_refused(first, last);
+                if let Some(pages) = kernel_written(first, last) {
+                    guards_asked = false;
+                    written = Some(pages);
+                }
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -2112,6 +2124,33 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
     Some(answer)
+}
+
+/// Lever #2 ADAPTIVE (N11c): whether [`writes`] asks the kernel after all
+/// for a range the guards refused (switch armed, or cold blocks left from it).
+fn adapt_fallback() -> bool {
+    crate::adapt::armed() || crate::adapt::cold_now() > 0
+}
+
+/// Lever #2 ADAPTIVE (N11c): [`writes`] found `[first, last)` (blocks) read-only
+/// by our hand with no view there, and asks the kernel: counted, and said
+/// (with whether its first block is cold, what made the guards refuse it, and
+/// the blocks read-only and not cold) at 1, 2, 4, ... times.
+fn adapt_refused(first: usize, last: usize) {
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        let odd: Vec<usize> = (first..last).filter(|&b| PROTECTED.any(b, b + 1) && !COLD.any(b, b + 1)).take(4).collect();
+        tracing::warn!(
+            target: "victory_gpu::host",
+            times = n,
+            address = format_args!("{:#x}", first * BLOCK),
+            bytes = (last - first) * BLOCK,
+            first_cold = COLD.any(first, first + 1),
+            read_only_not_cold = format_args!("{:x?}", odd.iter().map(|b| b * BLOCK).collect::<Vec<_>>()),
+            "lever2 ADAPTIVE: a range of ours read-only and no view; asked of the kernel (else copied whole from then on)"
+        );
+    }
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes
@@ -4171,11 +4210,6 @@ fn unguard(g: &Guards, blocks: &[usize]) {
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
-        // Lever #2 ADAPTIVE: hot again, and asked of the kernel (noted whole
-        // with a fresh number at the next asking, R3).
-        if COLD.take(block) {
-            crate::adapt::reheated(block, FAULTING.get());
-        }
     }
     for &block in blocks {
         let mut old = 0;
@@ -4192,6 +4226,16 @@ fn unguard(g: &Guards, blocks: &[usize]) {
             }
         }
         PROTECTED.clear(block);
+        // Lever #2 ADAPTIVE: hot again, and asked of the kernel (noted whole
+        // with a fresh number at the next asking, R3). Its cold bit goes last,
+        // after the protection bit: a block read-only by our hand and not cold
+        // reads as view memory ([`guarded`], [`writes`]), and a refresh that
+        // looked in between found the kernel refused and the guards no view,
+        // and took its copy for memory nobody watches, copied whole at every
+        // refresh from then on (N11c: a 64 MiB ring buffer, 268 MB a frame).
+        if COLD.take(block) {
+            crate::adapt::reheated(block, FAULTING.get());
+        }
     }
     #[cfg(feature = "diagnostics")]
     if !blocks.is_empty() {
@@ -4741,10 +4785,11 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
+        // (The cold bit after the protection bit, as in [`unguard`].)
+        PROTECTED.clear(block);
         if COLD.take(block) {
             crate::adapt::reheated(block, false);
         }
-        PROTECTED.clear(block);
     }
 }
 
@@ -5221,6 +5266,64 @@ mod adaptive_tests {
             unsafe { (at as *mut u8).write(3) };
         }
         title_memory_freed(a, 4 * BLOCK);
+    }
+
+    /// N11c: a range of write-watched memory whose first block is cold and
+    /// another of which is read-only by our hand and not cold (a block being
+    /// opened, as `unguard` left it for a moment before the fix) is still
+    /// answered, by the kernel: before, the guards refused it (no view) and
+    /// the copy of it went unwatched, copied whole at every refresh. A write
+    /// there is reported.
+    #[test]
+    fn a_block_being_opened_beside_a_cold_one_is_still_asked() {
+        let len = 4 * BLOCK;
+        let at = crate::upload::reserve(len).unwrap();
+        let (first, last) = (at / BLOCK, at / BLOCK + 4);
+        let found = make_cold(first, last).expect("made cold");
+        crate::adapt::went_cold(4, found.len());
+        note_now(&found);
+        publish(&(first..last).collect::<Vec<_>>());
+        // Block 1 as a fault's opening had it between the bits: open, not
+        // known by its bits, not cold, still marked read-only by our hand.
+        {
+            let g = guards();
+            g.protected.remove(first + 1);
+            g.clean.remove(first + 1);
+        }
+        PUBLISHED.clear(first + 1);
+        assert!(COLD.take(first + 1));
+        // SAFETY: our own memory, made writable again as the opening does.
+        unsafe {
+            use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+            let mut old = 0;
+            assert!(VirtualProtect((at + BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0);
+            ((at + BLOCK + 16) as *mut u8).write(5);
+        }
+        assert!(PROTECTED.any(first + 1, first + 2) && COLD.any(first, first + 1));
+        assert!(guarded(at, at + len), "the moment the race needs");
+        let (_, notes) = writes(at, at + len, true).expect("asked of the kernel, not refused");
+        assert!(notes.iter().any(|&(p, _)| p == first + 1), "{notes:?}");
+        PROTECTED.clear(first + 1);
+        crate::adapt::reheated(first + 1, false);
+        title_memory_freed(at, len);
+        assert!(!COLD.any(first, last) && !PROTECTED.any(first, last));
+    }
+
+    /// The opening of a cold block (`unguard`) clears its cold bit after its
+    /// protection bit: it is never read-only by our hand and not cold.
+    #[test]
+    fn opening_a_cold_block_clears_cold_last() {
+        let at = crate::upload::reserve(2 * BLOCK).unwrap();
+        let first = at / BLOCK;
+        let found = make_cold(first, first + 2).expect("made cold");
+        crate::adapt::went_cold(2, found.len());
+        publish(&[first, first + 1]);
+        unguard(&guards(), &[first]);
+        assert!(!PROTECTED.any(first, first + 1) && !COLD.any(first, first + 1));
+        assert!(COLD.any(first + 1, first + 2) && PROTECTED.any(first + 1, first + 2));
+        // SAFETY: our own memory, opened.
+        unsafe { (at as *mut u8).write(9) };
+        title_memory_freed(at, 2 * BLOCK);
     }
 
     /// Memory that is not committed private read-write is never made cold.
