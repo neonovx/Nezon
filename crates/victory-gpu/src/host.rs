@@ -2725,6 +2725,9 @@ struct Deferred {
     /// Fills done at their place on the card, to be checked once the list
     /// has landed (`VICTORY_FILL_AT_PLACE=verify`).
     fill_checks: Vec<place::FillCheck>,
+    /// The card (and read-back) memory those fills are copied into, given
+    /// back to a pool when this goes (the list is reset).
+    at_place: place::AtPlace,
 }
 
 impl Deferred {
@@ -7680,7 +7683,7 @@ impl HostList {
             return known;
         }
         // Behind a copy at its place that writes it: on the card, here.
-        if let Some((_, gpu)) =
+        if let Some((_, _, gpu)) =
             self.fill_at_place(src as usize, len as usize, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, place::FILL_ROOT)
         {
             self.deferred().filled.insert(key, gpu);

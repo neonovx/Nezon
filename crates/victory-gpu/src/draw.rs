@@ -4271,7 +4271,7 @@ impl State {
                         }
                         // Behind a copy at its place in this list that writes
                         // it: done on the card here (`VICTORY_FILL_AT_PLACE`).
-                        if let Some((buffer, gpu)) = list.fill_at_place(
+                        if let Some((buffer, _, gpu)) = list.fill_at_place(
                             address as usize,
                             size as usize,
                             D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,

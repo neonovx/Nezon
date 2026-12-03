@@ -314,11 +314,139 @@ fn cover(steps: &[Seen], src: usize, len: usize) -> Result<(usize, bool), &'stat
     Err("no copy at its place writes it")
 }
 
+/// The bytes of a buffer of [`AtPlace`] memory, cut into slices for the fills
+/// done at their place in one list.
+const SLAB: u64 = 64 << 10;
+
+/// Buffers of [`SLAB`] bytes given back by lists that were reset, for the next
+/// list's fills (card memory; read-back memory), at most [`POOLED`] each.
+static CARD_POOL: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+static BACK_POOL: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+const POOLED: usize = 64;
+
+/// Since the last frame-rate line: buffers of [`SLAB`] bytes made, and taken
+/// from the pools, for fills done at their place.
+pub(super) static SLABS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Where `len` bytes go in a buffer of [`SLAB`] bytes of which `used` are
+/// taken (`None`: no buffer yet), on `align`: (a new buffer is needed, the
+/// offset). More than [`SLAB`] bytes get a buffer of their own (`None`).
+fn slice(used: Option<u64>, len: u64, align: u64) -> Option<(bool, u64)> {
+    let len = len.max(1);
+    if len > SLAB {
+        return None;
+    }
+    Some(match used.map(|u| u.next_multiple_of(align)) {
+        Some(at) if at + len <= SLAB => (false, at),
+        _ => (true, 0),
+    })
+}
+
+/// One kind of memory of [`AtPlace`]: the buffers this list took, the last one
+/// filling up.
+#[derive(Default)]
+struct Lane {
+    /// Of [`SLAB`] bytes, the last one in use.
+    buffers: Vec<ID3D12Resource>,
+    /// Bigger ones, one fill each (not pooled).
+    big: Vec<ID3D12Resource>,
+    /// Bytes taken of the last of `buffers`.
+    used: u64,
+    /// The state the list's commands leave the last of `buffers` in so far
+    /// (`None`: not used by the list yet, so common).
+    state: Option<D3D12_RESOURCE_STATES>,
+}
+
+impl Lane {
+    /// `len` bytes on `align`: (buffer, offset, its state so far), taking a
+    /// buffer from `pool` or making one with `make` when the last is full.
+    fn take(
+        &mut self,
+        len: u64,
+        align: u64,
+        pool: &Mutex<Vec<ID3D12Resource>>,
+        make: impl Fn(u64) -> Option<ID3D12Resource>,
+    ) -> Option<(ID3D12Resource, u64, Option<D3D12_RESOURCE_STATES>)> {
+        let Some((new, at)) = slice((!self.buffers.is_empty()).then_some(self.used), len, align) else {
+            let buffer = make(len.next_multiple_of(SLAB))?;
+            self.big.push(buffer.clone());
+            return Some((buffer, 0, None));
+        };
+        if new {
+            let pooled = pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            SLABS[usize::from(pooled.is_some())].fetch_add(1, Ordering::Relaxed);
+            let buffer = match pooled {
+                Some(buffer) => buffer,
+                None => make(SLAB)?,
+            };
+            self.buffers.push(buffer);
+            self.state = None;
+        }
+        self.used = at + len;
+        let buffer = self.buffers.last()?.clone();
+        Some((buffer, at, self.state))
+    }
+
+    fn give_back(&mut self, pool: &Mutex<Vec<ID3D12Resource>>) {
+        let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
+        for buffer in self.buffers.drain(..) {
+            if pool.len() < POOLED {
+                pool.push(buffer);
+            }
+        }
+    }
+}
+
+/// The card memory a list's fills done at their place are copied into
+/// (`VICTORY_FILL_AT_PLACE`), and with `verify` its read-back memory: buffers
+/// of [`SLAB`] bytes cut into slices, one filling up after another, held by the
+/// list's [`Deferred`] and given back to the pools when that goes
+/// (`HostList::reset`: every submission of the list has run, as for its scratch
+/// memory), so no slice is written while a list that reads it may run.
+#[derive(Default)]
+pub(super) struct AtPlace {
+    card: Lane,
+    back: Lane,
+}
+
+impl AtPlace {
+    /// `len` bytes of card memory on `align`: (buffer, offset, the state the
+    /// list's commands leave the buffer in so far; `None`: common).
+    fn card(&mut self, host: &Host, len: u64, align: u64) -> Option<(ID3D12Resource, u64, Option<D3D12_RESOURCE_STATES>)> {
+        self.card.take(len, align, &CARD_POOL, |size| {
+            let buffer = host.uav_buffer(size)?;
+            name(&buffer, || "fills done at their place".into());
+            Some(buffer)
+        })
+    }
+
+    /// `len` bytes of read-back memory (always in the copy-destination state).
+    fn back(&mut self, host: &Host, len: u64) -> Option<(ID3D12Resource, u64)> {
+        self.back.take(len, 256, &BACK_POOL, |size| host.read_back_buffer(size)).map(|(b, at, _)| (b, at))
+    }
+
+    /// The list's commands now leave `buffer` in `state` (if it is the last
+    /// card buffer: a big one is used once).
+    fn read_as(&mut self, buffer: &ID3D12Resource, state: D3D12_RESOURCE_STATES) {
+        if self.card.buffers.last().is_some_and(|b| b.as_raw() == buffer.as_raw()) {
+            self.card.state = Some(state);
+        }
+    }
+}
+
+impl Drop for AtPlace {
+    fn drop(&mut self) {
+        self.card.give_back(&CARD_POOL);
+        self.back.give_back(&BACK_POOL);
+    }
+}
+
 /// A fill done at its place, to be compared once its list has landed
 /// (`VICTORY_FILL_AT_PLACE=verify`).
 pub(super) struct FillCheck {
-    /// A read-back buffer the list copied the fill's bytes into.
+    /// A read-back buffer the list copied the fill's bytes into, and where.
     back: ID3D12Resource,
+    back_at: u64,
     src: usize,
     len: usize,
     /// The copy at its place: destination, source, bytes.
@@ -361,12 +489,12 @@ pub(super) fn check_fills(list: &HostList) {
     for (c, again) in checks.iter().zip(again) {
         let mut gave = vec![0u8; c.len];
         let mut data = std::ptr::null_mut();
-        // SAFETY: a read-back buffer of ours of `len` bytes, written by the
-        // list that has run.
+        // SAFETY: a read-back buffer of ours with `len` bytes at `back_at`,
+        // written by the list that has run.
         let read = unsafe {
             let read = c.back.Map(0, None, Some(&mut data)).is_ok() && !data.is_null();
             if read {
-                std::ptr::copy_nonoverlapping(data.cast::<u8>(), gave.as_mut_ptr(), c.len);
+                std::ptr::copy_nonoverlapping(data.cast::<u8>().add(c.back_at as usize), gave.as_mut_ptr(), c.len);
                 c.back.Unmap(0, None);
             }
             read
@@ -411,16 +539,19 @@ pub(super) fn log_fills(frames: f64) {
     }
     let d: Vec<f64> = AT_PLACE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let c: Vec<u64> = CHECKED.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let s: Vec<f64> = SLABS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "fills done at their place on the card, per frame (VICTORY_FILL_AT_PLACE={mode}): {:.2} table constants, {:.2} root \
-         constants, {:.2} texture sources, {:.1} KB, {:.2} with shader writes between; left to the CPU {:.2} (part written by \
-         the copy), {:.2} (written on the CPU between); checked since the start: {} same, {} not, {} same and {} not written \
-         again behind them, {} not readable",
+         constants, {:.2} texture sources, {:.1} KB, {:.2} with shader writes between, into {:.2} buffers of 64 KiB made and \
+         {:.2} taken from the pool; left to the CPU {:.2} (part written by the copy), {:.2} (written on the CPU between); \
+         checked since the start: {} same, {} not, {} same and {} not written again behind them, {} not readable",
         d[0],
         d[1],
         d[2],
         d[3] / 1024.0,
         d[4],
+        s[0],
+        s[1],
         d[5],
         d[6],
         c[0],
@@ -542,7 +673,14 @@ impl HostList {
     /// its address. `None`: off, or not such a fill (the caller fills on the
     /// CPU at submission as before). `kind`: [`FILL_TABLE`], [`FILL_ROOT`] or
     /// [`FILL_TEXTURE`], for the counts.
-    pub(crate) fn fill_at_place(&self, src: usize, len: usize, readable: D3D12_RESOURCE_STATES, kind: usize) -> Option<(ID3D12Resource, u64)> {
+    /// Gives (buffer, offset of the bytes in it, their GPU address).
+    pub(crate) fn fill_at_place(
+        &self,
+        src: usize,
+        len: usize,
+        readable: D3D12_RESOURCE_STATES,
+        kind: usize,
+    ) -> Option<(ID3D12Resource, u64, u64)> {
         let mode = fill_at_place_mode();
         if mode == 0 || len == 0 || !on() {
             return None;
@@ -568,32 +706,43 @@ impl HostList {
             (c.shadow.clone(), (c.dst, c.src, c.len), under_gpu)
         };
         let host = host()?;
-        let between = self.between(host, len as u64)?;
-        let back = if mode == 2 { host.read_back_buffer(len as u64) } else { None };
+        // A slice of the list's card memory for these fills (and of its
+        // read-back memory, checked): no buffer made for each fill.
+        let mut deferred = self.deferred();
+        // (A texture copy's placed footprint starts on 512 bytes, a constant
+        // buffer on 256.)
+        let align = if kind == FILL_TEXTURE { 512 } else { 256 };
+        let (between, at, was) = deferred.at_place.card(host, len as u64, align)?;
+        let back = if mode == 2 { deferred.at_place.back(host, len as u64) } else { None };
+        // What the list's commands read it as: constants and copies' sources
+        // alike, so one state serves every slice of the buffer. (`readable`
+        // is one of the two.)
+        let read = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_COPY_SOURCE;
+        debug_assert!(read.0 & readable.0 == readable.0);
         // SAFETY: an open list; live buffers (the list holds the host copy
-        // through its copy at its place, and keeps `between` and `back`),
-        // ranges inside them (the copy's destination lies in its host copy).
+        // through its copy at its place, and its `Deferred` holds `between` and
+        // `back` until the list is reset), ranges inside them (the copy's
+        // destination lies in its host copy; slices lie in their buffers).
         unsafe {
-            // What the copy at its place and everything since wrote, first.
+            // What the copy at its place and everything since wrote, first
+            // (and earlier readers of other slices of this buffer).
             wait_for_all(host, &self.list);
-            self.list.CopyBufferRegion(&between, 0, &shadow.buffer, shadow.offset(src as u64), len as u64);
-            match &back {
-                Some(back) => {
-                    self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    self.list.CopyBufferRegion(back, 0, &between, 0, len as u64);
-                    if readable != D3D12_RESOURCE_STATE_COPY_SOURCE {
-                        self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_SOURCE, readable)]);
-                    }
-                }
-                None => self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, readable)]),
+            // New to the list: common, and the copy promotes it.
+            if let Some(was) = was {
+                self.list.ResourceBarrier(&[transition(&between, was, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            self.list.CopyBufferRegion(&between, at, &shadow.buffer, shadow.offset(src as u64), len as u64);
+            self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+            if let Some((back, back_at)) = &back {
+                self.list.CopyBufferRegion(back, *back_at, &between, at, len as u64);
             }
         }
-        if let Some(back) = back {
-            self.keep(&back);
-            let mut deferred = self.deferred();
+        deferred.at_place.read_as(&between, read);
+        if let Some((back, back_at)) = back {
             let at = deferred.copies.len();
             deferred.fill_checks.push(FillCheck {
                 back,
+                back_at,
                 src,
                 len,
                 copy,
@@ -603,14 +752,15 @@ impl HostList {
                 frame: crate::frame::current(),
             });
         }
+        drop(deferred);
         AT_PLACE[kind.min(2)].fetch_add(1, Ordering::Relaxed);
         AT_PLACE[3].fetch_add(len as u64, Ordering::Relaxed);
         if under_gpu {
             AT_PLACE[4].fetch_add(1, Ordering::Relaxed);
         }
         // SAFETY: a live buffer.
-        let gpu = unsafe { between.GetGPUVirtualAddress() };
-        Some((between, gpu))
+        let gpu = unsafe { between.GetGPUVirtualAddress() } + at;
+        Some((between, at, gpu))
     }
 
     /// A buffer on the card for this recording alone.
@@ -624,7 +774,20 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
-    use super::{Seen, cover};
+    use super::{SLAB, Seen, cover, slice};
+
+    /// Slices of the fills' card memory: on their alignment, a new buffer when
+    /// the last is full or there is none, a buffer of its own past [`SLAB`].
+    #[test]
+    fn fills_are_cut_from_one_buffer_until_it_is_full() {
+        assert_eq!(slice(None, 400, 256), Some((true, 0)));
+        assert_eq!(slice(Some(400), 208, 256), Some((false, 512)));
+        assert_eq!(slice(Some(720), 32, 512), Some((false, 1024)));
+        assert_eq!(slice(Some(SLAB - 100), 64, 256), Some((true, 0)));
+        assert_eq!(slice(Some(SLAB - 512), 256, 256), Some((false, SLAB - 512)));
+        assert_eq!(slice(Some(0), SLAB, 256), Some((false, 0)));
+        assert_eq!(slice(Some(0), SLAB + 1, 256), None);
+    }
 
     /// A fill wholly inside the last copy at its place over it is done at its
     /// place; steps that only read, or write elsewhere, do not stop it.

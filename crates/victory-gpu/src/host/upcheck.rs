@@ -1217,15 +1217,19 @@ mod tests {
         // A shader writes 16 bytes of it between the copy and the fill.
         shadow.gpu_writes(&list, (start + D + 16) as u64, 16);
         write(host, &list, &shadow, D + 16, &[8; 16]);
-        let (a, _) = list.fill_at_place(start + D, 64, source, crate::host::FILL_TEXTURE).expect("behind a copy that writes all of it");
+        let (a, a_at, _) = list.fill_at_place(start + D, 64, source, crate::host::FILL_TEXTURE).expect("behind a copy that writes all of it");
         // SAFETY: an open list; live buffers.
-        unsafe { list.list.CopyBufferRegion(&out, 0, &a, 0, 64) };
+        unsafe { list.list.CopyBufferRegion(&out, 0, &a, a_at, 64) };
         assert!(list.fill_at_place(start + D + 32, 64, source, crate::host::FILL_TEXTURE).is_none(), "part of it only");
         // The later copy over it counts.
         assert!(list.place_copy(start + D, start + 64, 64));
-        let (b, _) = list.fill_at_place(start + D, 64, source, crate::host::FILL_TEXTURE).expect("behind the later copy");
+        let (b, b_at, _) = list.fill_at_place(start + D, 64, source, crate::host::FILL_TEXTURE).expect("behind the later copy");
+        // One buffer for the list's fills, cut into slices (512 bytes apart
+        // for a texture's source).
+        assert_eq!(a.as_raw(), b.as_raw(), "the same buffer");
+        assert_eq!((a_at, b_at), (0, 512), "slices on 512 bytes");
         // SAFETY: an open list; live buffers.
-        unsafe { list.list.CopyBufferRegion(&out, 64, &b, 0, 64) };
+        unsafe { list.list.CopyBufferRegion(&out, 64, &b, b_at, 64) };
         // Written on the CPU behind the copy: left to the CPU.
         list.defer_copy((start + D) as *mut u8, (start + 128) as *const u8, 4);
         assert!(list.fill_at_place(start + D, 64, source, crate::host::FILL_TEXTURE).is_none(), "a title copy behind it");

@@ -1102,11 +1102,13 @@ extern "system" fn copy_texture_region(
                     windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_SOURCE,
                     crate::host::FILL_TEXTURE,
                 )
-                .map(|(buffer, _)| buffer)
+                .map(|(buffer, at, _)| (buffer, at))
             };
-            let buffer = match list.place_source(data as usize, bytes as usize).or_else(at_place) {
+            // (The bytes start at `at` in it: a slice of the list's memory for
+            // fills done at their place, 0 otherwise.)
+            let (buffer, at) = match list.place_source(data as usize, bytes as usize).map(|b| (b, 0)).or_else(at_place) {
                 // What shaders wrote to it, at this place of the list.
-                Some(buffer) => buffer,
+                Some(found) => found,
                 None => {
                     let Some((buffer, staging)) = list.upload(host, bytes) else {
                         return;
@@ -1115,16 +1117,16 @@ extern "system" fn copy_texture_region(
                     // report its address as MEM_FREE, so use the host-upload
                     // path.
                     list.defer_fill_buffer(&buffer, staging, data, bytes as usize);
-                    buffer
+                    (buffer, 0)
                 }
             };
             from.resource = buffer.as_raw().cast_const().cast();
-            from.footprint.offset = 0;
+            from.footprint.offset = at;
             src_format = src.footprint.format();
             #[cfg(feature = "diagnostics")]
             {
                 // SAFETY: a live buffer.
-                read = Some((unsafe { buffer.GetGPUVirtualAddress() }, bytes));
+                read = Some((unsafe { buffer.GetGPUVirtualAddress() } + at, bytes));
             }
             _upload = buffer;
         } else {
