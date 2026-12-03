@@ -992,12 +992,17 @@ struct RoAudit {
 static RO_AUDIT: Mutex<RoAudit> = Mutex::new(RoAudit { frame: u64::MAX, list: 0, ranges: Vec::new() });
 
 /// GPU-read-only bytes the card changed in audited declarations since the
-/// start, and the lists of sampled frames that declared some.
-pub(crate) static RO_AUDIT_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// start, the lists of sampled frames that declared some, and the
+/// GPU-read-only bytes those declarations covered (left in, so compared).
+///
+/// Why the third: a 0 in the first means something only if the read-only
+/// memory was really declared, and so compared, on the sampled frames.
+pub(crate) static RO_AUDIT_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Whether this declaration of `list`, which overlaps GPU-read-only memory,
-/// is audited (declared whole) on this frame; it is remembered if so.
-fn ro_audit_take(list: &HostList, address: u64, len: u64, pipeline: usize) -> bool {
+/// Whether this declaration of `list`, `ro` of whose bytes are
+/// GPU-read-only, is audited (declared whole) on this frame; it is
+/// remembered if so.
+fn ro_audit_take(list: &HostList, address: u64, len: u64, ro: u64, pipeline: usize) -> bool {
     let every = gpu_ro_audit_every();
     let frame = crate::frame::current();
     if every == 0 || frame % every != 0 {
@@ -1017,6 +1022,7 @@ fn ro_audit_take(list: &HostList, address: u64, len: u64, pipeline: usize) -> bo
     if audit.ranges.last() != Some(&(address, address + len, pipeline)) {
         audit.ranges.push((address, address + len, pipeline));
     }
+    RO_AUDIT_COUNTS[2].fetch_add(ro, Ordering::Relaxed);
     true
 }
 
@@ -3617,9 +3623,15 @@ impl Shadow {
         let _ = pipeline;
         if gpu_ro_skip() {
             let len = len.min(self.left(address));
-            // (`VICTORY_GPU_RO_AUDIT`: on a sampled frame, declared whole.)
-            if let Some(ranges) = writable_subranges(address, len).filter(|_| !ro_audit_take(list, address, len, pipeline)) {
+            if let Some(ranges) = writable_subranges(address, len) {
                 let kept: u64 = ranges.iter().map(|&(a, b)| b - a).sum();
+                // (`VICTORY_GPU_RO_AUDIT`: on a sampled frame, declared whole.)
+                if ro_audit_take(list, address, len, len - kept, pipeline) {
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::wide_write(address, len, pipeline);
+                    self.gpu_writes(list, address, len);
+                    return;
+                }
                 GPU_RO_LEFT.fetch_add(len - kept, Ordering::Relaxed);
                 // The first 64 distinct ranges clipped, said once each.
                 static LOGGED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
@@ -4988,6 +5000,7 @@ impl Shadow {
         let last = last_difference(gpu, old).unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (gpu, old) = (&gpu[first..=last], &mut old[first..=last]);
+        ro_audit_changed((start + at) as u64, gpu, old);
         title.clear();
         title.resize(n, 0);
         let mut written = 0;
@@ -5063,6 +5076,13 @@ impl Shadow {
             sent.near(fetched_after, at, at + n, &mut skip);
             skip
         };
+        // (`VICTORY_GPU_RO_AUDIT`: only where the merge below takes the
+        // card's bytes; the skipped parts are title bytes still to go up.)
+        if gpu_ro_audit_every() != 0 {
+            for (a, b) in outside(at, at + n, skip.clone()) {
+                ro_audit_changed((start + a) as u64, &gpu[a - at..b - at], &held[a - at..b - at]);
+            }
+        }
         title.clear();
         title.resize(n, 0);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
@@ -5165,6 +5185,17 @@ impl Shadow {
             }
             let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
             let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            // (`VICTORY_GPU_RO_AUDIT`: the card's bytes against the CPU's
+            // side, where the landing takes them.)
+            if gpu_ro_audit_every() != 0 {
+                // SAFETY: as for the landing below; read only.
+                let (gpu, held) = unsafe {
+                    (std::slice::from_raw_parts(now as *const u8, hi - lo), std::slice::from_raw_parts(self.data.add(lo), hi - lo))
+                };
+                for &(a, b) in &parts {
+                    ro_audit_changed((self.start as usize + lo + a) as u64, &gpu[a..b], &held[a..b]);
+                }
+            }
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.

@@ -9661,9 +9661,10 @@ impl Meter {
                 );
             }
             if crate::shadow::gpu_ro_audit_every() != 0 {
-                let [changed, lists] = [0, 1].map(|i| crate::shadow::RO_AUDIT_COUNTS[i].load(Ordering::Relaxed));
+                let [changed, lists, declared] = [0, 1, 2].map(|i| crate::shadow::RO_AUDIT_COUNTS[i].load(Ordering::Relaxed));
                 tracing::info!(
-                    "GPU-read-only bytes shaders changed (VICTORY_GPU_RO_AUDIT): {changed} since start, sampled submissions {lists}"
+                    "GPU-read-only bytes shaders changed (VICTORY_GPU_RO_AUDIT): {changed} since start, sampled submissions {lists}, read-only bytes declared on them {:.1} MB",
+                    declared as f64 / 1e6
                 );
             }
         }
