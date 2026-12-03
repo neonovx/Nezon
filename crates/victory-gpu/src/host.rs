@@ -9660,6 +9660,12 @@ impl Meter {
                     bytes as f64 / 1e6
                 );
             }
+            if crate::shadow::gpu_ro_audit_every() != 0 {
+                let [changed, lists] = [0, 1].map(|i| crate::shadow::RO_AUDIT_COUNTS[i].load(Ordering::Relaxed));
+                tracing::info!(
+                    "GPU-read-only bytes shaders changed (VICTORY_GPU_RO_AUDIT): {changed} since start, sampled submissions {lists}"
+                );
+            }
         }
         crate::queue::behind_line(frames);
         card_clock_line(frames, ms);

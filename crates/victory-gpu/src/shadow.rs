@@ -963,6 +963,109 @@ pub(crate) fn gpu_readonly_above(at: usize) -> bool {
     GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) > at as u64
 }
 
+/// `VICTORY_GPU_RO_AUDIT=1` (only with [`gpu_ro_skip`]; off by default): one
+/// frame in `VICTORY_GPU_RO_AUDIT_EVERY` (30 if unset) declares shader writes
+/// whole, read-only parts included, and the landing counts what the card
+/// changed in them ([`ro_audit_changed`]). 0: off.
+///
+/// Why: the map is only trusted, never checked. A shader that does write
+/// memory the map calls read-only would have its results dropped on every
+/// other frame; this finds it, with the address and the pipeline.
+pub(crate) fn gpu_ro_audit_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        if !gpu_ro_skip() || std::env::var_os("VICTORY_GPU_RO_AUDIT").is_none_or(|v| v != "1") {
+            return 0;
+        }
+        std::env::var("VICTORY_GPU_RO_AUDIT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(30u64).max(1)
+    })
+}
+
+/// [`gpu_ro_audit_every`]: the sampled frame, the last list that declared on
+/// it, and its unclipped declarations (start, end, pipeline).
+struct RoAudit {
+    frame: u64,
+    list: usize,
+    ranges: Vec<(u64, u64, usize)>,
+}
+
+static RO_AUDIT: Mutex<RoAudit> = Mutex::new(RoAudit { frame: u64::MAX, list: 0, ranges: Vec::new() });
+
+/// GPU-read-only bytes the card changed in audited declarations since the
+/// start, and the lists of sampled frames that declared some.
+pub(crate) static RO_AUDIT_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether this declaration of `list`, which overlaps GPU-read-only memory,
+/// is audited (declared whole) on this frame; it is remembered if so.
+fn ro_audit_take(list: &HostList, address: u64, len: u64, pipeline: usize) -> bool {
+    let every = gpu_ro_audit_every();
+    let frame = crate::frame::current();
+    if every == 0 || frame % every != 0 {
+        return false;
+    }
+    let mut audit = RO_AUDIT.lock().unwrap_or_else(|e| e.into_inner());
+    if audit.frame != frame {
+        audit.frame = frame;
+        audit.list = 0;
+        audit.ranges.clear();
+    }
+    let id = std::ptr::from_ref(list) as usize;
+    if audit.list != id {
+        audit.list = id;
+        RO_AUDIT_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+    }
+    if audit.ranges.last() != Some(&(address, address + len, pipeline)) {
+        audit.ranges.push((address, address + len, pipeline));
+    }
+    true
+}
+
+/// The landing found the card changed title memory `[at, at + now.len())`
+/// from `was` to `now`: the changed bytes that are GPU-read-only and in an
+/// audited declaration of a recent sampled frame are counted and logged.
+/// Copies and resolves into such memory count too (they are as unexpected).
+fn ro_audit_changed(at: u64, now: &[u8], was: &[u8]) {
+    let len = now.len() as u64;
+    if gpu_ro_audit_every() == 0 || !overlaps_gpu_readonly(at, len) {
+        return;
+    }
+    let pipeline = {
+        let audit = RO_AUDIT.lock().unwrap_or_else(|e| e.into_inner());
+        // (Flights land within a few frames of their submission.)
+        if audit.frame.saturating_add(8) < crate::frame::current() {
+            return;
+        }
+        match audit.ranges.iter().find(|&&(a, b, _)| a < at + len && at < b) {
+            Some(&(_, _, pipeline)) => pipeline,
+            None => return,
+        }
+    };
+    let ro = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut bytes = 0;
+    for (first, n) in changed_runs(now, was) {
+        let (s, e) = (at + first as u64, at + (first + n) as u64);
+        bytes += ro.iter().map(|&(a, b)| e.min(b).saturating_sub(s.max(a))).sum::<u64>();
+    }
+    if bytes == 0 {
+        return;
+    }
+    RO_AUDIT_COUNTS[0].fetch_add(bytes, Ordering::Relaxed);
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let n = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            target: "victory_gpu::host",
+            n,
+            address = format_args!("{at:#x}"),
+            len = format_args!("{len:#x}"),
+            bytes,
+            frame = crate::frame::current(),
+            pipeline,
+            "the card changed GPU-read-only title memory (VICTORY_GPU_RO_AUDIT)"
+        );
+    }
+}
+
 /// The title asked for `[at, at + len)` read-only to the GPU.
 pub fn title_memory_gpu_readonly(at: usize, len: usize) {
     let Some(end) = (at as u64).checked_add(len as u64) else {
@@ -3514,7 +3617,8 @@ impl Shadow {
         let _ = pipeline;
         if gpu_ro_skip() {
             let len = len.min(self.left(address));
-            if let Some(ranges) = writable_subranges(address, len) {
+            // (`VICTORY_GPU_RO_AUDIT`: on a sampled frame, declared whole.)
+            if let Some(ranges) = writable_subranges(address, len).filter(|_| !ro_audit_take(list, address, len, pipeline)) {
                 let kept: u64 = ranges.iter().map(|&(a, b)| b - a).sum();
                 GPU_RO_LEFT.fetch_add(len - kept, Ordering::Relaxed);
                 // The first 64 distinct ranges clipped, said once each.
@@ -3719,6 +3823,7 @@ impl Shadow {
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
+                ro_audit_changed((start + at) as u64, host, old);
                 let read =|first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
                 let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
                     continue;
@@ -3804,6 +3909,7 @@ impl Shadow {
         let last = last_difference(now, held).unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (now, held) = (&now[first..=last], &mut held[first..=last]);
+        ro_audit_changed((start + at) as u64, now, held);
         title.clear();
         title.resize(n, 0);
         // Title memory not there: looked at again when the next flight
