@@ -3281,6 +3281,24 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Lever #2 D3 (diagnostics): the title range and what kind of copy it
+    /// is, for the "most asked copies" line.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn d3_describe(&self) -> (usize, usize, String) {
+        let kind = if self.place.is_some() {
+            "in place".to_string()
+        } else {
+            format!(
+                "card {} window {} mapped {} watched {}",
+                self.card.is_some(),
+                self.window,
+                self.mapped,
+                self.watched.load(Ordering::Relaxed)
+            )
+        };
+        (self.start as usize, self.len as usize, kind)
+    }
+
     /// Whether a submission asks the kernel about the copy's ranges ahead:
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
@@ -4292,6 +4310,23 @@ impl Shadow {
                     add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
                 }
                 return copied;
+            }
+            // Lever #2 ADAPTIVE (N11c): a copy watched until now that goes
+            // unwatched is copied whole at every refresh from here on; said at
+            // 1, 2, 4, ... times with the switch armed.
+            if crate::adapt::armed() {
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::warn!(
+                        times = n,
+                        copy = self.id,
+                        copy_start = format_args!("{:#x}", self.start),
+                        copy_bytes = self.len,
+                        refreshed = format_args!("{from:#x}..{to:#x}"),
+                        "lever2 ADAPTIVE: a watched host copy goes unwatched (copied whole at every refresh from now on)"
+                    );
+                }
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
             self.memo.bump();

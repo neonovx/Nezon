@@ -22,6 +22,10 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+#[cfg(windows)]
+mod adapt;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod askstat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -126,7 +130,8 @@ pub use shadow::{gpu_ro_skip, title_memory_gpu_readonly, title_memory_gpu_writab
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_remapping_ranges, remap_ranges, Remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
+    title_memory_remapping, title_memory_remapping_ranges, remap_ranges, Remapping, title_memory_reserved, title_memory_splitting,
+    title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };
 #[cfg(windows)]
