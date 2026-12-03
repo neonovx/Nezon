@@ -943,6 +943,26 @@ pub fn gpu_ro_skip() -> bool {
 /// last frame-rate line.
 pub(crate) static GPU_RO_LEFT: AtomicU64 = AtomicU64::new(0);
 
+/// Changes to [`GPU_READONLY`] (a note, a writable part, a release that
+/// really changed the intervals) since the last frame-rate line.
+///
+/// Why: the map's own notes are logged at `victory_gpu::shadow`, which the
+/// bench preset hides; this and [`gpu_readonly_summary`] put the map in the
+/// frame line instead.
+pub(crate) static GPU_RO_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// How many GPU-read-only intervals there are, and their total bytes.
+pub(crate) fn gpu_readonly_summary() -> (usize, u64) {
+    let all = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+    (all.len(), all.iter().map(|&(a, b)| b - a).sum())
+}
+
+/// Whether any GPU-read-only interval ends above `at` (a look without the
+/// lock, to skip work for releases that cannot touch the map).
+pub(crate) fn gpu_readonly_above(at: usize) -> bool {
+    GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) > at as u64
+}
+
 /// The title asked for `[at, at + len)` read-only to the GPU.
 pub fn title_memory_gpu_readonly(at: usize, len: usize) {
     let Some(end) = (at as u64).checked_add(len as u64) else {
@@ -972,6 +992,9 @@ pub fn title_memory_gpu_readonly(at: usize, len: usize) {
     }
     if !inserted {
         merged.push((cur_s, cur_e));
+    }
+    if merged != *all {
+        GPU_RO_CHANGES.fetch_add(1, Ordering::Relaxed);
     }
     *all = merged;
     update_gpu_ro_bounds(&all);
@@ -1010,12 +1033,22 @@ pub fn title_memory_gpu_writable(at: usize, len: usize) {
             }
         }
     }
+    if next != *all {
+        GPU_RO_CHANGES.fetch_add(1, Ordering::Relaxed);
+    }
     *all = next;
     update_gpu_ro_bounds(&all);
 }
 
 /// The title let go of `[at, at + len)` (`len` 0: the whole allocation at
 /// `at`): the GPU-read-only intervals in it are forgotten.
+///
+/// Callers should pass the allocation's length for a whole release when it
+/// is known ([`crate::watch::title_memory_freed`] does): touching notes of
+/// neighbouring allocations are merged into one interval, so `len` 0 can
+/// only drop an interval that starts exactly at `at`. Why: the 27 MB ring at
+/// 0x13250000 merges into 0x12750000..0x14d50000, and a whole release of it
+/// by address alone would leave it read-only.
 pub(crate) fn gpu_readonly_freed(at: usize, len: usize) {
     let start = at as u64;
     if GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start {
@@ -1029,6 +1062,7 @@ pub(crate) fn gpu_readonly_freed(at: usize, len: usize) {
     let before = all.len();
     all.retain(|&(a, _)| a != start);
     if all.len() != before {
+        GPU_RO_CHANGES.fetch_add(1, Ordering::Relaxed);
         update_gpu_ro_bounds(&all);
     }
 }
@@ -3685,7 +3719,7 @@ impl Shadow {
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
-                let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
+                let read =|first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
                 let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
                     continue;
                 };
@@ -6221,6 +6255,35 @@ mod gpu_readonly_tests {
         assert!(overlaps_gpu_readonly(base as u64, 0x1_0000));
         assert!(!overlaps_gpu_readonly((base + 0x2_0000) as u64, 0x2_0000));
         assert!(overlaps_gpu_readonly((base + 0x5_0000) as u64, 0x1_0000));
+
+        gpu_readonly_freed(base, 0x6_0000);
+        assert!(!overlaps_gpu_readonly(base as u64, 0x6_0000));
+    }
+
+    /// Three touching read-only allocations merge into one interval; a whole
+    /// release of the middle one, given its length, clears just that one.
+    /// Why: by address alone (`len` 0) it would stay read-only, since the
+    /// merged interval starts at the first allocation.
+    #[test]
+    fn frees_middle_of_merged_gpu_readonly_by_length() {
+        let base = 0x7e40_0000_0000usize;
+        title_memory_gpu_readonly(base, 0x2_0000);
+        title_memory_gpu_readonly(base + 0x2_0000, 0x1_0000);
+        title_memory_gpu_readonly(base + 0x3_0000, 0x3_0000);
+        assert_eq!(writable_subranges(base as u64, 0x6_0000), Some(vec![]));
+
+        // By address alone: the merged interval does not start there.
+        gpu_readonly_freed(base + 0x2_0000, 0);
+        assert!(overlaps_gpu_readonly((base + 0x2_0000) as u64, 0x1_0000));
+
+        gpu_readonly_freed(base + 0x2_0000, 0x1_0000);
+        assert!(!overlaps_gpu_readonly((base + 0x2_0000) as u64, 0x1_0000));
+        assert!(super::inside_gpu_readonly(base as u64, 0x2_0000));
+        assert!(super::inside_gpu_readonly((base + 0x3_0000) as u64, 0x3_0000));
+        assert_eq!(
+            writable_subranges(base as u64, 0x6_0000),
+            Some(vec![((base + 0x2_0000) as u64, (base + 0x3_0000) as u64)])
+        );
 
         gpu_readonly_freed(base, 0x6_0000);
         assert!(!overlaps_gpu_readonly(base as u64, 0x6_0000));

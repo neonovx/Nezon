@@ -9651,6 +9651,15 @@ impl Meter {
             if left > 0.0 {
                 tracing::info!("shader writes declared in GPU-read-only title memory left out per frame (VICTORY_GPU_RO_SKIP=1): {left:.1} MB");
             }
+            // The read-only map itself, so bench logs carry it.
+            let changes = crate::shadow::GPU_RO_CHANGES.swap(0, Ordering::Relaxed);
+            let (intervals, bytes) = crate::shadow::gpu_readonly_summary();
+            if intervals != 0 || changes != 0 {
+                tracing::info!(
+                    "GPU-read-only title memory: {intervals} intervals, {:.1} MB, {changes} changes since the last line",
+                    bytes as f64 / 1e6
+                );
+            }
         }
         crate::queue::behind_line(frames);
         card_clock_line(frames, ms);
