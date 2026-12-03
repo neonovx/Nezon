@@ -727,6 +727,24 @@ pub(crate) fn d3_class(start: usize, end: usize) -> &'static str {
     }
 }
 
+/// Lever #2 D3 (diagnostics): the class of each end of `[first, last)` (by
+/// [`PAGE`]) and whether both lie in the same known reservation, for the
+/// refused askings' line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn d3_ends(first: usize, last: usize) -> String {
+    let all = RESERVED.read().unwrap_or_else(|e| e.into_inner());
+    let holder = |page: usize| all.range(..=page).next_back().filter(|e| *e.1 > page).map(|e| *e.0);
+    let (a, b) = (holder(first), holder(last.saturating_sub(1).max(first)));
+    drop(all);
+    let end_class = |page: usize| d3_class(page * PAGE, (page + 1) * PAGE);
+    let same = match (a, b) {
+        (Some(x), Some(y)) if x == y => "one reservation",
+        (Some(_), Some(_)) => "two reservations",
+        _ => "not both in known reservations",
+    };
+    format!("{} .. {}; {same}", end_class(first), end_class(last.saturating_sub(1).max(first)))
+}
+
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
@@ -763,6 +781,10 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         #[cfg(feature = "diagnostics")]
         crate::askstat::call_ended(d2, (last - first) * PAGE, (!failed).then_some(count));
+        #[cfg(feature = "diagnostics")]
+        if failed {
+            crate::askstat::refused(first, last);
+        }
         if failed {
             // (On the timeline: how many askings the kernel refuses.)
             crate::timeline::span("asking refused").end();
@@ -826,10 +848,12 @@ fn ask_spans() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_ASK_SPANS").is_ok_and(|v| v.trim() == "2"))
 }
 
-/// The write-watched reservations xmem made (by [`PAGE`]: start -> end).
+/// The write-watched reservations made (by [`PAGE`]: start -> end): xmem's
+/// for the title, and ours from `crate::upload::reserve` (lists' upload
+/// arenas, and the directory and 64 MiB arenas of title memory by address).
 static RESERVED: std::sync::RwLock<BTreeMap<usize, usize>> = std::sync::RwLock::new(BTreeMap::new());
 
-/// xmem reserved `[at, at + len)` with `MEM_WRITE_WATCH` (whatever
+/// `[at, at + len)` was reserved with `MEM_WRITE_WATCH` (whatever
 /// `VICTORY_ASK_SPANS` is: only [`ask_spans`] reads the table).
 pub fn title_memory_reserved(at: usize, len: usize) {
     if len == 0 {
@@ -1424,7 +1448,6 @@ fn alone(start: usize, end: usize, pages: usize, took: std::time::Duration) {
 
 /// Diagnostics, for the frame lines: [`ALONE`] per frame, the busiest.
 #[cfg(feature = "diagnostics")]
-#[allow(dead_code)]
 pub(crate) fn alone_line(frames: f64) {
     let all = ALONE.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     if all.is_empty() {
@@ -1437,11 +1460,21 @@ pub(crate) fn alone_line(frames: f64) {
         .iter()
         .take(12)
         .map(|((s, e), (k, p, u))| {
-            format!("{s:#x}+{:#x} {:.1}x {:.1} pages {:.2} ms", e - s, *k as f64 / frames, *p as f64 / frames, *u as f64 / 1e3 / frames)
+            format!(
+                "{s:#x}+{:#x} ({}) {:.1}x {:.1} pages {:.2} ms",
+                e - s,
+                d3_class(*s, *e),
+                *k as f64 / frames,
+                *p as f64 / frames,
+                *u as f64 / 1e3 / frames
+            )
         })
         .collect();
+    // (Under the host's target, as the D2 line: the Play preset's
+    // VICTORY_LOG shows it.)
     tracing::info!(
-        "ranges a submission's asking asks about alone, per frame: {:.1} askings of {} ranges, {:.1} pages of 64 KiB found written, \
+        target: "victory_gpu::host",
+        "lever2 D3 ranges a submission's asking asks about alone, per frame: {:.1} askings of {} ranges, {:.1} pages of 64 KiB found written, \
          {:.2} ms; the costliest: {}",
         n as f64 / frames,
         all.len(),
@@ -4557,6 +4590,17 @@ mod ask_spans_tests {
         assert_eq!(reservation_end(&all, 30), None);
         assert_eq!(reservation_end(&all, 49), Some(50));
         assert_eq!(reservation_end(&all, 50), None);
+    }
+
+    /// Our own write-watched reservations (`crate::upload::reserve`: lists'
+    /// uploads, the arenas of title memory by address) are in the table.
+    #[test]
+    fn upload_reservations_are_recorded() {
+        let len = 3 * PAGE;
+        let at = crate::upload::reserve(len).unwrap();
+        let all = RESERVED.read().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(reservation_end(&all, at / PAGE), Some((at + len) / PAGE));
+        assert_eq!(reservation_end(&all, (at + len) / PAGE - 1), Some((at + len) / PAGE));
     }
 }
 

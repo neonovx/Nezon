@@ -84,7 +84,16 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
             1,
         )
     } as usize;
-    (at != 0).then_some(at)
+    if at == 0 {
+        return None;
+    }
+    // A write-watched reservation of ours: where a submission's kernel
+    // askings must end (`VICTORY_ASK_SPANS=2`; noted whatever the switch,
+    // which only reads it). The arenas of title memory by address
+    // (`crate::memory`, 64 MiB each) lie side by side, and a joined asking
+    // across two of them was refused and asked again by halves.
+    crate::watch::title_memory_reserved(at, len);
+    Some(at)
 }
 
 impl Upload {

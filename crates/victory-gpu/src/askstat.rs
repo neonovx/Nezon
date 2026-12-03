@@ -185,6 +185,26 @@ pub(crate) fn found_pages(pages: &[(usize, u16)]) {
     FOUND.lock().unwrap_or_else(|e| e.into_inner()).extend(pages.iter().map(|p| p.0));
 }
 
+/// D3: refused kernel askings since the last line, by (first, last) page
+/// and kind of asking: how many.
+#[allow(clippy::type_complexity)]
+static REFUSED: Mutex<Option<std::collections::HashMap<(usize, usize, u8), u64>>> = Mutex::new(None);
+
+/// A kernel asking of `[first, last)` (by `watch::PAGE`) was refused.
+pub(crate) fn refused(first: usize, last: usize) {
+    let mut all = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    *all.get_or_insert_with(Default::default).entry((first, last, current() as u8)).or_default() += 1;
+}
+
+/// The `n` most frequent of `all`, most first (ties by range, so the line
+/// is stable).
+fn most_refused(all: std::collections::HashMap<(usize, usize, u8), u64>, n: usize) -> Vec<((usize, usize, u8), u64)> {
+    let mut all: Vec<_> = all.into_iter().collect();
+    all.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    all.truncate(n);
+    all
+}
+
 /// Exact ranges `(start, end)` joined where they touch or overlap, in bytes.
 pub(crate) fn joined_bytes(ranges: &mut [(usize, usize)]) -> u64 {
     ranges.sort_unstable();
@@ -264,12 +284,28 @@ pub(crate) fn line(frames: f64) {
             )
         })
         .collect();
+    // D3: the refused askings, the most frequent, with what each end is.
+    let refused_all = REFUSED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let refused_ranges = refused_all.len();
+    let refused: Vec<String> = most_refused(refused_all, 5)
+        .into_iter()
+        .map(|((first, last, kind), n)| {
+            format!(
+                "{:#x}+{:#x} {} {:.1}x ({})",
+                first * PAGE,
+                (last - first) * PAGE,
+                KIND_NAMES.get(usize::from(kind)).copied().unwrap_or("?"),
+                pf(n),
+                crate::watch::d3_ends(first, last)
+            )
+        })
+        .collect();
     // (Under the host's target: the Play preset's VICTORY_LOG shows it.)
     tracing::info!(
         target: "victory_gpu::host",
         "lever2 D2 askings per frame (VICTORY lever2 counters): {:.1} submissions asking, refreshed {:.0} MiB, spans {:.0} MiB, \
          asked {:.0} MiB; by kind: {}; by size: {}; overlapping a protection change {:.1} calls {:.1} us each, not {:.1} calls \
-         {:.1} us each; the most asked copies: {}",
+         {:.1} us each; the most asked copies: {}; refused askings of {} ranges, the most frequent: {}",
         pf(subs),
         mb(refreshed),
         mb(spans),
@@ -280,8 +316,12 @@ pub(crate) fn line(frames: f64) {
         each(ons, oc),
         pf(rc),
         each(rns, rc),
-        top.join("; ")
+        top.join("; "),
+        refused_ranges,
+        if refused.is_empty() { "none".to_string() } else { refused.join("; ") }
     );
+    // D3: which ranges the 'alone' askings are.
+    crate::watch::alone_line(frames);
 }
 
 #[cfg(test)]
@@ -293,6 +333,15 @@ mod tests {
         let mut r = [(10, 20), (15, 30), (30, 35), (50, 60)];
         assert_eq!(joined_bytes(&mut r), 35);
         assert_eq!(joined_bytes(&mut []), 0);
+    }
+
+    #[test]
+    fn most_refused_takes_the_most_frequent_first() {
+        let all: std::collections::HashMap<(usize, usize, u8), u64> =
+            [((1, 2, 0), 3), ((5, 9, 1), 7), ((3, 4, 0), 3), ((8, 9, 2), 1)].into_iter().collect();
+        let top = most_refused(all, 3);
+        assert_eq!(top, vec![((5, 9, 1), 7), ((1, 2, 0), 3), ((3, 4, 0), 3)]);
+        assert!(most_refused(Default::default(), 5).is_empty());
     }
 
     #[test]
