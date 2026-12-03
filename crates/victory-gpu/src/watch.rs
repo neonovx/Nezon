@@ -398,6 +398,81 @@ impl Ahead {
         let n = self.ranges.partition_point(|r| r.0 <= first);
         n > 0 && self.most[n - 1] >= last
     }
+
+    /// Lever #2 ADAPTIVE: [`Ahead::holds`], or every block of `[first,
+    /// last)` is held by a range or cold and known by its bits ([`COLD`],
+    /// [`PUBLISHED`]: every write of it is in the journal), and one at least
+    /// is held. Cold blocks are left out of the askings ([`hot_pieces`]), so
+    /// a range with some is held so or not at all.
+    fn holds_or_cold(&self, first: usize, last: usize) -> bool {
+        if self.holds(first, last) {
+            return true;
+        }
+        if crate::adapt::cold_now() <= 0 || self.ranges.is_empty() {
+            return false;
+        }
+        let (mut at, mut any) = (first, false);
+        while at < last {
+            at = known_cold_next(at, last, false);
+            if at >= last {
+                break;
+            }
+            // The furthest a range that starts at `at` or before reaches.
+            let n = self.ranges.partition_point(|r| r.0 <= at);
+            let reach = if n > 0 { self.most[n - 1] } else { 0 };
+            if reach <= at {
+                return false;
+            }
+            any = true;
+            at = reach.min(last);
+        }
+        any
+    }
+}
+
+/// Lever #2 ADAPTIVE: of the 64 blocks from `word * 64`, the cold ones known
+/// by their bits.
+fn known_cold_word(word: usize) -> u64 {
+    COLD.word(word) & PUBLISHED.word(word) & !BESIDE.word(word)
+}
+
+/// The first block of `[at, to)` that is (`cold`) or is not a cold block
+/// known by its bits; `to` if none.
+fn known_cold_next(at: usize, to: usize, cold: bool) -> usize {
+    let mut block = at;
+    while block < to {
+        let word = block / 64;
+        let mut bits = known_cold_word(word);
+        if !cold {
+            bits = !bits;
+        }
+        bits &= in_word(word * 64, block, to);
+        if bits != 0 {
+            return word * 64 + bits.trailing_zeros() as usize;
+        }
+        block = (word + 1) * 64;
+    }
+    to
+}
+
+/// Lever #2 ADAPTIVE: the pieces of `[first, last)` (by block) that are not
+/// cold blocks known by their bits, in order: what an asking asks of it.
+fn hot_pieces(first: usize, last: usize) -> Vec<(usize, usize)> {
+    if crate::adapt::cold_now() <= 0 {
+        return vec![(first, last)];
+    }
+    let mut out = Vec::new();
+    let mut at = first;
+    while at < last {
+        let start = known_cold_next(at, last, false);
+        if start >= last {
+            break;
+        }
+        let end = known_cold_next(start, last, true);
+        out.push((start, end));
+        at = end;
+    }
+    out
 }
 
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
@@ -919,7 +994,8 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         // Not view memory known by its bits: the kernel would refuse the
         // asking (and, asked together with others, theirs).
         .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        // (Lever #2 ADAPTIVE: without its cold blocks.)
+        .flat_map(|&(start, end)| hot_pieces(start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.len() < 2 {
         return;
@@ -945,6 +1021,8 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         while k < pieces.len()
             && pieces[k].0 <= last + ahead_gap
             && last.max(pieces[k].1) - first <= ahead_max
+            // Lever #2 ADAPTIVE: not across cold blocks, left out.
+            && (pieces[k].0 <= last || crate::adapt::cold_now() <= 0 || known_cold_next(last, pieces[k].0, true) >= pieces[k].0)
             && match (&reserved, limit) {
                 (None, _) => true,
                 // Inside the reservation `first` is in.
@@ -1682,8 +1760,14 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !held_ahead.holds(first, last) && !alone_ranges.iter().any(|&(a, b)| a <= first && last <= b) {
-            alone_ranges.push((first, last));
+        if held_ahead.holds_or_cold(first, last) {
+            continue;
+        }
+        // (Lever #2 ADAPTIVE: without its cold blocks; else the range.)
+        for (first, last) in hot_pieces(first, last) {
+            if !held_ahead.holds(first, last) && !alone_ranges.iter().any(|&(a, b)| a <= first && last <= b) {
+                alone_ranges.push((first, last));
+            }
         }
     }
     let mut ahead = held_ahead.take();
@@ -1864,7 +1948,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)))
+    j.ahead.holds_or_cold(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -1877,7 +1961,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
     // notes are all in: a part at a time will do.)
-    let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)));
+    let ahead = |j: &Journal| j.ahead.holds_or_cold(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)));
     // A fresh number and the notes of the range, its parts held meanwhile
     // (renderer port #7, switch or not: who notes shared takes its number
     // holding the parts it notes in).
@@ -2004,7 +2088,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// first half of [`nothing_new`], without the walk over the pages' notes:
 /// `crate::refmemo`'s second way.)
 pub(crate) fn covered(start: usize, end: usize) -> bool {
-    published(start, end) || journal().ahead.holds(start / PAGE, end.div_ceil(PAGE))
+    published(start, end) || journal().ahead.holds_or_cold(start / PAGE, end.div_ceil(PAGE))
 }
 
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
@@ -2016,7 +2100,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.holds(first, last) {
+    if !known && !j.ahead.holds_or_cold(first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -4995,6 +5079,7 @@ mod adaptive_tests {
         unsafe { (at as *mut u8).write(1) };
         let found = make_cold(first, last).expect("made cold");
         assert_eq!(found.iter().map(|p| p.0).collect::<Vec<_>>(), vec![first]);
+        crate::adapt::went_cold(4, found.len());
         note_now(&found);
         publish(&(first..last).collect::<Vec<_>>());
         assert!(COLD.all(first, last) && PROTECTED.all(first, last));
@@ -5021,6 +5106,35 @@ mod adaptive_tests {
         assert!(!COLD.any(first, last) && !PROTECTED.any(first, last));
         // SAFETY: as above, open again.
         unsafe { ((at + 3 * BLOCK) as *mut u8).write(2) };
+    }
+
+    /// Cold blocks are left out of the askings, and a range held around them
+    /// is held whole; one of them opened, it is not.
+    #[test]
+    fn askings_leave_cold_blocks_out_and_hold_around_them() {
+        let at = crate::upload::reserve(6 * BLOCK).unwrap();
+        let first = at / BLOCK;
+        let found = make_cold(first + 1, first + 5).expect("made cold");
+        crate::adapt::went_cold(4, found.len());
+        note_now(&found);
+        publish(&(first + 1..first + 5).collect::<Vec<_>>());
+        assert_eq!(hot_pieces(first, first + 6), vec![(first, first + 1), (first + 5, first + 6)]);
+        assert_eq!(hot_pieces(first + 1, first + 5), vec![]);
+        let mut ahead = Ahead::new();
+        ahead.set(vec![(first, first + 1), (first + 5, first + 6)]);
+        assert!(ahead.holds_or_cold(first, first + 6) && ahead.holds_or_cold(first + 2, first + 6));
+        // All cold: left to the bits (`published`), not held.
+        assert!(!ahead.holds_or_cold(first + 2, first + 4));
+        let mut part = Ahead::new();
+        part.set(vec![(first, first + 1)]);
+        assert!(!part.holds_or_cold(first, first + 6));
+        // Opened by a write: held no more.
+        // SAFETY: our own memory; the handler opens the block.
+        unsafe { ((at + 3 * BLOCK) as *mut u8).write(1) };
+        assert!(!ahead.holds_or_cold(first, first + 6));
+        assert_eq!(hot_pieces(first, first + 6), vec![(first, first + 1), (first + 3, first + 4), (first + 5, first + 6)]);
+        title_memory_freed(at, 6 * BLOCK);
+        assert!(!COLD.any(first, first + 6));
     }
 
     /// Memory that is not committed private read-write is never made cold.
