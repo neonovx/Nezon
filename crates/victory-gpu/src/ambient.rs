@@ -1256,7 +1256,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 if glass_cap > 0.0 {
                     run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 }
+                // Twice: a dark tile among other dark ones has two bright
+                // sides only once those are filled (Neon's 2378 capture:
+                // 2,153 tiles the first time, 1,135 more the second).
                 if let Some(pso) = tiles {
+                    run(pso, views.size[0].div_ceil(16), views.size[1].div_ceil(16), 1);
                     run(pso, views.size[0].div_ceil(16), views.size[1].div_ceil(16), 1);
                 }
             }
