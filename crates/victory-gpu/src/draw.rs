@@ -926,6 +926,37 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Since the start, for the texture pass's line (`crate::host`, the meter):
+/// uploads staged here on the thread that records, of slots that show the
+/// texture by an earlier view (a host copy made again with more levels):
+/// count, microseconds, bytes; the same of the others; first uploads sent
+/// to the copy queue ([`crate::texture::ahead`]) and of them ones of such
+/// slots ([`grown_ahead`]); host copies asked for and their microseconds
+/// (where one is made); settles for free dynamic slots and their
+/// microseconds.
+pub(crate) static PASS_SPLIT: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+/// Whether a host copy made again with more levels (`crate::resource::want_level`)
+/// whose slot goes on showing the old one meanwhile is uploaded on the copy
+/// queue of first uploads ([`crate::texture::ahead`]), and the slot made from
+/// the new view once that has run (`VICTORY_GROWN_AHEAD=1`; off). Off, it is
+/// read, detiled and recorded here, on the thread that records the frame:
+/// while the title streams, such copies are several hundred a second.
+pub(crate) fn grown_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::texture::ahead::on() && std::env::var_os("VICTORY_GROWN_AHEAD").is_some_and(|v| v != "0")
+    })
+}
+
+/// [`crate::host::settle_for_fence`] for want of free dynamic slots, timed.
+fn settle_for_slots() {
+    let began = std::time::Instant::now();
+    crate::host::settle_for_fence();
+    PASS_SPLIT[8].fetch_add(1, Ordering::Relaxed);
+    PASS_SPLIT[9].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
@@ -2093,7 +2124,7 @@ impl State {
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
+                    settle_for_slots();
                     host.dynamic(1)
                 }) else {
                     return false;
@@ -2167,7 +2198,7 @@ impl State {
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
+                    settle_for_slots();
                     host.dynamic(1)
                 }) else {
                     return false;
@@ -3085,7 +3116,10 @@ impl State {
             // A view over a texture the host copied into takes its levels
             // from it first (`crate::texture::seed_later`, VICTORY_PLACED_COPIED).
             crate::texture::seed_pending(list, resource);
+            let asked_copy = std::time::Instant::now();
             let texture = crate::resource::host_resource(resource);
+            PASS_SPLIT[6].fetch_add(1, Ordering::Relaxed);
+            PASS_SPLIT[7].fetch_add(asked_copy.elapsed().as_micros() as u64, Ordering::Relaxed);
             if crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -3143,7 +3177,10 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            // (`VICTORY_GROWN_AHEAD=1`: also a host copy made again with more
+            // levels, whose slot shows the old one until this has run.)
+            let grown = shows_other && grown_ahead();
+            let ahead = if (late || grown) && !tabled && texture.is_some_and(crate::pool::fresh) {
                 crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
             } else {
                 None
@@ -3155,6 +3192,8 @@ impl State {
                     host.texture_slot_show_ahead(job, index, handle);
                 }
                 if let Taken::New(job) = ahead {
+                    PASS_SPLIT[4].fetch_add(1, Ordering::Relaxed);
+                    PASS_SPLIT[5].fetch_add(u64::from(grown), Ordering::Relaxed);
                     crate::texture::ahead::send(job);
                 }
             }
@@ -3170,7 +3209,14 @@ impl State {
                 // (What was found mapped of it a moment ago is not asked
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
+                let staged_from = std::time::Instant::now();
                 readable(list, sampled.kind, view);
+                let us = staged_from.elapsed().as_micros() as u64;
+                let staged_bytes = crate::texture::staged(resource, false).map_or(0, |(bytes, _)| bytes);
+                let split = if shows_other { 0 } else { 2 };
+                PASS_SPLIT[split].fetch_add(1, Ordering::Relaxed);
+                PASS_SPLIT[split + 1].fetch_add(us, Ordering::Relaxed);
+                PASS_SPLIT[10 + split / 2].fetch_add(staged_bytes, Ordering::Relaxed);
                 crate::texture::PICKING.set(None);
             }
             // A failed or deferred staging allocation leaves this slot due.
@@ -3188,7 +3234,12 @@ impl State {
                 }
                 sync.publish.push((index, handle, key));
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
+            // (One whose upload went to the copy queue is made from its new
+            // view when that has run: `texture_slot_show_ahead` above.)
+            if shows_other
+                && ahead.is_none()
+                && let Some(handle) = heap.handle(index)
+            {
                 host.texture_slot_flip(list, index, handle);
             }
             if late && let Some(handle) = heap.handle(index) {
@@ -4199,7 +4250,7 @@ impl State {
                 continue;
             }
             let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
+                settle_for_slots();
                 host.dynamic(n)
             }) else {
                 // No room: the draw must not run with the title's own

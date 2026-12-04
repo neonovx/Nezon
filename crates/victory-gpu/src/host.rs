@@ -9852,6 +9852,28 @@ impl Meter {
                 );
             }
             {
+                let s = crate::draw::PASS_SPLIT.each_ref().map(|c| c.load(Ordering::Relaxed));
+                tracing::info!(
+                    "texture pass on the recording thread, since the start: {} uploads of slots showing an earlier view staged here \
+                     ({:.1} ms, {} MB), {} other uploads staged here ({:.1} ms, {} MB); {} first uploads sent to the copy queue, {} of \
+                     them of slots showing an earlier view (VICTORY_GROWN_AHEAD=1: sent, {}); {} host copies asked for ({:.1} ms); \
+                     {} settles for free dynamic slots ({:.1} ms)",
+                    s[0],
+                    s[1] as f64 / 1e3,
+                    s[10] >> 20,
+                    s[2],
+                    s[3] as f64 / 1e3,
+                    s[11] >> 20,
+                    s[4],
+                    s[5],
+                    if crate::draw::grown_ahead() { "on" } else { "off" },
+                    s[6],
+                    s[7] as f64 / 1e3,
+                    s[8],
+                    s[9] as f64 / 1e3
+                );
+            }
+            {
                 let mode = crate::watch::page_writes();
                 let [writes, bytes, guarded, plain] = [0, 1, 2, 3].map(|i| crate::watch::WRITTEN[i].load(Ordering::Relaxed));
                 let [kept, dropped, slots, uploaded] =
