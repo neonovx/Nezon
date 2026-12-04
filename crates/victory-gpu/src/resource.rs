@@ -1554,6 +1554,88 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
+/// Whether a texture described by `desc` gets its host copy when a view of
+/// it is written into a view heap, instead of on its first use: one the
+/// host writes through unordered access alone (no target or depth flag)
+/// whose texels take `most` bytes or fewer.
+///
+/// A host copy is made when a list names its texture. A target or a depth
+/// texture is always named, by the list that binds it. A texture written
+/// through unordered access may never be: the title's programs can take
+/// both the view they write and the view they read from the view heap by an
+/// index they read from a buffer, and then no list names it. The terrain's
+/// virtual texture does (VIctory-NVIDIA, 2026-12-01 tree, `made_with_view`,
+/// GPL-3.0-or-later): its page table is written by
+/// `terrain_indirection_texture:CS_UpdateIndirection` and read by the
+/// tessellated terrain's `PS_TexturedDeferred` that way. Its slot waited
+/// for a whole run and read as nothing, so every lookup gave page 0: one
+/// tile of the atlas repeated over the ground next to water (the beach's
+/// repeating shells once `VICTORY_MESH_ONE_DIM` draws it).
+#[cfg(windows)]
+fn made_with_view(desc: &ResourceDesc, most: u64) -> bool {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    const UNORDERED: u32 = 0x4;
+    if desc.dimension == BUFFER || desc.flags & TARGET_DEPTH_UNORDERED != UNORDERED {
+        return false;
+    }
+    let Some((bytes, block)) = element(desc.format) else {
+        return false;
+    };
+    let (block_width, block_height) = (block, block);
+    let mips = mip_count(desc);
+    if mips > u64::BITS {
+        return false;
+    }
+    let (width, height) = (desc.width, u64::from(desc.height));
+    let layers = u64::from(desc.depth_or_array_size.max(1));
+    let samples = u64::from(desc.sample_count.max(1));
+    let mut remaining = most;
+    for mip in 0..mips {
+        let depth = if desc.dimension == TEXTURE_3D { (layers >> mip).max(1) } else { layers };
+        let size = (width >> mip)
+            .max(1)
+            .div_ceil(block_width)
+            .saturating_mul((height >> mip).max(1).div_ceil(block_height))
+            .saturating_mul(bytes)
+            .saturating_mul(depth)
+            .saturating_mul(samples);
+        let Some(after) = remaining.checked_sub(size) else {
+            return false;
+        };
+        remaining = after;
+    }
+    true
+}
+
+/// The most bytes a texture written through unordered access alone takes to
+/// get its host copy when a view of it is written into a view heap
+/// ([`made_with_view`]): `VICTORY_UNORDERED_NOW_KB` (off by default: 0, every
+/// such texture waits for a list to name it, as before; the NVIDIA fork has
+/// 1024).
+#[cfg(windows)]
+fn unordered_now_bytes() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = std::env::var("VICTORY_UNORDERED_NOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .and_then(|kb| kb.checked_mul(1024))
+            .unwrap_or(0);
+        if most > 0 {
+            tracing::info!(kb = most / 1024, "small unordered-access textures made when their views are written (VICTORY_UNORDERED_NOW_KB)");
+        }
+        most
+    })
+}
+
+/// Whether texture `this` gets its host copy when a view of it is written
+/// into a view heap ([`made_with_view`], `VICTORY_UNORDERED_NOW_KB`).
+#[cfg(windows)]
+pub(crate) fn made_with_its_view(this: This) -> bool {
+    let most = unordered_now_bytes();
+    !this.is_null() && most > 0 && made_with_view(&resource(this).desc, most)
+}
+
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
