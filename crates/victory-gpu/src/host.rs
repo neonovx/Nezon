@@ -2700,6 +2700,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Frame generation's input snapshots this list writes
+    /// (`VICTORY_FRAMEGEN_SNAPSHOT=1`): not reused until the list is reset.
+    fg_snapshots: Vec<std::sync::Arc<crate::streamline::FgSnapshot>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -7103,7 +7106,12 @@ impl HostList {
 
     /// The list recorded upscaling `id` (`crate::streamline`).
     pub(crate) fn mark_upscale(&self, id: u64) {
-        self.upscale.store(id, Ordering::Relaxed);
+        crate::streamline::discard_pending(self.upscale.swap(id, Ordering::Relaxed));
+    }
+
+    /// Holds a frame generation input snapshot the list writes until reset.
+    pub(crate) fn keep_fg_snapshot(&self, snapshot: std::sync::Arc<crate::streamline::FgSnapshot>) {
+        self.deferred().fg_snapshots.push(snapshot);
     }
 
     /// The upscaling the list recorded, taken (0 for none).
@@ -7135,7 +7143,7 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
-        self.upscale.store(0, Ordering::Relaxed);
+        crate::streamline::discard_pending(self.take_upscale());
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.worked.store(true, Ordering::Relaxed);

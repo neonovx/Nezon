@@ -1112,14 +1112,22 @@ pub fn upscale(up: &Upscale) -> Taken {
         return Taken::No(why);
     }
     let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
+    // `VICTORY_FRAMEGEN_SNAPSHOT=1`: depth and motion are copied right after
+    // DLSS read them, so frame generation at the present reads this frame's
+    // and not what later passes (or an aliased texture) wrote there since.
+    let snapshot = framegen && dlss && !fsr::noting() && fg_snapshots_enabled();
     let up = *up;
     let asked = crate::list::external(
         up.list,
         Box::new(move |host| {
-            if framegen {
-                note(host, &up, id);
+            if framegen && !snapshot {
+                note(host, &up, id, false);
             }
-            dlss && evaluate(host, &up, id)
+            let evaluated = dlss && evaluate(host, &up, id);
+            if snapshot && evaluated {
+                note(host, &up, id, true);
+            }
+            evaluated
         }),
     );
     if !asked {
@@ -1161,17 +1169,148 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
 
 /// Frame generation: what the present after this list's submission tags,
 /// noted on the host list ([`submitted`] then makes it the latest).
-fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
+fn note(host: &crate::host::HostList, up: &Upscale, id: u64, snapshot: bool) {
     let (Some(depth), Some(motion)) =
         (crate::resource::host_copy(up.resources[DEPTH].0), crate::resource::host_copy(up.resources[MOTION].0))
     else {
         return;
     };
+    // (A snapshot that cannot be taken falls back to the live textures.)
+    let copy = if snapshot { snapshot_fg_inputs(host, up, [&depth.texture, &motion.texture]) } else { None };
+    let (depth, motion) = match copy {
+        Some(copy) => (Source::Snapshot(copy.clone(), 0), Source::Snapshot(copy, 1)),
+        None => (Source::Host(depth), Source::Host(motion)),
+    };
     let mut pending = pending();
     pending.retain(|n| id.saturating_sub(n.id) < 16);
-    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera, frame_ms: up.frame_ms });
+    pending.push(Noted { id, depth, motion, camera: up.camera, frame_ms: up.frame_ms });
     drop(pending);
     host.mark_upscale(id);
+}
+
+/// `VICTORY_FRAMEGEN_SNAPSHOT=1` (off by default; from VIctory-NVIDIA PR
+/// #1978): frame generation reads copies of depth and motion taken right
+/// after DLSS read them.
+fn fg_snapshots_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_SNAPSHOT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Depth and motion as DLSS saw them, before another title pass can reuse
+/// the textures.
+pub(crate) struct FgSnapshot {
+    descriptions: [D3D12_RESOURCE_DESC; 2],
+    textures: [ID3D12Resource; 2],
+    /// The snapshot fence value after the last present that read it.
+    retire_after: AtomicU64,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for FgSnapshot {}
+unsafe impl Sync for FgSnapshot {}
+
+static FG_SNAPSHOT_FENCE: OnceLock<ID3D12Fence> = OnceLock::new();
+static FG_SNAPSHOT_NEXT_PRESENT: AtomicU64 = AtomicU64::new(0);
+static FG_SNAPSHOT_SIGNALLED: AtomicU64 = AtomicU64::new(0);
+
+/// After a present (the presenter calls these one at a time): a fence value
+/// on the host queue past frame generation's reads of `snapshot`.
+fn snapshot_presented(snapshot: Option<&FgSnapshot>) {
+    if let Some(snapshot) = snapshot {
+        let value = FG_SNAPSHOT_NEXT_PRESENT.fetch_add(1, Relaxed) + 1;
+        snapshot.retire_after.store(value, Release);
+    }
+    let value = FG_SNAPSHOT_NEXT_PRESENT.load(Relaxed);
+    if value == FG_SNAPSHOT_SIGNALLED.load(Relaxed) {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let fence = FG_SNAPSHOT_FENCE.get().or_else(|| {
+        // SAFETY: the host device is live.
+        let fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let _ = FG_SNAPSHOT_FENCE.set(fence);
+        FG_SNAPSHOT_FENCE.get()
+    });
+    // Frame generation holds this queue until it has read the tagged inputs.
+    // SAFETY: the queue and fence are live; this is after the Present.
+    if fence.is_some_and(|fence| unsafe { host.queue().Signal(fence, value) }.is_ok()) {
+        FG_SNAPSHOT_SIGNALLED.store(value, Relaxed);
+    } else {
+        once!(warn, "DLSS Frame Generation: could not signal the input snapshot fence");
+    }
+}
+
+/// Copies of the upscaling's depth and motion (`sources`, their host
+/// textures), recorded into `list` after DLSS's evaluation; held by the list
+/// until it is reset.
+fn snapshot_fg_inputs(list: &crate::host::HostList, up: &Upscale, sources: [&ID3D12Resource; 2]) -> Option<Arc<FgSnapshot>> {
+    const COPY_SOURCE: u32 = 0x800;
+    let device = &crate::host::host()?.device;
+    let snapshot = fg_snapshot(device, sources)?;
+    for (index, input) in [DEPTH, MOTION].into_iter().enumerate() {
+        let (resource, state) = up.resources[input];
+        crate::list::ensure_state(list, resource, COPY_SOURCE);
+        // SAFETY: the source is in COPY_SOURCE, the snapshot in COPY_DEST.
+        unsafe { list.list.CopyResource(&snapshot.textures[index], sources[index]) };
+        crate::list::ensure_state(list, resource, plan::input_state(state));
+    }
+    list.keep_fg_snapshot(snapshot.clone());
+    Some(snapshot)
+}
+
+/// A free pair of snapshot textures shaped like `sources`, from a pool of
+/// at most eight pairs.
+fn fg_snapshot(device: &ID3D12Device, sources: [&ID3D12Resource; 2]) -> Option<Arc<FgSnapshot>> {
+    static POOL: Mutex<Vec<Arc<FgSnapshot>>> = Mutex::new(Vec::new());
+    const MAX_SNAPSHOTS: usize = 8;
+    // SAFETY: both resources are live.
+    let descriptions = sources.map(|source| unsafe { source.GetDesc() });
+    if descriptions.iter().any(|d| {
+        d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 || d.MipLevels != 1 || d.SampleDesc.Count != 1
+    }) {
+        once!(warn, ?descriptions, "DLSS Frame Generation: cannot snapshot these depth and motion textures");
+        return None;
+    }
+    let mut pool = lock(&POOL);
+    if let Some(free) = pool.iter().find(|s| Arc::strong_count(s) == 1 && s.descriptions == descriptions) {
+        return Some(free.clone());
+    }
+    // A reused texture's writes queue behind frame generation's reads; one let
+    // go (another size) must wait for the card to finish them.
+    let finished = FG_SNAPSHOT_FENCE.get().map_or(0, |fence| {
+        // SAFETY: the fence is live.
+        unsafe { fence.GetCompletedValue() }
+    });
+    pool.retain(|s| Arc::strong_count(s) > 1 || s.descriptions == descriptions || s.retire_after.load(Acquire) > finished);
+    if pool.len() >= MAX_SNAPSHOTS {
+        once!(warn, "DLSS Frame Generation: all input snapshots are in flight");
+        return None;
+    }
+    let make = |d: D3D12_RESOURCE_DESC| {
+        texture(device, [d.Width as u32, d.Height], d.Format, d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, COPY_DEST)
+    };
+    let (depth, motion) = match (make(descriptions[0]), make(descriptions[1])) {
+        (Ok(depth), Ok(motion)) => (depth, motion),
+        (Err(error), _) | (_, Err(error)) => {
+            once!(warn, %error, "DLSS Frame Generation: could not allocate an input snapshot");
+            return None;
+        }
+    };
+    let snapshot = Arc::new(FgSnapshot { descriptions, textures: [depth, motion], retire_after: AtomicU64::new(0) });
+    pool.push(snapshot.clone());
+    once!(info, "DLSS Frame Generation: reading snapshots of depth and motion from the upscaling (VICTORY_FRAMEGEN_SNAPSHOT=1)");
+    Some(snapshot)
+}
+
+/// A list let go of upscaling `id` before submitting it.
+pub(crate) fn discard_pending(id: u64) {
+    if id == 0 {
+        return;
+    }
+    let mut pending = pending();
+    if let Some(at) = pending.iter().position(|n| n.id == id) {
+        drop(pending.swap_remove(at));
+    }
 }
 
 /// The inputs of an upscaling for frame generation.
@@ -1196,6 +1335,7 @@ impl Source {
     fn current(&self) -> (ID3D12Resource, u32) {
         match self {
             Source::Host(t) => (t.texture.clone(), t.state.load(Relaxed)),
+            Source::Snapshot(s, index) => (s.textures[*index].clone(), COPY_DEST),
             Source::Fixed(t, state) => (t.clone(), *state),
         }
     }
@@ -1216,6 +1356,8 @@ pub(crate) fn fresh_inputs() -> Option<Inputs> {
 #[derive(Clone)]
 enum Source {
     Host(Arc<crate::resource::HostTexture>),
+    /// `VICTORY_FRAMEGEN_SNAPSHOT=1`: a copy taken after DLSS (0 depth, 1 motion).
+    Snapshot(Arc<FgSnapshot>, usize),
     Fixed(ID3D12Resource, u32),
 }
 
@@ -1223,6 +1365,7 @@ impl Source {
     fn tagged(&self) -> abi::Resource {
         match self {
             Source::Host(t) => abi::Resource::texture(t.texture.as_raw(), t.state.load(Relaxed)),
+            Source::Snapshot(s, index) => abi::Resource::texture(s.textures[*index].as_raw(), COPY_DEST),
             Source::Fixed(t, state) => abi::Resource::texture(t.as_raw(), *state),
         }
     }
@@ -1675,6 +1818,7 @@ pub(crate) struct Planes<'a> {
 pub(crate) struct Presenting {
     token: *mut abi::FrameToken,
     frame: u32,
+    snapshot: Option<Arc<FgSnapshot>>,
 }
 
 /// Before our swap chain's Present of title frame `frame`: with frame
@@ -1722,8 +1866,12 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    let mut snapshot = None;
     let on = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
+        if let Source::Snapshot(copy, _) = &depth {
+            snapshot = Some(copy.clone());
+        }
         let plan = PLAN.get()?;
         // (Frame generation reads the camera's planes and matrices: the
         // nearer plane is the near one, whichever way the title names them.)
@@ -1873,7 +2021,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     drop(calls);
     mark(abi::PRESENT_START);
     spent(T_BEFORE, began);
-    Some(Presenting { token, frame })
+    Some(Presenting { token, frame, snapshot })
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
@@ -1974,7 +2122,8 @@ pub(crate) fn shown_per_frame() -> u32 {
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
-    let Some(Presenting { token, frame }) = presenting else { return };
+    let Some(Presenting { token, frame, snapshot }) = presenting else { return };
+    snapshot_presented(snapshot.as_deref());
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
     let began = std::time::Instant::now();
@@ -2347,5 +2496,51 @@ mod failing_tests {
         assert!(!dlss_failing(89, 89));
         assert!(!dlss_failing(120, 1000));
         assert!(!dlss_failing(500, 600));
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32G8X24_TYPELESS};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+
+    /// A snapshot frame generation still holds is not handed out again; one
+    /// let go is reused; another size cannot free one a present may still read.
+    #[test]
+    fn snapshots_are_reused_only_when_free() {
+        let mut device = None;
+        // SAFETY: WARP and the out pointer are for this test.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().unwrap();
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+        }
+        let device: ID3D12Device = device.unwrap();
+        let depth =
+            texture(&device, [64, 64], DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, SHADER_READ).unwrap();
+        let motion = texture(&device, [64, 64], DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, SHADER_READ).unwrap();
+        let first = fg_snapshot(&device, [&depth, &motion]).unwrap();
+        let held = Source::Snapshot(first.clone(), 0);
+        let original = first.textures[0].as_raw();
+        assert_ne!(original, depth.as_raw());
+        drop(first);
+        // Still held by a noted upscaling: another pair.
+        let next = fg_snapshot(&device, [&depth, &motion]).unwrap();
+        assert_ne!(next.textures[0].as_raw(), original);
+        drop(next);
+        drop(held);
+        let reused = fg_snapshot(&device, [&depth, &motion]).unwrap();
+        assert_eq!(reused.textures[0].as_raw(), original);
+        // Another size: a pair a present may still read stays.
+        reused.retire_after.store(u64::MAX, Release);
+        let earlier = Arc::downgrade(&reused);
+        drop(reused);
+        let larger =
+            texture(&device, [128, 64], DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, SHADER_READ).unwrap();
+        let different = fg_snapshot(&device, [&larger, &motion]).unwrap();
+        assert_eq!(different.descriptions[0].Width, 128);
+        assert!(earlier.upgrade().is_some());
     }
 }
