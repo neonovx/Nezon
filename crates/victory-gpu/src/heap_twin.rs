@@ -72,9 +72,11 @@ fn verifying() -> bool {
 }
 
 /// `VICTORY_HEAP_TWIN_AHEAD`: how the helper syncs ahead of our submissions.
-/// Unset or `0`: at every title submission; `off`: never (each submission
-/// whose stamp no sync covers asks itself, and one asking covers all the
-/// title submitted before it); a number of ms: at most once per that gap.
+/// Unset or `off`: never (each submission whose stamp no sync covers asks
+/// itself, and one asking covers all the title submitted before it: ~1 a
+/// frame, A/B 2026-12-04 -1.9 ms against the helper's ~8); `every` or `0`:
+/// at every title submission; a number of ms: at most once per that gap.
+/// `verify` keeps the helper at every submission (it looks there).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ahead {
     Every,
@@ -84,15 +86,18 @@ enum Ahead {
 
 fn parse_ahead(text: Option<&str>) -> Ahead {
     match text.map(str::trim) {
-        None | Some("") | Some("0") => Ahead::Every,
-        Some("off") => Ahead::Off,
-        Some(ms) => ms.parse::<u64>().map_or(Ahead::Every, Ahead::Gap),
+        None | Some("") | Some("off") => Ahead::Off,
+        Some("every") | Some("0") => Ahead::Every,
+        Some(ms) => ms.parse::<u64>().map_or(Ahead::Off, Ahead::Gap),
     }
 }
 
 fn ahead_mode() -> Ahead {
     static AHEAD: OnceLock<Ahead> = OnceLock::new();
-    *AHEAD.get_or_init(|| parse_ahead(std::env::var("VICTORY_HEAP_TWIN_AHEAD").ok().as_deref()))
+    *AHEAD.get_or_init(|| match parse_ahead(std::env::var("VICTORY_HEAP_TWIN_AHEAD").ok().as_deref()) {
+        Ahead::Off if verifying() => Ahead::Every,
+        a => a,
+    })
 }
 
 /// The title's graphics heap: the bytes and allocation type it is asked for
@@ -956,11 +961,12 @@ mod tests {
 
     #[test]
     fn ahead_modes_parse() {
-        assert_eq!(parse_ahead(None), Ahead::Every);
-        assert_eq!(parse_ahead(Some("0")), Ahead::Every);
+        assert_eq!(parse_ahead(None), Ahead::Off);
         assert_eq!(parse_ahead(Some(" off ")), Ahead::Off);
+        assert_eq!(parse_ahead(Some("0")), Ahead::Every);
+        assert_eq!(parse_ahead(Some("every")), Ahead::Every);
         assert_eq!(parse_ahead(Some("12")), Ahead::Gap(12));
-        assert_eq!(parse_ahead(Some("junk")), Ahead::Every);
+        assert_eq!(parse_ahead(Some("junk")), Ahead::Off);
     }
 
     #[test]
