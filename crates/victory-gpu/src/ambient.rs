@@ -81,6 +81,60 @@ pub(crate) enum Role {
     /// [`Role::Reflect`] is (`VICTORY_AMBIENT_REFLECT_GLASS=1`; after
     /// coastingVI's `Role::ReflectedAlpha`).
     ReflectGlass,
+    /// The temporal resolve of the glass layer's reflections
+    /// (`CS_TemporalResolve1_Alpha`, shader 34992f2b65a789a5; Darner's find):
+    /// it writes what see-through surfaces show as their reflection, after
+    /// [`Role::ReflectGlass`]'s hold has run, and builds it up from the
+    /// unheld sky over seconds (the glass door's fade to white after each
+    /// camera settle). Only with `VICTORY_GLASS_FIX` ([`glass_fix`]).
+    GlassResolve,
+}
+
+/// `VICTORY_GLASS_FIX` (off by default; only while the title's rays find
+/// nothing): what is done to [`Role::GlassResolve`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum GlassFix {
+    Off,
+    /// `skip`: the resolve does not run (as Darner has it with RT off); the
+    /// glass keeps no reflection of its own.
+    Skip,
+    /// `hold[:<multiple>]`: what it wrote is held to that multiple of the
+    /// ambient light around (0.5 if not given), as `hold_reflections` holds
+    /// the opaque surfaces' reflections.
+    Hold(f32),
+}
+
+fn parse_glass_fix(set: &str) -> GlassFix {
+    let set = set.trim().to_ascii_lowercase();
+    if set == "skip" {
+        return GlassFix::Skip;
+    }
+    match set.strip_prefix("hold") {
+        Some("") => GlassFix::Hold(0.5),
+        Some(rest) => rest
+            .strip_prefix(':')
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(GlassFix::Off, GlassFix::Hold),
+        None => GlassFix::Off,
+    }
+}
+
+pub(crate) fn glass_fix() -> GlassFix {
+    static SET: OnceLock<GlassFix> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = parse_glass_fix(&std::env::var("VICTORY_GLASS_FIX").unwrap_or_default());
+        if set != GlassFix::Off {
+            tracing::info!(?set, "glass reflections' temporal resolve (VICTORY_GLASS_FIX)");
+        }
+        set
+    })
+}
+
+/// Whether a dispatch of the program of `role` is left out
+/// (`VICTORY_GLASS_FIX=skip`, while the title's rays find nothing).
+pub(crate) fn skip_dispatch(role: Option<Role>) -> bool {
+    role == Some(Role::GlassResolve) && glass_fix() == GlassFix::Skip && !crate::pipeline::builder_runs()
 }
 
 /// The program's part in this, by its name in the container.
@@ -96,11 +150,38 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Reflect)
     } else if has(b"CS_DeferredFallbacksAlpha_SkyProbe") && reflect_glass() {
         Some(Role::ReflectGlass)
+    } else if has(b"CS_TemporalResolve1_Alpha") && glass_fix() != GlassFix::Off {
+        Some(Role::GlassResolve)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
         None
     }
+}
+
+/// The program names (`CS_…`) in a container, for the diagnostics line.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn container_names(container: &[u8]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i + 3 < container.len() {
+        if &container[i..i + 3] == b"CS_" {
+            let end = container[i..]
+                .iter()
+                .position(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                .map_or(container.len(), |p| i + p);
+            if end - i > 5 {
+                let s = String::from_utf8_lossy(&container[i..end]).into_owned();
+                if !out.contains(&s) && out.len() < 6 {
+                    out.push(s);
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out.join(" ")
 }
 
 /// `CS_RayMiss_` and the eight hex digits of a variant's hash.
@@ -995,7 +1076,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         return false;
     }
     // With rays for reflections (`VICTORY_RT_PARTIAL`), what they found stays.
-    if matches!(role, Role::Miss | Role::Reflect | Role::ReflectGlass) && crate::pipeline::builder_runs() {
+    if matches!(role, Role::Miss | Role::Reflect | Role::ReflectGlass | Role::GlassResolve) && crate::pipeline::builder_runs() {
+        return false;
+    }
+    let glass_cap = match glass_fix() {
+        GlassFix::Hold(cap) => cap,
+        _ => 0.0,
+    };
+    if role == Role::GlassResolve && glass_cap == 0.0 {
         return false;
     }
     // The share of the estimate, and the constant (for reflections: the
@@ -1025,6 +1113,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     // (glass: the same cap, 0.5 when `VICTORY_AMBIENT_REFLECT` leaves it at 0)
     let reflect_cap = if role == Role::ReflectGlass && reflect_cap == 0.0 { 0.5 } else { reflect_cap };
+    // (the glass layer's resolve: its own cap)
+    let reflect_cap = if role == Role::GlassResolve { glass_cap } else { reflect_cap };
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -1078,7 +1168,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 KEPT.store(true, Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
-            Role::Reflect => run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
+            Role::Reflect | Role::GlassResolve => {
+                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1)
+            }
             Role::ReflectGlass => match &pass.reflect_glass {
                 Some(pso) => run(pso, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
                 None => {}
@@ -1114,6 +1206,19 @@ mod tests {
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
         assert_eq!(parse("constant:nan"), Set::Off);
+    }
+
+    #[test]
+    fn glass_fix_settings() {
+        assert_eq!(parse_glass_fix(""), GlassFix::Off);
+        assert_eq!(parse_glass_fix("0"), GlassFix::Off);
+        assert_eq!(parse_glass_fix("skip"), GlassFix::Skip);
+        assert_eq!(parse_glass_fix(" Skip "), GlassFix::Skip);
+        assert_eq!(parse_glass_fix("hold"), GlassFix::Hold(0.5));
+        assert_eq!(parse_glass_fix("hold:0.2"), GlassFix::Hold(0.2));
+        assert_eq!(parse_glass_fix("hold:x"), GlassFix::Off);
+        assert_eq!(parse_glass_fix("holder"), GlassFix::Off);
+        assert_eq!(role(b"..CS_TemporalResolve1_Alpha_68979fba_Wrapped.."), None);
     }
 
     #[test]

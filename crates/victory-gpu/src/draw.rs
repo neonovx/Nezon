@@ -3359,6 +3359,10 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        // The glass layer's temporal resolve with `VICTORY_GLASS_FIX=skip`.
+        if crate::ambient::skip_dispatch(p.stages.first().and_then(|s| s.shader.ambient)) {
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -3485,6 +3489,8 @@ impl State {
             Role::Reflect => REFLECTIONS,
             Role::ReflectGlass => REFLECTIONS_GLASS,
             Role::Miss => MISS_LIGHT,
+            // (found by its format below: its one image it writes)
+            Role::GlassResolve => REFLECTIONS,
         };
         // Reject stencil-plane SRVs so Resolve/Miss never read stencil as depth
         // (port of VIctory-NVIDIA d226814, GPL-3.0-or-later).
@@ -3533,6 +3539,10 @@ impl State {
                 scan(ResourceType::Uav, &|d| {
                     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
                 })
+            }),
+            // The glass layer's reflections, R9G9B9E5 as R32_UINT.
+            Role::GlassResolve => scan(ResourceType::Uav, &|d| {
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 42
             }),
             _ => entry(ResourceType::Uav, at),
         };
@@ -3625,10 +3635,12 @@ impl State {
                 }
                 (Some(handle), [seen.Width as u32, seen.Height])
             }
-            Role::Radiance | Role::Air | Role::Reflect | Role::ReflectGlass => (None, [of.Width as u32, of.Height]),
+            Role::Radiance | Role::Air | Role::Reflect | Role::ReflectGlass | Role::GlassResolve => {
+                (None, [of.Width as u32, of.Height])
+            }
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if matches!(role, Role::Resolve | Role::Reflect) { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve | Role::Reflect | Role::GlassResolve) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         // (glass: R11G11B10_FLOAT or R16G16B16A16_FLOAT, either a float image)
         let format_ok = of.Format.0 == format || role == Role::ReflectGlass && of.Format.0 == 10;
