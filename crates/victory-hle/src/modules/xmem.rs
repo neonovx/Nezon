@@ -10,7 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
@@ -2779,6 +2779,69 @@ fn deferred_lock() -> MutexGuard<'static, BTreeMap<usize, (usize, Slice, usize)>
     DEFERRED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `VICTORY_DEFER_FILTER=1`: [`deferred_next`] answers "nothing deferred"
+/// without taking [`DEFERRED`] when no deferred view lies in the 2 MiB grains
+/// under the range ([`GRAINS`]). Every refresh copy and title read asks it
+/// while any texture is deferred, and nearly none of them is in one.
+fn defer_filter() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_DEFER_FILTER").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// log2 of a [`GRAINS`] grain: 2 MiB of the title's addresses.
+const GRAIN: u32 = 21;
+const GRAIN_SLOTS: usize = 1 << 16;
+
+/// Deferred views touching each 2 MiB grain of the title's addresses, the
+/// grains hashed into [`GRAIN_SLOTS`] slots (one shared by two grains only
+/// sends a lookup to the lock). Changed only under [`DEFERRED`], before an
+/// insert and after a remove; read without it. Kept whether or not
+/// [`defer_filter`] is on.
+static GRAINS: [AtomicU32; GRAIN_SLOTS] = [const { AtomicU32::new(0) }; GRAIN_SLOTS];
+
+/// The grains `[base, base + len)` touches, as slot indexes: each slot once
+/// at most (a range of more grains than slots touches every slot once).
+fn grain_slots(base: usize, len: usize) -> impl Iterator<Item = usize> {
+    let first = base >> GRAIN;
+    let last = (base + len.max(1) - 1) >> GRAIN;
+    (first..=last.min(first + GRAIN_SLOTS - 1)).map(|g| g & (GRAIN_SLOTS - 1))
+}
+
+/// Counts a view at `[base, base + len)` in or out of [`GRAINS`].
+fn grains_note(base: usize, len: usize, added: bool) {
+    for s in grain_slots(base, len) {
+        if added {
+            GRAINS[s].fetch_add(1, Ordering::AcqRel);
+        } else {
+            GRAINS[s].fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Whether some deferred view may lie in `[at, end)` (false: none does,
+/// unless one is being added or removed meanwhile, as with the lock).
+fn maybe_deferred(at: usize, end: usize) -> bool {
+    if (end - 1) >> GRAIN >= (at >> GRAIN) + GRAIN_SLOTS {
+        return true;
+    }
+    grain_slots(at, end - at).any(|s| GRAINS[s].load(Ordering::Acquire) != 0)
+}
+
+/// Inserts a deferred view, counted in [`GRAINS`] first.
+fn deferred_insert(d: &mut BTreeMap<usize, (usize, Slice, usize)>, base: usize, v: (usize, Slice, usize)) {
+    grains_note(base, v.0, true);
+    if let Some(old) = d.insert(base, v) {
+        grains_note(base, old.0, false);
+    }
+}
+
+/// Removes the deferred view at `base`, counted out of [`GRAINS`] after.
+fn deferred_remove(d: &mut BTreeMap<usize, (usize, Slice, usize)>, base: usize) -> Option<(usize, Slice, usize)> {
+    let v = d.remove(&base)?;
+    grains_note(base, v.0, false);
+    Some(v)
+}
+
 /// The deferred view holding `at`: its address and entry.
 fn deferred_at(d: &BTreeMap<usize, (usize, Slice, usize)>, at: usize) -> Option<(usize, usize, usize)> {
     d.range(..=at).next_back().filter(|(base, v)| at < **base + v.0).map(|(base, v)| (*base, v.0, v.2))
@@ -2847,7 +2910,7 @@ fn defer(physical: &mut Physical, base: usize, len: usize, slice: &Slice) -> boo
         return false;
     };
     // Before anything is told of it: a fault there finds it from now on.
-    deferred_lock().insert(base, (len, slice.clone(), ours));
+    deferred_insert(&mut deferred_lock(), base, (len, slice.clone(), ours));
     victory_gpu::scarlett_skip::deferred(len);
     if map_stats::on() {
         map_stats::deferred(len / PAGE);
@@ -2867,7 +2930,7 @@ fn undefer(at: usize) -> bool {
     if !victory_gpu::scarlett_skip::any() {
         return false;
     }
-    let gone = deferred_lock().remove(&at).is_some();
+    let gone = deferred_remove(&mut deferred_lock(), at).is_some();
     if gone {
         victory_gpu::scarlett_skip::undeferred(false);
     }
@@ -2897,6 +2960,9 @@ fn deferred_copy(buf: *mut u8, at: usize, len: usize, write: bool) -> usize {
 /// [`victory_gpu::scarlett_skip::Hooks::next`].
 fn deferred_next(at: usize, end: usize) -> Option<usize> {
     if at >= end {
+        return None;
+    }
+    if defer_filter() && !maybe_deferred(at, end) {
         return None;
     }
     let d = deferred_lock();
@@ -3042,12 +3108,15 @@ fn materialize(at: usize) -> bool {
     let Some((base, _, _)) = deferred_at(&d, at) else {
         return false;
     };
+    // Out of the map but still counted in GRAINS until it is mapped: a
+    // lookup beside it waits on the lock rather than reading in place.
     let Some((len, slice, ours)) = d.remove(&base) else {
         return false;
     };
     // A mapping call beside it may cut the same placeholder: tried again.
     for _ in 0..3 {
         if show(base, len, &slice, false) {
+            grains_note(base, len, false);
             victory_gpu::scarlett_skip::undeferred(true);
             return true;
         }
@@ -3691,6 +3760,7 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(at(0), N, pages.as_ptr()), at(0));
         assert!((0..N).all(|k| query(at(k)).host.State == MEM_RESERVE));
         assert!(deferred_all(a, N * PAGE));
+        assert!(maybe_deferred(a, a + N * PAGE) && maybe_deferred(a + PAGE, a + PAGE + 1));
         // DirectStorage's way in: through the section's view.
         let data: Vec<u8> = (0..N * PAGE).map(|i| (i * 7 % 251) as u8).collect();
         assert!(write_physical(&pages, 0, &data));
@@ -3731,6 +3801,26 @@ mod tests {
         assert!(deferred_lock().range(a..a + N * PAGE).next().is_none());
         TEST_DEFER.with(|t| t.set(None));
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    /// The grains count each view once per 2 MiB it touches, in and out
+    /// again; a range of more grains than slots touches each slot once.
+    #[test]
+    fn grains_count_views_in_and_out() {
+        let slot = |at: usize| (at >> GRAIN) & (GRAIN_SLOTS - 1);
+        let count = |at: usize| GRAINS[slot(at)].load(Ordering::Acquire);
+        // Far above anything the other tests map.
+        let base = 0x7ab0_0000_0000usize + (1 << GRAIN) - PAGE;
+        let before = (count(base), count(base + PAGE));
+        grains_note(base, 2 * PAGE, true);
+        assert_eq!((count(base), count(base + PAGE)), (before.0 + 1, before.1 + 1));
+        assert!(maybe_deferred(base + PAGE, base + PAGE + 1));
+        grains_note(base, 2 * PAGE, false);
+        assert_eq!((count(base), count(base + PAGE)), before);
+        assert_eq!(grain_slots(base, 2 * PAGE).count(), 2);
+        assert_eq!(grain_slots(base, PAGE).count(), 1);
+        assert_eq!(grain_slots(0, (GRAIN_SLOTS + 5) << GRAIN).count(), GRAIN_SLOTS);
+        assert!(maybe_deferred(0, (GRAIN_SLOTS + 5) << GRAIN));
     }
 
     /// Many pages in one call: mapped, moved over each other's addresses,    /// given twice in one list, copied by the GPU's mappings and unmapped.
