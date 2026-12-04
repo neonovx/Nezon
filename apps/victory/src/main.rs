@@ -5,6 +5,9 @@
 
 mod census;
 mod inspect;
+#[cfg(windows)]
+mod loading;
+mod progress;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -266,9 +269,11 @@ fn main() -> Result<()> {
             println!("from there. The first time takes a minute or two; with nothing new, about half a minute.");
             println!();
             println!("Step 1 of 2: translating shaders");
+            progress::step(1, 2, "Translating shaders");
             translate::precompile(paths, jobs)?;
             println!();
             println!("Step 2 of 2: making pipelines");
+            progress::step(2, 2, "Building pipelines");
             warm::run(jobs, None, false, !all, None)?;
             println!();
             println!("Shaders preloaded in {:.1} min.", began.elapsed().as_secs_f64() / 60.0);
@@ -341,6 +346,29 @@ fn preload_first(exe: &std::path::Path) {
         }
     };
     command.arg("preload").arg(&folder).env_remove("VICTORY_PRELOAD").stdin(std::process::Stdio::null());
+    // `VICTORY_LOADING_WINDOW=1`: a window with a bar, the count, the time left, Quit and Play now
+    // (loading.rs), in place of the console lines.
+    if std::env::var_os("VICTORY_LOADING_WINDOW").is_some_and(|v| v == "1") {
+        let done = loading::run(command, &say);
+        let minutes = began.elapsed().as_secs_f64() / 60.0;
+        match done {
+            loading::Outcome::Finished(Ok(s)) if s.success() => {
+                say(&format!("Shaders preloaded in {minutes:.1} min. Starting the game."));
+            }
+            loading::Outcome::Finished(Ok(s)) => {
+                say(&format!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game."));
+            }
+            loading::Outcome::Finished(Err(e)) => say(&format!("The preload did not start ({e}). Starting the game.")),
+            loading::Outcome::PlayNow => say(&format!(
+                "Play now: the preload was stopped after {minutes:.1} min; what it did is kept. Starting the game."
+            )),
+            loading::Outcome::Quit => {
+                say(&format!("Quit: the preload was stopped after {minutes:.1} min; what it did is kept. No game."));
+                std::process::exit(0);
+            }
+        }
+        return;
+    }
     match console.as_ref() {
         Some(c) => {
             if let (Ok(out), Ok(err)) = (c.try_clone(), c.try_clone()) {

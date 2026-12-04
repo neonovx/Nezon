@@ -22,6 +22,20 @@ walkdir.workspace = true
 # The global allocator with `--features mimalloc` (release builds without diagnostics).
 mimalloc = { version = "0.1", optional = true, default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+# The loading window (loading.rs, VICTORY_LOADING_WINDOW) and the job its preload runs in.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [features]
 # mimalloc in place of the system heap (the open world's submit thread spends ~16% in the heap and VirtualAlloc). Not with diagnostics, which counts blocks with its own allocator.
 mimalloc = ["dep:mimalloc"]
