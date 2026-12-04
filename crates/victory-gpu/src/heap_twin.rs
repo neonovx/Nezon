@@ -167,8 +167,8 @@ struct Twin {
     /// Of each chunk: the asking (`crate::watch`) up to which the twin holds
     /// the CPU's writes.
     after: Mutex<Vec<u64>>,
-    /// `verify`: of each 4 KiB part, a hash of the title's bytes when last
-    /// looked at (0: not yet).
+    /// `verify`: of each 4 KiB part, a hash of the title's bytes as last
+    /// copied into the twin (0: not yet).
     looked: Vec<AtomicU64>,
     /// `verify`: the next part to look at.
     cursor: AtomicUsize,
@@ -451,9 +451,7 @@ fn first_use(t: &Twin, c: usize) {
     let from = t.start + c * CHUNK;
     let to = (from + CHUNK).min(t.end);
     let now = crate::watch::writes_fresh(from, to).map_or(0, |(now, _)| now);
-    // SAFETY: the title's committed private memory and the twin, mapped, at
-    // the same offset; `[from, to)` lies in `[t.start, t.end)`.
-    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, (t.mapped + (from - t.start)) as *mut u8, to - from) };
+    copy_up(t, from, to);
     after[c] = now;
     t.used[c].store(true, SeqCst);
     STATS[FIRST_USE].fetch_add(1, Relaxed);
@@ -718,12 +716,36 @@ fn sync_run(t: &Twin, from: usize, to: usize, since: u64) -> Option<(u64, u64)> 
     let pages: Vec<usize> = pages.iter().map(|&(p, _)| p).collect();
     let mut copied = 0u64;
     for (a, b) in copy_runs(&pages, &parts, from, to) {
-        // SAFETY: the title's committed private memory and the twin, mapped,
-        // at the same offset; `[a, b)` lies in `[t.start, t.end)`.
-        unsafe { std::ptr::copy_nonoverlapping(a as *const u8, (t.mapped + (a - t.start)) as *mut u8, b - a) };
+        copy_up(t, a, b);
         copied += (b - a).div_ceil(PART) as u64;
     }
     Some((now, copied))
+}
+
+/// Copies title memory `[a, b)` (in `[t.start, t.end)`, cut on 4 KiB parts)
+/// into the twin. `verify`: through a buffer of ours, each part's hash noted
+/// as copied (title writes meanwhile are in the kernel's next answer).
+fn copy_up(t: &Twin, a: usize, b: usize) {
+    if t.looked.is_empty() {
+        // SAFETY: the title's committed private memory and the twin, mapped,
+        // at the same offset; `[a, b)` lies in `[t.start, t.end)`.
+        unsafe { std::ptr::copy_nonoverlapping(a as *const u8, (t.mapped + (a - t.start)) as *mut u8, b - a) };
+        return;
+    }
+    let mut part = vec![0u8; PART];
+    let mut at = a;
+    while at < b {
+        let n = PART.min(b - at);
+        // SAFETY: as above, `n` bytes from `at`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(at as *const u8, part.as_mut_ptr(), n);
+            std::ptr::copy_nonoverlapping(part.as_ptr(), (t.mapped + (at - t.start)) as *mut u8, n);
+        }
+        if n == PART && (at - t.start) % PART == 0 {
+            t.looked[(at - t.start) / PART].store(hash(&part), Relaxed);
+        }
+        at += n;
+    }
 }
 
 /// A step of ours copied `len` bytes into title memory at `at`: the same
@@ -741,10 +763,23 @@ pub(crate) fn wrote_through(at: usize, len: usize) {
     // offset; `[from, to)` lies in `[t.start, t.end)`.
     unsafe { std::ptr::copy_nonoverlapping(from as *const u8, (t.mapped + (from - t.start)) as *mut u8, to - from) };
     STATS[THROUGH].fetch_add((to - from) as u64, Relaxed);
+    if !t.looked.is_empty() {
+        // `verify`: the parts wholly written through stand as copied now
+        // (a part only partly covered keeps its hash: it may hold unsynced
+        // CPU writes beside the copy).
+        for p in (from - t.start).div_ceil(PART)..(to - t.start) / PART {
+            let at = t.start + p * PART;
+            if at + PART <= t.end {
+                // SAFETY: committed private title memory, 4 KiB.
+                t.looked[p].store(hash(unsafe { std::slice::from_raw_parts(at as *const u8, PART) }), Relaxed);
+            }
+        }
+    }
 }
 
-/// `verify`: bytes of used chunks looked at after each sync ahead.
-const VERIFY_BYTES: usize = 2 << 20;
+/// `verify`: bytes of used chunks looked at after each sync ahead (only the
+/// title's memory is read, unless a part looks lost).
+const VERIFY_BYTES: usize = 1 << 20;
 
 fn hash(bytes: &[u8]) -> u64 {
     // FNV-1a over 8-byte words; never 0 (0 is "not looked at").
@@ -769,12 +804,11 @@ fn kernel_holds(part: usize) -> bool {
 }
 
 /// `verify` (after a complete sync, with the sync lock held): the next
-/// [`VERIFY_BYTES`] of used chunks, part by part, title bytes against the
-/// twin. A part whose title bytes changed since it was last looked at and
-/// that differs from the twin, with no write the kernel or the journal still
-/// holds, is a miss: a CPU write the twin lost (an S1 or S3 bug), or one a
-/// shader wrote over afterwards (risk 2). A part that differs while its title
-/// bytes did not change is the card's write, as expected.
+/// [`VERIFY_BYTES`] of used chunks, part by part. A part whose title bytes
+/// hash as last copied into the twin is up to date (the twin may differ
+/// there by the card's writes, as expected). One whose bytes changed since,
+/// with no write the kernel or the journal still holds, and that differs
+/// from the twin, is a miss: a CPU write the twin lost (an S1 or S3 bug).
 fn verify_some(t: &Twin) {
     let parts = t.looked.len();
     if parts == 0 {
@@ -804,13 +838,10 @@ fn verify_some(t: &Twin) {
         // SAFETY: committed private title memory and the mapped twin, 4 KiB
         // each at the same offset.
         let ours = unsafe { std::slice::from_raw_parts(at as *const u8, PART) };
-        unsafe { std::ptr::copy_nonoverlapping((t.mapped + (at - t.start)) as *const u8, theirs.as_mut_ptr(), PART) };
-        let h = hash(ours);
-        let before = t.looked[p].swap(h, Relaxed);
-        if ours == &theirs[..] {
-            continue;
-        }
-        if before == 0 || before == h {
+        let copied = t.looked[p].load(Relaxed);
+        if copied == 0 || hash(ours) == copied {
+            // As copied (`CARD_WRITTEN` counts these: the card's writes, if
+            // any, are the twin's to keep).
             STATS[CARD_WRITTEN].fetch_add(1, Relaxed);
             continue;
         }
@@ -821,6 +852,13 @@ fn verify_some(t: &Twin) {
             STATS[PENDING].fetch_add(1, Relaxed);
             continue;
         }
+        // SAFETY: the mapped twin, 4 KiB at the part's offset.
+        unsafe { std::ptr::copy_nonoverlapping((t.mapped + (at - t.start)) as *const u8, theirs.as_mut_ptr(), PART) };
+        if ours == &theirs[..] {
+            // Changed to what the twin holds (a landing of ours): up to date.
+            t.looked[p].store(hash(ours), Relaxed);
+            continue;
+        }
         let n = STATS[MISSES].fetch_add(1, Relaxed);
         static SAID: AtomicU64 = AtomicU64::new(0);
         if n == 0 || SAID.fetch_add(1, Relaxed) < 16 {
@@ -829,7 +867,7 @@ fn verify_some(t: &Twin) {
                 part = format_args!("{at:#x}"),
                 chunk = c,
                 asked = after[c],
-                "VICTORY_HEAP_TWIN=verify: a part whose title bytes changed differs from the twin with no write pending"
+                "VICTORY_HEAP_TWIN=verify: a part whose title bytes changed since they were copied up differs from the twin with no write pending (a lost CPU write)"
             );
         }
     }
@@ -846,7 +884,7 @@ pub(crate) fn log(frames: f64) {
         target: "victory_gpu::host",
         "heap twin (VICTORY_HEAP_TWIN), per frame: submit syncs {:.1} ({:.1} left out covered, {:.1} covered once waited), {:.0} parts {:.1} MB, {:.2} ms; \
          ahead {:.1} syncs, {:.0} parts {:.1} MB, {:.2} ms; asking {:.2} ms, {:.1} refused; written through {:.2} MB; chunks first used {:.1}; \
-         placed now {} ({} MB), refused {} host / {} views, {} view heaps over it; verify: {:.0} parts looked, {:.0} card-written, {:.1} pending, {:.2} misses",
+         placed now {} ({} MB), refused {} host / {} views, {} view heaps over it; verify: {:.0} parts looked, {:.0} as copied, {:.1} pending, {:.2} misses",
         s[SYNCS],
         s[LEFT_OUT],
         s[COVERED_WAITED],
