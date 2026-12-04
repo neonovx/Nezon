@@ -949,12 +949,39 @@ pub(crate) fn grown_ahead() -> bool {
     })
 }
 
-/// [`crate::host::settle_for_fence`] for want of free dynamic slots, timed.
-fn settle_for_slots() {
+/// Whether a want of free dynamic slots waits only until enough flights
+/// have landed to give them back (`VICTORY_SLOT_WAIT=1`; off), not for
+/// everything in the air ([`crate::host::settle_for_fence`]). While the
+/// title streams, the slots of the ~17 flights in the air run out up to
+/// 200 times a second and each wait was for all of them: 80 to 320 ms a
+/// second of such waits in the worst seconds, against 5 in the best.
+fn slot_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_WAIT").is_some_and(|v| v != "0"))
+}
+
+/// For want of free dynamic slots: waits for flights to land and asks
+/// `again` (timed); [`slot_wait`] says for how many.
+fn slots_after_wait(again: impl Fn() -> Option<u32>) -> Option<u32> {
     let began = std::time::Instant::now();
-    crate::host::settle_for_fence();
+    let got = if slot_wait() {
+        loop {
+            if !crate::host::wait_one_landing() {
+                // Nothing in the air (or no relay): as before.
+                crate::host::settle_for_fence();
+                break again();
+            }
+            if let Some(first) = again() {
+                break Some(first);
+            }
+        }
+    } else {
+        crate::host::settle_for_fence();
+        again()
+    };
     PASS_SPLIT[8].fetch_add(1, Ordering::Relaxed);
     PASS_SPLIT[9].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    got
 }
 
 /// Marks the last traced draw as not run on the host.
@@ -2123,10 +2150,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    settle_for_slots();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = host.dynamic(1).or_else(|| slots_after_wait(|| host.dynamic(1))) else {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -2197,10 +2221,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    settle_for_slots();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = host.dynamic(1).or_else(|| slots_after_wait(|| host.dynamic(1))) else {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -4249,10 +4270,7 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
-                settle_for_slots();
-                host.dynamic(n)
-            }) else {
+            let Some(first) = host.dynamic(n).or_else(|| slots_after_wait(|| host.dynamic(n))) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));

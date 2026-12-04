@@ -3813,6 +3813,26 @@ pub(crate) fn settle_now(why: usize) {
 pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
 }
+
+/// With [`relay`], for want of free dynamic descriptor slots
+/// (`VICTORY_SLOT_WAIT=1`): waits until the thread that lands flights has
+/// landed at least one more (their tables' slots come back as they land),
+/// not for everything in the air. False, without a wait, if nothing is in
+/// the air or being landed (or without the relay: the caller settles).
+pub(crate) fn wait_one_landing() -> bool {
+    if !relay() {
+        return false;
+    }
+    {
+        let line = line();
+        if line.line.is_empty() && !line.settling {
+            return false;
+        }
+    }
+    let seen = FINISHED.load(Ordering::Acquire);
+    relay_wait(WHY_FENCE, |line| (line.line.is_empty() && !line.settling) || FINISHED.load(Ordering::Acquire) != seen);
+    true
+}
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
