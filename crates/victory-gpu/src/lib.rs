@@ -42,6 +42,8 @@ pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
+mod heap_twin;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;
@@ -110,6 +112,29 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+
+/// With `VICTORY_HEAP_TWIN` (off by default): the allocation type and bytes
+/// of the title's graphics heap reservation, which `xmem` then makes private
+/// memory the kernel watches for writes (`heap_twin`). `None`: off.
+#[cfg(windows)]
+pub fn heap_twin_wanted() -> Option<(u32, usize)> {
+    heap_twin::wanted()
+}
+
+/// The title's graphics heap is private memory at `[at, at + len)` (`xmem`,
+/// with [`heap_twin_wanted`]): its part after the layout's prefix gets a twin
+/// in the card's memory.
+#[cfg(windows)]
+pub fn title_heap_private(at: usize, len: usize) {
+    heap_twin::heap_private(at, len);
+}
+
+/// Bytes after the graphics heap's start that keep no twin (the layout's
+/// prefix), for `xmem`'s log line.
+#[cfg(windows)]
+pub fn heap_twin_prefix() -> usize {
+    heap_twin::prefix()
+}
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

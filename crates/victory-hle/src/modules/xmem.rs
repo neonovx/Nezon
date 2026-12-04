@@ -131,6 +131,85 @@ pub extern "system" fn XMemVirtualAlloc(
     p
 }
 
+/// `VICTORY_HEAP_TWIN` (off by default; `victory_gpu::heap_twin_wanted`):
+/// the title's graphics heap (one 32-bit reservation of the known size and
+/// allocation type, later split into parts that are given physical pages) is
+/// plain private memory below 4 GiB that the kernel watches for writes,
+/// committed at once. The title's splits, joins and page mappings in it are
+/// answered without doing anything, and the physical pages it gives for it
+/// stay unused (Step 0 found none of them shown anywhere else). Ported from
+/// Darner's xmem (read only). Without the switch nothing here runs.
+///
+/// The heap's range, `[start, end)` (end 0: none).
+static PRIVATE_HEAP: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+/// Calls in the private heap answered without doing anything: placeholder
+/// parts made, page maps, scatter maps, splits and joins.
+static PRIVATE_HEAP_CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether `[at, at + len)` lies in the private heap ([`PRIVATE_HEAP`]).
+fn in_private_heap(at: usize, len: usize) -> bool {
+    let end = PRIVATE_HEAP[1].load(Ordering::Relaxed);
+    end != 0 && at >= PRIVATE_HEAP[0].load(Ordering::Relaxed) && at.saturating_add(len) <= end
+}
+
+/// Counts a call answered in the private heap, said the 1st, 2nd, 4th.. time.
+fn private_heap_call(which: usize, at: usize, len: usize) {
+    const WHAT: [&str; 4] = ["placeholder part", "page map", "scatter map", "split or join"];
+    let n = PRIVATE_HEAP_CALLS[which].fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            what = WHAT[which],
+            times = n,
+            last = format_args!("{at:#x}+{len:#x}"),
+            "a call in the private graphics heap answered without doing anything (VICTORY_HEAP_TWIN)"
+        );
+    }
+}
+
+/// [`PRIVATE_HEAP`]: the heap, `size` bytes below 4 GiB (`None`: refused, the
+/// heap is reserved as always).
+fn private_heap(size: usize) -> Option<usize> {
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: 0x1_0000 as *mut c_void,
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a new allocation; the parameter points at `requirements`, which
+    // outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            size,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+            &mut parameter,
+            1,
+        )
+    } as usize;
+    if at == 0 {
+        tracing::warn!(
+            size,
+            error = %std::io::Error::last_os_error(),
+            "the title's graphics heap as private memory refused: reserved as always (VICTORY_HEAP_TWIN)"
+        );
+        return None;
+    }
+    PRIVATE_HEAP[0].store(at, Ordering::Relaxed);
+    PRIVATE_HEAP[1].store(at + size, Ordering::Relaxed);
+    victory_gpu::title_memory_allocated(at, size);
+    // A write-watched reservation of our choosing, as any other.
+    victory_gpu::title_memory_reserved(at, size);
+    if victory_gpu::gpu_ro_skip() {
+        victory_gpu::title_memory_gpu_writable(at, size);
+    }
+    victory_gpu::title_heap_private(at, size);
+    Some(at)
+}
+
 fn virtual_alloc(
     base: *mut c_void,
     size: usize,
@@ -138,6 +217,42 @@ fn virtual_alloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    // The title's graphics heap as private memory ([`private_heap`]; only
+    // with `VICTORY_HEAP_TWIN`).
+    if base.is_null()
+        && flags & ADDRESS_32BIT != 0
+        && let Some((heap_kind, heap_size)) = victory_gpu::heap_twin_wanted()
+    {
+        if kind == heap_kind && size == heap_size {
+            if let Some(at) = private_heap(size) {
+                if protect & 0x400 != 0 {
+                    victory_gpu::title_memory_write_combined(at, size);
+                }
+                note_gpu_protection(at, size, protect);
+                note_protection(protect, kind, flags, at, size);
+                return at as *mut c_void;
+            }
+        } else if size == heap_size || kind == heap_kind {
+            // Near the layout but not it: another build? Said once.
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(
+                    size = format_args!("{size:#x}"),
+                    kind = format_args!("{kind:#x}"),
+                    "a 32-bit reservation close to the graphics heap's layout but not it: reserved as always (VICTORY_HEAP_TWIN, VICTORY_HEAP_TWIN_LAYOUT)"
+                )
+            });
+        }
+    }
+    // One of its parts made: already there (its protection is noted).
+    if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
+        if protect & 0x400 != 0 {
+            victory_gpu::title_memory_write_combined(base as usize, size);
+        }
+        note_gpu_protection(base as usize, size, protect);
+        private_heap_call(0, base as usize, size);
+        return base;
+    }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -1915,6 +2030,12 @@ fn map_physical_pages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    // In the private graphics heap ([`private_heap`]): its memory stays, the
+    // physical pages the title gives for it stay unused.
+    if in_private_heap(base, n * PAGE) {
+        private_heap_call(1, base, n * PAGE);
+        return address;
+    }
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -2033,6 +2154,21 @@ fn map_physical_pages_scatter(
 ) -> BOOL {
     if addresses.is_null() {
         return 0;
+    }
+    // All in the private graphics heap ([`private_heap`]): nothing to map.
+    if PRIVATE_HEAP[1].load(Ordering::Relaxed) != 0 && n > 0 {
+        // SAFETY: the title passes `n` addresses.
+        let all = (0..n).all(|i| in_private_heap(unsafe { *addresses.add(i) } as usize, PAGE));
+        if all {
+            // SAFETY: as above, `n` > 0.
+            private_heap_call(2, unsafe { *addresses } as usize, n * PAGE);
+            return 1;
+        }
+        // SAFETY: as above.
+        let some = (0..n).any(|i| in_private_heap(unsafe { *addresses.add(i) } as usize, PAGE));
+        if some {
+            tracing::warn!(n, "a scatter map partly in the private graphics heap: those pages are mapped there as always (VICTORY_HEAP_TWIN)");
+        }
     }
     lift_thread();
     if side_by_side() > 1 && n > 1 {
@@ -3184,6 +3320,12 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    // The title splitting or joining its graphics heap where it is private
+    // memory ([`private_heap`]): nothing to split.
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 && in_private_heap(address as usize, size) {
+        private_heap_call(3, address as usize, size);
+        return 1;
+    }
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);

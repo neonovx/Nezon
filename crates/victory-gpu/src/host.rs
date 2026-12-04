@@ -1343,6 +1343,9 @@ const BATCHES: u32 = 8;
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// The title's submission count when it last submitted this list
+    /// (`crate::heap_twin::title_submits`; 0: unknown, or no twin).
+    pub(crate) twin_seq: std::sync::atomic::AtomicU64,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -4238,6 +4241,7 @@ fn late_line(frames: f64) {
     }
     card_steps::log(frames);
     place::log_fills(frames);
+    crate::heap_twin::log(frames);
     crate::watch::port_guard_line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -4682,6 +4686,7 @@ impl Host {
             Ok(HostList {
                 allocator,
                 list,
+                twin_seq: std::sync::atomic::AtomicU64::new(0),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -6328,6 +6333,10 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // The graphics heap's twin (`VICTORY_HEAP_TWIN`): what the CPU wrote
+        // there goes up before the lists run (the title's writes, and the
+        // steps above). Nothing without the twin.
+        crate::heap_twin::sync(crate::heap_twin::needed(runs));
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -8142,6 +8151,8 @@ impl HostList {
                     batch.fill();
                     batch.title_written();
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    // Into the graphics heap's twin too, if it holds the bytes.
+                    crate::heap_twin::wrote_through(dst, len);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
@@ -8196,9 +8207,11 @@ impl HostList {
                     let _step = crate::timeline::span("a step of ours");
                     work();
                     // It wrote title memory, where is not known here: the
-                    // submission's one asking ends, later refreshes ask anew.
+                    // submission's one asking ends, later refreshes ask anew,
+                    // and the next sync of the heap's twin is not left out.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        crate::heap_twin::ours(0, usize::MAX);
                     }
                     #[cfg(feature = "diagnostics")]
                     {

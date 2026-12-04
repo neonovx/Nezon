@@ -105,6 +105,9 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// With `place`: the heap is the graphics heap's twin (`crate::heap_twin`,
+    /// `VICTORY_HEAP_TWIN`), kept up to date before each submission.
+    twin: bool,
     /// Its last "nothing new" answers (`VICTORY_REFRESH_MEMO=1`, ported from
     /// victory-ayu `refmemo`), bumped wherever what they rest on changes.
     memo: crate::refmemo::Memo,
@@ -2997,7 +3000,11 @@ impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
-            crate::inplace::gone(self.window, self.len);
+            if self.twin {
+                crate::heap_twin::gone(self.len);
+            } else {
+                crate::inplace::gone(self.window, self.len);
+            }
             return;
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -3470,7 +3477,10 @@ impl Shadow {
     /// that binds, views or keeps a copy works on it unchanged; what
     /// copies does nothing ([`Shadow::update`], [`Shadow::gpu_writes`]).
     fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
-        crate::host::name(&placed.buffer, || format!("title memory {start:#x}+{len:#x} in place"));
+        let twin = placed.twin;
+        crate::host::name(&placed.buffer, || {
+            format!("title memory {start:#x}+{len:#x} {}", if twin { "in the graphics heap's twin" } else { "in place" })
+        });
         let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
         // Not a copy: not counted with them, and nothing asks what the
         // title wrote there.
@@ -3479,12 +3489,18 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        shadow.twin = twin;
         shadow
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // In the graphics heap's twin: brought up to date before each
+        // submission, whole (`crate::heap_twin::sync`).
+        if self.twin {
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         // A buffer kept on the card: the whole of it once, then never.
         #[cfg(windows)]
@@ -3542,6 +3558,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            twin: false,
             memo: Default::default(),
             card_only: AtomicU8::new(0),
             seeded: Default::default(),
@@ -5713,6 +5730,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
+        // In the graphics heap's twin (`VICTORY_HEAP_TWIN`), big or not: the
+        // card reads the twin, which is kept up to date before submissions.
+        if let Some(placed) = crate::heap_twin::place(key.0, len) {
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            return entry.shadow.clone();
+        }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
@@ -6040,9 +6063,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
+    // In the graphics heap's twin (`VICTORY_HEAP_TWIN`): nothing to copy here.
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::inplace::place_for(start, len, true) {
+    if let Some(placed) = crate::heap_twin::place(start, len).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());

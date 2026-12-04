@@ -1728,6 +1728,11 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    // Over the graphics heap's twin (`VICTORY_HEAP_TWIN`): noted.
+    #[cfg(windows)]
+    if placed {
+        crate::heap_twin::descriptor_heap(start, size);
+    }
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,

@@ -576,6 +576,17 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // The graphics heap's twin (`VICTORY_HEAP_TWIN`): the title submits,
+        // and the lists with host sides now are stamped with its count (those
+        // translated later take it in `behind`). Nothing without the twin.
+        let twin_seq = crate::heap_twin::title_submits();
+        if twin_seq != 0 && !crate::list::thin::on() {
+            for &l in lists {
+                if let Some(h) = crate::list::host_list(l) {
+                    h.twin_seq.store(twin_seq, Ordering::SeqCst);
+                }
+            }
+        }
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;
