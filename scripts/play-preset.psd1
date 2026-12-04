@@ -43,6 +43,7 @@
         VICTORY_MEMO_FINE              = '1'
         VICTORY_UPLOAD_GUARD           = '1'
         VICTORY_PLACED_COPIED          = '1'
+        VICTORY_LOADING_WINDOW         = '1'
     }
     # bench.ps1 / shots.ps1's preset before 2026-12-02 (cool_fox's Play-VIctory.cmd set). It lacks 13 Play switches and
     # has LEVELS_ON_DEMAND=1: only for comparing with old bench\results.csv rows. Not the Play build.
