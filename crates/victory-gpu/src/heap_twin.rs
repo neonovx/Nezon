@@ -71,6 +71,30 @@ fn verifying() -> bool {
     mode() == 2
 }
 
+/// `VICTORY_HEAP_TWIN_AHEAD`: how the helper syncs ahead of our submissions.
+/// Unset or `0`: at every title submission; `off`: never (each submission
+/// whose stamp no sync covers asks itself, and one asking covers all the
+/// title submitted before it); a number of ms: at most once per that gap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ahead {
+    Every,
+    Off,
+    Gap(u64),
+}
+
+fn parse_ahead(text: Option<&str>) -> Ahead {
+    match text.map(str::trim) {
+        None | Some("") | Some("0") => Ahead::Every,
+        Some("off") => Ahead::Off,
+        Some(ms) => ms.parse::<u64>().map_or(Ahead::Every, Ahead::Gap),
+    }
+}
+
+fn ahead_mode() -> Ahead {
+    static AHEAD: OnceLock<Ahead> = OnceLock::new();
+    *AHEAD.get_or_init(|| parse_ahead(std::env::var("VICTORY_HEAP_TWIN_AHEAD").ok().as_deref()))
+}
+
 /// The title's graphics heap: the bytes and allocation type it is asked for
 /// with, and the bytes of its first parts, which get no twin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +291,7 @@ fn twin() -> Option<&'static Twin> {
                     start = format_args!("{start:#x}"),
                     mb = (end - start) >> 20,
                     mapped = format_args!("{gpu:#x}"),
+                    ahead = ?ahead_mode(),
                     "the twin of the title's graphics heap is made in the card's memory (GPU upload heap, +{} MB of card memory not in any budget); written by the CPU before submissions (VICTORY_HEAP_TWIN)",
                     (end - start) >> 20
                 );
@@ -562,10 +587,23 @@ fn sync_all(parallel: bool, most: Option<usize>) -> (bool, u64) {
 /// submissions: those then find theirs covered ([`sync`]).
 fn ahead() {
     static STARTED: std::sync::Once = std::sync::Once::new();
+    let gap = match ahead_mode() {
+        Ahead::Off => return,
+        Ahead::Every => None,
+        Ahead::Gap(ms) => Some(std::time::Duration::from_millis(ms)),
+    };
     STARTED.call_once(|| {
-        let spawned = std::thread::Builder::new().name("victory-heap-twin".into()).spawn(|| {
+        let spawned = std::thread::Builder::new().name("victory-heap-twin".into()).spawn(move || {
             crate::cores::keep_helper_on_fast_cores("victory-heap-twin");
+            let mut last: Option<std::time::Instant> = None;
             loop {
+                if let (Some(gap), Some(last)) = (gap, last) {
+                    // At most once per gap: the submissions meanwhile ask
+                    // themselves where nothing covers them.
+                    if let Some(left) = gap.checked_sub(last.elapsed()) {
+                        std::thread::sleep(left);
+                    }
+                }
                 {
                     let mut g = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
                     while SEQ.load(SeqCst) <= SYNCED.load(SeqCst) {
@@ -573,6 +611,7 @@ fn ahead() {
                     }
                 }
                 let started = std::time::Instant::now();
+                last = Some(started);
                 let (all, parts) = {
                     let _one = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                     let done = sync_all(false, Some(PIECE));
@@ -914,6 +953,15 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ahead_modes_parse() {
+        assert_eq!(parse_ahead(None), Ahead::Every);
+        assert_eq!(parse_ahead(Some("0")), Ahead::Every);
+        assert_eq!(parse_ahead(Some(" off ")), Ahead::Off);
+        assert_eq!(parse_ahead(Some("12")), Ahead::Gap(12));
+        assert_eq!(parse_ahead(Some("junk")), Ahead::Every);
+    }
 
     #[test]
     fn off_unless_asked() {
