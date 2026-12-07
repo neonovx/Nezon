@@ -1,13 +1,14 @@
 # Nezon progress report
 
-Last updated 2026-12-01. Test PC: Windows 11, RTX 4090 (24 GB), i9-14900KF,
+Last updated 2026-12-07 (Play build 7a8d05c9). Test PC: Windows 11, RTX 4090 (24 GB), i9-14900KF,
 64 GB RAM, Series X profile at 1440p unless noted. Frame times are milliseconds
 per frame from the play log; lower is better.
 
 ## Where it stands
 
-- Open world on foot: around 50-60 ms a frame (about 17-20 fps) with the play
-  preset, after the shader cache is warm.
+- Open world on foot (70% save, standing): about 35 ms a frame (around 30 fps)
+  with ray tracing off, and about 52-55 ms (around 19 fps) with full ray tracing,
+  after the shader cache is warm. Full RT is now GPU-bound.
 - Travel freezes while driving are about half of what they were, thanks to the
   texture upload cap (see below). They aren't gone.
 - The mesh shader GPU crash (`da22b2adfd4f76d3`) has stayed fixed since
@@ -17,7 +18,30 @@ per frame from the play log; lower is better.
   are refreshes (checking title memory for changes, about 21 ms a frame) and
   readbacks (copying GPU results back, about 13 ms a frame).
 
-## Done recently (on `main`)
+## Since 1 Dec (Play build 7a8d05c9)
+
+Now on in the play preset:
+- `VICTORY_HEAP_TWIN=1`: the 174 MB graphics heap lives in private memory with
+  a copy on the card, so it no longer needs a helper thread. RT off about 1-2 ms
+  faster, full RT faster too.
+- `VICTORY_DEFER_FILTER=1`: answers "nothing deferred" without taking a lock.
+  Refresh copies while driving dropped by about half.
+- `VICTORY_SLOT_WAIT=1`: running short of descriptor slots waits for one GPU
+  batch instead of all of them. Combat stutter time down about 31%.
+- `VICTORY_MESH_ONE_DIM=1`: terrain tessellation draws again (no more black
+  sand).
+- `VICTORY_GLASS_FIX=hold`: clears the smeared glass layer with RT off.
+- `VICTORY_LOADING_WINDOW=1`: a loading window while shaders preload.
+- Stats panel (F3) in every build, plus `scripts\watch-nezon.ps1` for live
+  frame stats from the game log in a second window.
+
+Merged but off by default: DLSS and DLSS Frame Generation through NVIDIA
+Streamline (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`, `VICTORY_FRAMEGEN_SNAPSHOT`;
+needs the Streamline SDK, not included), `VICTORY_GLASS_TILES`,
+`VICTORY_FILL_AT_PLACE`, `VICTORY_ADAPTIVE` (used by the launcher's ray tracing
+box). Branch `rt-preload` (not merged yet) makes ray-traced launches preload
+their own shader set.
+## Done before 1 Dec
 
 - **Texture upload cap, now the Play default**: texture uploads stop at 40 ms a
   pass, with no catch-up afterwards (`VICTORY_TEXTURE_STAGE_MS=40`,

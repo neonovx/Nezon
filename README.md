@@ -112,7 +112,10 @@ Behaviour is controlled by environment variables. Almost every experiment is
 **off by default**, so an unset variable means "as upstream". The play script
 only fills in variables you haven't already set, so anything you set wins.
 
-### The play preset (`-Preset coolfox`)
+### The play preset (`-Preset play`)
+
+The full list lives in `scripts\play-preset.psd1` (the one source of truth for
+play-nezon.ps1, bench.ps1 and shots.ps1). The main entries:
 
 | Variable | Value | What it does |
 |---|---|---|
@@ -129,7 +132,15 @@ only fills in variables you haven't already set, so anything you set wins.
 | `VICTORY_AMBIENT*` | see script | Stand-in ambient and reflections where ray tracing isn't built |
 | `SCARLETT_SKIP_TEX_MAP` | 1 | Texture pages are mapped on first touch, not up front |
 | `SCARLETT_AOT_TEXTURES` | 3 | Use ahead-of-time texture shards (see below) when they match |
-| `VICTORY_LOG` | warn | Quiet log |
+| `VICTORY_HEAP_TWIN` | 1 | 174 MB graphics heap in private memory with a card-side copy, no helper thread |
+| `VICTORY_DEFER_FILTER` | 1 | "Nothing deferred" answered without the lock (about half the refresh copies while driving) |
+| `VICTORY_SLOT_WAIT` | 1 | A shortage of descriptor slots waits for one GPU batch, not all (less combat stutter) |
+| `VICTORY_MESH_ONE_DIM` | 1 | Terrain tessellation's (n,0,0) mesh records run as (n,1,1) (fixes black sand) |
+| `VICTORY_GLASS_FIX` | hold | Glass layer resolve held to the ambient light with RT off (fixes smeared glass) |
+| `VICTORY_LOADING_WINDOW` | 1 | Loading window while shaders preload |
+| `VICTORY_GPU_RO_SKIP`, `VICTORY_REFRESH_MEMO`, `VICTORY_MEMO_FINE` | 1, 2, 1 | Fewer title-memory refreshes |
+| `VICTORY_PLACED_NORMAL`, `VICTORY_PLACED_COPIED`, `VICTORY_UPLOAD_GUARD` | 1 | Placed views without padding, over host-written textures |
+| `VICTORY_TAKE_BLOCKS`, `VICTORY_WC_NO_BACK` | 1 | Write-watch block handling from the mandy fork || `VICTORY_LOG` | warn,victory_gpu::host=info | Quiet log plus one frame line every 5 s (read by `scripts\watch-nezon.ps1`) |
 
 ### Notable fixes and features
 
@@ -148,7 +159,8 @@ only fills in variables you haven't already set, so anything you set wins.
   `SCARLETT_GAME_DIR` (your dump). Without shards, leave it unset or `0`.
   `SCARLETT_AOT_SHADERS` / `SCARLETT_AOT_DIR` do the same for pre-translated
   shaders.
-- **DLSS and DLSS Frame Generation** (branch `dlss-framegen`): through NVIDIA
+- **DLSS and DLSS Frame Generation** (on `unified`, off by default; needs the
+  Streamline SDK, which is not included): through NVIDIA
   Streamline, using the title's FidelityFX inputs (depth, motion vectors,
   jitter). `VICTORY_DLSS=1`, `VICTORY_FRAMEGEN=1` (needs `VICTORY_THIN=1`),
   `VICTORY_DLSS_MODE`, `VICTORY_NATIVE_1440P=1`, and `VICTORY_STREAMLINE_DIR`
