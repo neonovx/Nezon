@@ -5,6 +5,9 @@
 
 mod census;
 mod inspect;
+#[cfg(windows)]
+mod loading;
+mod progress;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -179,6 +182,24 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
+    /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
+    /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
+    /// --device, the host device handed over and DLSS run three times on
+    /// stand-in textures; with --present too, three seconds of presents with
+    /// frame generation in a window of ours.
+    #[cfg(windows)]
+    UpscalerCheck {
+        /// The output size, `<width>x<height>`.
+        #[arg(long, default_value = "2560x1440")]
+        output: String,
+        /// Make the host device and run DLSS on it.
+        #[arg(long)]
+        device: bool,
+        /// Present for three seconds with frame generation (with --device).
+        #[arg(long)]
+        present: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -266,9 +287,11 @@ fn main() -> Result<()> {
             println!("from there. The first time takes a minute or two; with nothing new, about half a minute.");
             println!();
             println!("Step 1 of 2: translating shaders");
+            progress::step(1, 2, "Translating shaders");
             translate::precompile(paths, jobs)?;
             println!();
             println!("Step 2 of 2: making pipelines");
+            progress::step(2, 2, "Building pipelines");
             warm::run(jobs, None, false, !all, None)?;
             println!();
             println!("Shaders preloaded in {:.1} min.", began.elapsed().as_secs_f64() / 60.0);
@@ -292,6 +315,17 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::UpscalerCheck { output, device, present } => {
+            let size = output
+                .split_once(['x', 'X'])
+                .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
+                .ok_or_else(|| anyhow::anyhow!("--output {output}: not <width>x<height>"))?;
+            for line in victory_hle::streamline::check(size, device || present, present) {
+                println!("{line}");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -341,6 +375,29 @@ fn preload_first(exe: &std::path::Path) {
         }
     };
     command.arg("preload").arg(&folder).env_remove("VICTORY_PRELOAD").stdin(std::process::Stdio::null());
+    // `VICTORY_LOADING_WINDOW=1`: a window with a bar, the count, the time left, Quit and Play now
+    // (loading.rs), in place of the console lines.
+    if std::env::var_os("VICTORY_LOADING_WINDOW").is_some_and(|v| v == "1") {
+        let done = loading::run(command, &say);
+        let minutes = began.elapsed().as_secs_f64() / 60.0;
+        match done {
+            loading::Outcome::Finished(Ok(s)) if s.success() => {
+                say(&format!("Shaders preloaded in {minutes:.1} min. Starting the game."));
+            }
+            loading::Outcome::Finished(Ok(s)) => {
+                say(&format!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game."));
+            }
+            loading::Outcome::Finished(Err(e)) => say(&format!("The preload did not start ({e}). Starting the game.")),
+            loading::Outcome::PlayNow => say(&format!(
+                "Play now: the preload was stopped after {minutes:.1} min; what it did is kept. Starting the game."
+            )),
+            loading::Outcome::Quit => {
+                say(&format!("Quit: the preload was stopped after {minutes:.1} min; what it did is kept. No game."));
+                std::process::exit(0);
+            }
+        }
+        return;
+    }
     match console.as_ref() {
         Some(c) => {
             if let (Ok(out), Ok(err)) = (c.try_clone(), c.try_clone()) {

@@ -70,6 +70,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad.len(),
         all.len()
     );
+    // The loading window's bar (`progress`): pipelines gone through, made or not, of those to make.
+    let ticker = crate::progress::Ticker::new();
+    let total = all.len() as u64;
+    let tell = |n: usize, force: bool| {
+        let fraction = if total == 0 { 1.0 } else { n as f64 / total as f64 };
+        ticker.tick(n as u64, total, fraction, force);
+    };
+    tell(0, true);
     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
     let next = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
@@ -94,7 +102,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             if count % 1000 == 0 {
                                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
+                            let gone = count + state.2;
                             drop(state);
+                            tell(gone, false);
                             let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
                         });
                         rest = &rest[made.min(rest.len())..];
@@ -103,7 +113,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 // The one it was at.
                                 println!("pipeline {n} {}: {why}", keys[n]);
                                 let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
-                                lock(&state).2 += 1;
+                                let gone = {
+                                    let mut state = lock(&state);
+                                    state.2 += 1;
+                                    state.0.len() + state.2
+                                };
+                                tell(gone, false);
                                 rest = after;
                             }
                             _ => break,
@@ -113,6 +128,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             });
         }
     });
+    tell(all.len(), true);
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);

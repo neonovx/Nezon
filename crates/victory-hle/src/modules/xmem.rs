@@ -10,7 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
@@ -61,6 +61,34 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
 const HOST_PROTECTION: u32 = 0x1ff;
+/// The console's GPU page protections (`PAGE_GRAPHICS_*`) in the `protect` of
+/// `XMemVirtualAlloc` and `VirtualProtect`. Memory with a read-only one
+/// (`READONLY`, `EXECUTE`, `EXECUTE_READ`) and no writable one (`READWRITE`,
+/// `EXECUTE_READWRITE`) is memory shaders cannot write on the console.
+/// (`PAGE_GRAPHICS_NOACCESS`, 0x800, is left out: titles ask for
+/// `PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS` on empty placeholders before they
+/// replace parts of them.) From the victory-changes build.
+const PAGE_GRAPHICS_READONLY: u32 = 0x0000_1000;
+const PAGE_GRAPHICS_READWRITE: u32 = 0x0000_2000;
+const PAGE_GRAPHICS_EXECUTE: u32 = 0x0000_4000;
+const PAGE_GRAPHICS_EXECUTE_READ: u32 = 0x0000_8000;
+const PAGE_GRAPHICS_EXECUTE_READWRITE: u32 = 0x0001_0000;
+const PAGE_GRAPHICS_RO_MASK: u32 = PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ;
+const PAGE_GRAPHICS_RW_MASK: u32 = PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE;
+
+/// Tells the GPU side whether `[at, at + size)` is read-only or writable to
+/// the GPU, by the console protection `asked` (only with
+/// `VICTORY_GPU_RO_SKIP=1`, which uses it).
+fn note_gpu_protection(at: usize, size: usize, asked: u32) {
+    if at == 0 || size == 0 || !victory_gpu::gpu_ro_skip() {
+        return;
+    }
+    if asked & PAGE_GRAPHICS_RO_MASK != 0 && asked & PAGE_GRAPHICS_RW_MASK == 0 {
+        victory_gpu::title_memory_gpu_readonly(at, size);
+    } else if asked & PAGE_GRAPHICS_RW_MASK != 0 {
+        victory_gpu::title_memory_gpu_writable(at, size);
+    }
+}
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
@@ -103,6 +131,85 @@ pub extern "system" fn XMemVirtualAlloc(
     p
 }
 
+/// `VICTORY_HEAP_TWIN` (off by default; `victory_gpu::heap_twin_wanted`):
+/// the title's graphics heap (one 32-bit reservation of the known size and
+/// allocation type, later split into parts that are given physical pages) is
+/// plain private memory below 4 GiB that the kernel watches for writes,
+/// committed at once. The title's splits, joins and page mappings in it are
+/// answered without doing anything, and the physical pages it gives for it
+/// stay unused (Step 0 found none of them shown anywhere else). Ported from
+/// Darner's xmem (read only). Without the switch nothing here runs.
+///
+/// The heap's range, `[start, end)` (end 0: none).
+static PRIVATE_HEAP: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+/// Calls in the private heap answered without doing anything: placeholder
+/// parts made, page maps, scatter maps, splits and joins.
+static PRIVATE_HEAP_CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether `[at, at + len)` lies in the private heap ([`PRIVATE_HEAP`]).
+fn in_private_heap(at: usize, len: usize) -> bool {
+    let end = PRIVATE_HEAP[1].load(Ordering::Relaxed);
+    end != 0 && at >= PRIVATE_HEAP[0].load(Ordering::Relaxed) && at.saturating_add(len) <= end
+}
+
+/// Counts a call answered in the private heap, said the 1st, 2nd, 4th.. time.
+fn private_heap_call(which: usize, at: usize, len: usize) {
+    const WHAT: [&str; 4] = ["placeholder part", "page map", "scatter map", "split or join"];
+    let n = PRIVATE_HEAP_CALLS[which].fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            what = WHAT[which],
+            times = n,
+            last = format_args!("{at:#x}+{len:#x}"),
+            "a call in the private graphics heap answered without doing anything (VICTORY_HEAP_TWIN)"
+        );
+    }
+}
+
+/// [`PRIVATE_HEAP`]: the heap, `size` bytes below 4 GiB (`None`: refused, the
+/// heap is reserved as always).
+fn private_heap(size: usize) -> Option<usize> {
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: 0x1_0000 as *mut c_void,
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a new allocation; the parameter points at `requirements`, which
+    // outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            size,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+            &mut parameter,
+            1,
+        )
+    } as usize;
+    if at == 0 {
+        tracing::warn!(
+            size,
+            error = %std::io::Error::last_os_error(),
+            "the title's graphics heap as private memory refused: reserved as always (VICTORY_HEAP_TWIN)"
+        );
+        return None;
+    }
+    PRIVATE_HEAP[0].store(at, Ordering::Relaxed);
+    PRIVATE_HEAP[1].store(at + size, Ordering::Relaxed);
+    victory_gpu::title_memory_allocated(at, size);
+    // A write-watched reservation of our choosing, as any other.
+    victory_gpu::title_memory_reserved(at, size);
+    if victory_gpu::gpu_ro_skip() {
+        victory_gpu::title_memory_gpu_writable(at, size);
+    }
+    victory_gpu::title_heap_private(at, size);
+    Some(at)
+}
+
 fn virtual_alloc(
     base: *mut c_void,
     size: usize,
@@ -110,6 +217,42 @@ fn virtual_alloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    // The title's graphics heap as private memory ([`private_heap`]; only
+    // with `VICTORY_HEAP_TWIN`).
+    if base.is_null()
+        && flags & ADDRESS_32BIT != 0
+        && let Some((heap_kind, heap_size)) = victory_gpu::heap_twin_wanted()
+    {
+        if kind == heap_kind && size == heap_size {
+            if let Some(at) = private_heap(size) {
+                if protect & 0x400 != 0 {
+                    victory_gpu::title_memory_write_combined(at, size);
+                }
+                note_gpu_protection(at, size, protect);
+                note_protection(protect, kind, flags, at, size);
+                return at as *mut c_void;
+            }
+        } else if size == heap_size || kind == heap_kind {
+            // Near the layout but not it: another build? Said once.
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(
+                    size = format_args!("{size:#x}"),
+                    kind = format_args!("{kind:#x}"),
+                    "a 32-bit reservation close to the graphics heap's layout but not it: reserved as always (VICTORY_HEAP_TWIN, VICTORY_HEAP_TWIN_LAYOUT)"
+                )
+            });
+        }
+    }
+    // One of its parts made: already there (its protection is noted).
+    if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
+        if protect & 0x400 != 0 {
+            victory_gpu::title_memory_write_combined(base as usize, size);
+        }
+        note_gpu_protection(base as usize, size, protect);
+        private_heap_call(0, base as usize, size);
+        return base;
+    }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -133,7 +276,18 @@ fn virtual_alloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. Whether the
+            // part is write-combined is noted all the same (`VICTORY_WC_NO_BACK`).
+            if !base.is_null() && asked & 0x400 != 0 {
+                victory_gpu::title_memory_write_combined(base as usize, size);
+            }
+            // Part of a placeholder the title split: it stays one. Its GPU
+            // protection is noted all the same: the parts of one placed
+            // buffer may differ (a constant ring `PAGE_GRAPHICS_EXECUTE_READ`,
+            // pools `PAGE_GRAPHICS_READWRITE`).
+            if !base.is_null() {
+                note_gpu_protection(base as usize, size, asked);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -198,6 +352,25 @@ fn virtual_alloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    // A write-watched reservation of our choosing: where its kernel askings
+    // must end (`VICTORY_ASK_SPANS=2`; noted whatever the switch, which only
+    // reads it).
+    if !at.is_null() && constrained && kind & MEM_WRITE_WATCH != 0 {
+        victory_gpu::title_memory_reserved(at as usize, size);
+    }
+    // Write-combined (the console's 0x400): memory the title's CPU writes and
+    // does not read (`VICTORY_WC_NO_BACK`).
+    if !at.is_null() && asked & 0x400 != 0 {
+        victory_gpu::title_memory_write_combined(at as usize, size);
+    }
+    if !at.is_null() {
+        // A new reservation: nothing noted of what was at its address before
+        // (a split reservation let go whole) holds.
+        if constrained && victory_gpu::gpu_ro_skip() {
+            victory_gpu::title_memory_gpu_writable(at as usize, size);
+        }
+        note_gpu_protection(at as usize, size, asked);
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
@@ -283,7 +456,7 @@ type FreeRoutine = extern "system" fn(*mut c_void, u64);
 /// The allocation and free routines the title's exe exports as
 /// `__XMemAllocationHooks__` (the title does): `XMemAlloc` and
 /// `XMemFree` call them, for the title's own calls and its middleware's;
-/// the `…Default` exports do not.
+/// the `â€¦Default` exports do not.
 fn hooks() -> [usize; 2] {
     static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let at = match AT.get() {
@@ -1857,6 +2030,12 @@ fn map_physical_pages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    // In the private graphics heap ([`private_heap`]): its memory stays, the
+    // physical pages the title gives for it stay unused.
+    if in_private_heap(base, n * PAGE) {
+        private_heap_call(1, base, n * PAGE);
+        return address;
+    }
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -1976,6 +2155,21 @@ fn map_physical_pages_scatter(
     if addresses.is_null() {
         return 0;
     }
+    // All in the private graphics heap ([`private_heap`]): nothing to map.
+    if PRIVATE_HEAP[1].load(Ordering::Relaxed) != 0 && n > 0 {
+        // SAFETY: the title passes `n` addresses.
+        let all = (0..n).all(|i| in_private_heap(unsafe { *addresses.add(i) } as usize, PAGE));
+        if all {
+            // SAFETY: as above, `n` > 0.
+            private_heap_call(2, unsafe { *addresses } as usize, n * PAGE);
+            return 1;
+        }
+        // SAFETY: as above.
+        let some = (0..n).any(|i| in_private_heap(unsafe { *addresses.add(i) } as usize, PAGE));
+        if some {
+            tracing::warn!(n, "a scatter map partly in the private graphics heap: those pages are mapped there as always (VICTORY_HEAP_TWIN)");
+        }
+    }
     lift_thread();
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
@@ -2090,6 +2284,76 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ok &= !matches!(slice, Some(None));
             touched.insert(to);
             ops.push(Op::new(to, slice.flatten()));
+            at += 1;
+        }
+        let touched: Vec<(usize, usize)> = ops.iter().map(|op| (op.at, PAGE)).collect();
+        let _changing = physical.remapping(&touched);
+        ok &= change(&mut physical, ops);
+    }
+    ok
+}
+
+/// [`map_aliases`] in two steps (`victory_gpu::resource::LaterPageMapper`,
+/// `VICTORY_ALIAS_LATER`): the pages the ranges are to show are looked up now,
+/// while their sources show them (the title maps other pages into its pool
+/// next); what comes back maps them, once, on whichever thread calls it. From
+/// ProjectLeonida/mandy.
+pub fn map_aliases_later(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bool + Send> {
+    if ranges
+        .iter()
+        .any(|&(to, from, len)| to as usize % PAGE != 0 || (from != 0 && from as usize % PAGE != 0) || len as usize % PAGE != 0)
+    {
+        // Not on pages: as before, in the call.
+        let done = map_aliases(ranges);
+        return Box::new(move || done);
+    }
+    let mut ok = true;
+    let mut pages: Vec<(usize, Option<Slice>)> = Vec::new();
+    {
+        let physical = physical();
+        'ranges: for &(to, from, len) in ranges {
+            let (to, from, len) = (to as usize, from as usize, len as usize);
+            for k in (0..len).step_by(PAGE) {
+                let slice = match from {
+                    0 => None,
+                    _ => match physical.slice_at(from + k) {
+                        Some(slice) => Some(slice),
+                        // As `map_alias`: what follows a source page that is not mapped is left.
+                        None => {
+                            ok = false;
+                            break 'ranges;
+                        }
+                    },
+                };
+                pages.push((to + k, slice));
+            }
+        }
+    }
+    let keys = gpu_keys(ranges);
+    Box::new(move || alias_pages(pages, keys) && ok)
+}
+
+/// Maps each address of `pages` to its slice (`None`: unmaps it), in order,
+/// [`GROUP`] at a time side by side as [`map_aliases`] does: the second step of
+/// [`map_aliases_later`].
+fn alias_pages(pages: Vec<(usize, Option<Slice>)>, keys: Vec<(usize, map_stats::Key)>) -> bool {
+    // First: dropped last, after the locks.
+    let _track = map_stats::track(map_stats::From::Gpu, || keys);
+    let _alias = AliasCall::begin();
+    let _costed = Costed::begin(None);
+    let mut ok = true;
+    let mut at = 0;
+    while at < pages.len() {
+        let _busy = Busy::begin();
+        let mut physical = physical();
+        let mut ops: Vec<Op> = Vec::new();
+        let mut touched = std::collections::HashSet::new();
+        for (to, slice) in &pages[at..] {
+            // A page the group changes already: after it.
+            if ops.len() == GROUP || !touched.insert(*to) {
+                break;
+            }
+            ops.push(Op::new(*to, slice.clone()));
             at += 1;
         }
         let touched: Vec<(usize, usize)> = ops.iter().map(|op| (op.at, PAGE)).collect();
@@ -2515,6 +2779,69 @@ fn deferred_lock() -> MutexGuard<'static, BTreeMap<usize, (usize, Slice, usize)>
     DEFERRED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `VICTORY_DEFER_FILTER=1`: [`deferred_next`] answers "nothing deferred"
+/// without taking [`DEFERRED`] when no deferred view lies in the 2 MiB grains
+/// under the range ([`GRAINS`]). Every refresh copy and title read asks it
+/// while any texture is deferred, and nearly none of them is in one.
+fn defer_filter() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_DEFER_FILTER").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// log2 of a [`GRAINS`] grain: 2 MiB of the title's addresses.
+const GRAIN: u32 = 21;
+const GRAIN_SLOTS: usize = 1 << 16;
+
+/// Deferred views touching each 2 MiB grain of the title's addresses, the
+/// grains hashed into [`GRAIN_SLOTS`] slots (one shared by two grains only
+/// sends a lookup to the lock). Changed only under [`DEFERRED`], before an
+/// insert and after a remove; read without it. Kept whether or not
+/// [`defer_filter`] is on.
+static GRAINS: [AtomicU32; GRAIN_SLOTS] = [const { AtomicU32::new(0) }; GRAIN_SLOTS];
+
+/// The grains `[base, base + len)` touches, as slot indexes: each slot once
+/// at most (a range of more grains than slots touches every slot once).
+fn grain_slots(base: usize, len: usize) -> impl Iterator<Item = usize> {
+    let first = base >> GRAIN;
+    let last = (base + len.max(1) - 1) >> GRAIN;
+    (first..=last.min(first + GRAIN_SLOTS - 1)).map(|g| g & (GRAIN_SLOTS - 1))
+}
+
+/// Counts a view at `[base, base + len)` in or out of [`GRAINS`].
+fn grains_note(base: usize, len: usize, added: bool) {
+    for s in grain_slots(base, len) {
+        if added {
+            GRAINS[s].fetch_add(1, Ordering::AcqRel);
+        } else {
+            GRAINS[s].fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Whether some deferred view may lie in `[at, end)` (false: none does,
+/// unless one is being added or removed meanwhile, as with the lock).
+fn maybe_deferred(at: usize, end: usize) -> bool {
+    if (end - 1) >> GRAIN >= (at >> GRAIN) + GRAIN_SLOTS {
+        return true;
+    }
+    grain_slots(at, end - at).any(|s| GRAINS[s].load(Ordering::Acquire) != 0)
+}
+
+/// Inserts a deferred view, counted in [`GRAINS`] first.
+fn deferred_insert(d: &mut BTreeMap<usize, (usize, Slice, usize)>, base: usize, v: (usize, Slice, usize)) {
+    grains_note(base, v.0, true);
+    if let Some(old) = d.insert(base, v) {
+        grains_note(base, old.0, false);
+    }
+}
+
+/// Removes the deferred view at `base`, counted out of [`GRAINS`] after.
+fn deferred_remove(d: &mut BTreeMap<usize, (usize, Slice, usize)>, base: usize) -> Option<(usize, Slice, usize)> {
+    let v = d.remove(&base)?;
+    grains_note(base, v.0, false);
+    Some(v)
+}
+
 /// The deferred view holding `at`: its address and entry.
 fn deferred_at(d: &BTreeMap<usize, (usize, Slice, usize)>, at: usize) -> Option<(usize, usize, usize)> {
     d.range(..=at).next_back().filter(|(base, v)| at < **base + v.0).map(|(base, v)| (*base, v.0, v.2))
@@ -2583,7 +2910,7 @@ fn defer(physical: &mut Physical, base: usize, len: usize, slice: &Slice) -> boo
         return false;
     };
     // Before anything is told of it: a fault there finds it from now on.
-    deferred_lock().insert(base, (len, slice.clone(), ours));
+    deferred_insert(&mut deferred_lock(), base, (len, slice.clone(), ours));
     victory_gpu::scarlett_skip::deferred(len);
     if map_stats::on() {
         map_stats::deferred(len / PAGE);
@@ -2603,7 +2930,7 @@ fn undefer(at: usize) -> bool {
     if !victory_gpu::scarlett_skip::any() {
         return false;
     }
-    let gone = deferred_lock().remove(&at).is_some();
+    let gone = deferred_remove(&mut deferred_lock(), at).is_some();
     if gone {
         victory_gpu::scarlett_skip::undeferred(false);
     }
@@ -2633,6 +2960,9 @@ fn deferred_copy(buf: *mut u8, at: usize, len: usize, write: bool) -> usize {
 /// [`victory_gpu::scarlett_skip::Hooks::next`].
 fn deferred_next(at: usize, end: usize) -> Option<usize> {
     if at >= end {
+        return None;
+    }
+    if defer_filter() && !maybe_deferred(at, end) {
         return None;
     }
     let d = deferred_lock();
@@ -2778,12 +3108,15 @@ fn materialize(at: usize) -> bool {
     let Some((base, _, _)) = deferred_at(&d, at) else {
         return false;
     };
+    // Out of the map but still counted in GRAINS until it is mapped: a
+    // lookup beside it waits on the lock rather than reading in place.
     let Some((len, slice, ours)) = d.remove(&base) else {
         return false;
     };
     // A mapping call beside it may cut the same placeholder: tried again.
     for _ in 0..3 {
         if show(base, len, &slice, false) {
+            grains_note(base, len, false);
             victory_gpu::scarlett_skip::undeferred(true);
             return true;
         }
@@ -3056,6 +3389,12 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    // The title splitting or joining its graphics heap where it is private
+    // memory ([`private_heap`]): nothing to split.
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 && in_private_heap(address as usize, size) {
+        private_heap_call(3, address as usize, size);
+        return 1;
+    }
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
@@ -3064,11 +3403,30 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     unsafe { VirtualFree(address, size, kind) }
 }
 
+/// The title's own `VirtualProtect`, as the host's: a GPU protection it
+/// changes is noted ([`note_gpu_protection`], with `VICTORY_GPU_RO_SKIP=1`).
+extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
+    use windows_sys::Win32::System::Memory::VirtualProtect;
+    // SAFETY: the title's own arguments.
+    let ok = unsafe { VirtualProtect(address, size, protect, old) };
+    if ok != 0 {
+        note_gpu_protection(address as usize, size, protect);
+    }
+    ok
+}
+
 pub(crate) fn module() -> HleModule {
+    // (The title's VirtualProtect is ours only with `VICTORY_GPU_RO_SKIP=1`:
+    // off, it stays the host's own, as before.)
+    let protect: Vec<crate::HleExport> = if victory_gpu::gpu_ro_skip() {
+        vec![crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize }]
+    } else {
+        Vec::new()
+    };
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
-        exports: vec![
+        exports: protect.into_iter().chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
@@ -3083,7 +3441,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemVirtualQuery),
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
-        ],
+        ]).collect(),
     }
 }
 
@@ -3402,6 +3760,7 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(at(0), N, pages.as_ptr()), at(0));
         assert!((0..N).all(|k| query(at(k)).host.State == MEM_RESERVE));
         assert!(deferred_all(a, N * PAGE));
+        assert!(maybe_deferred(a, a + N * PAGE) && maybe_deferred(a + PAGE, a + PAGE + 1));
         // DirectStorage's way in: through the section's view.
         let data: Vec<u8> = (0..N * PAGE).map(|i| (i * 7 % 251) as u8).collect();
         assert!(write_physical(&pages, 0, &data));
@@ -3442,6 +3801,26 @@ mod tests {
         assert!(deferred_lock().range(a..a + N * PAGE).next().is_none());
         TEST_DEFER.with(|t| t.set(None));
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    /// The grains count each view once per 2 MiB it touches, in and out
+    /// again; a range of more grains than slots touches each slot once.
+    #[test]
+    fn grains_count_views_in_and_out() {
+        let slot = |at: usize| (at >> GRAIN) & (GRAIN_SLOTS - 1);
+        let count = |at: usize| GRAINS[slot(at)].load(Ordering::Acquire);
+        // Far above anything the other tests map.
+        let base = 0x7ab0_0000_0000usize + (1 << GRAIN) - PAGE;
+        let before = (count(base), count(base + PAGE));
+        grains_note(base, 2 * PAGE, true);
+        assert_eq!((count(base), count(base + PAGE)), (before.0 + 1, before.1 + 1));
+        assert!(maybe_deferred(base + PAGE, base + PAGE + 1));
+        grains_note(base, 2 * PAGE, false);
+        assert_eq!((count(base), count(base + PAGE)), before);
+        assert_eq!(grain_slots(base, 2 * PAGE).count(), 2);
+        assert_eq!(grain_slots(base, PAGE).count(), 1);
+        assert_eq!(grain_slots(0, (GRAIN_SLOTS + 5) << GRAIN).count(), GRAIN_SLOTS);
+        assert!(maybe_deferred(0, (GRAIN_SLOTS + 5) << GRAIN));
     }
 
     /// Many pages in one call: mapped, moved over each other's addresses,    /// given twice in one list, copied by the GPU's mappings and unmapped.

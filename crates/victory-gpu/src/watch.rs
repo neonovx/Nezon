@@ -134,7 +134,7 @@ struct Notes([RwLock<Shard>; SHARDS]);
 
 /// A part of [`Notes`].
 struct Shard {
-    /// Page number → the asking that last found it written.
+    /// Page number â†’ the asking that last found it written.
     written: BTreeMap<usize, u64>,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
@@ -398,6 +398,81 @@ impl Ahead {
         let n = self.ranges.partition_point(|r| r.0 <= first);
         n > 0 && self.most[n - 1] >= last
     }
+
+    /// Lever #2 ADAPTIVE: [`Ahead::holds`], or every block of `[first,
+    /// last)` is held by a range or cold and known by its bits ([`COLD`],
+    /// [`PUBLISHED`]: every write of it is in the journal), and one at least
+    /// is held. Cold blocks are left out of the askings ([`hot_pieces`]), so
+    /// a range with some is held so or not at all.
+    fn holds_or_cold(&self, first: usize, last: usize) -> bool {
+        if self.holds(first, last) {
+            return true;
+        }
+        if crate::adapt::cold_now() <= 0 || self.ranges.is_empty() {
+            return false;
+        }
+        let (mut at, mut any) = (first, false);
+        while at < last {
+            at = known_cold_next(at, last, false);
+            if at >= last {
+                break;
+            }
+            // The furthest a range that starts at `at` or before reaches.
+            let n = self.ranges.partition_point(|r| r.0 <= at);
+            let reach = if n > 0 { self.most[n - 1] } else { 0 };
+            if reach <= at {
+                return false;
+            }
+            any = true;
+            at = reach.min(last);
+        }
+        any
+    }
+}
+
+/// Lever #2 ADAPTIVE: of the 64 blocks from `word * 64`, the cold ones known
+/// by their bits.
+fn known_cold_word(word: usize) -> u64 {
+    COLD.word(word) & PUBLISHED.word(word) & !BESIDE.word(word)
+}
+
+/// The first block of `[at, to)` that is (`cold`) or is not a cold block
+/// known by its bits; `to` if none.
+fn known_cold_next(at: usize, to: usize, cold: bool) -> usize {
+    let mut block = at;
+    while block < to {
+        let word = block / 64;
+        let mut bits = known_cold_word(word);
+        if !cold {
+            bits = !bits;
+        }
+        bits &= in_word(word * 64, block, to);
+        if bits != 0 {
+            return word * 64 + bits.trailing_zeros() as usize;
+        }
+        block = (word + 1) * 64;
+    }
+    to
+}
+
+/// Lever #2 ADAPTIVE: the pieces of `[first, last)` (by block) that are not
+/// cold blocks known by their bits, in order: what an asking asks of it.
+fn hot_pieces(first: usize, last: usize) -> Vec<(usize, usize)> {
+    if crate::adapt::cold_now() <= 0 {
+        return vec![(first, last)];
+    }
+    let mut out = Vec::new();
+    let mut at = first;
+    while at < last {
+        let start = known_cold_next(at, last, false);
+        if start >= last {
+            break;
+        }
+        let end = known_cold_next(start, last, true);
+        out.push((start, end));
+        at = end;
+    }
+    out
 }
 
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
@@ -712,6 +787,39 @@ fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
     out.into_iter().filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
 }
 
+/// Lever #2 D3 (diagnostics): what memory `[start, end)` is: a write-watched
+/// reservation xmem made, view memory, or neither known.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn d3_class(start: usize, end: usize) -> &'static str {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let in_reserved = reservation_end(&RESERVED.read().unwrap_or_else(|e| e.into_inner()), first).is_some_and(|e| e >= last);
+    if in_reserved {
+        "write-watched reservation"
+    } else if known_views(first, last) || published(start, end) {
+        "view memory"
+    } else {
+        "other"
+    }
+}
+
+/// Lever #2 D3 (diagnostics): the class of each end of `[first, last)` (by
+/// [`PAGE`]) and whether both lie in the same known reservation, for the
+/// refused askings' line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn d3_ends(first: usize, last: usize) -> String {
+    let all = RESERVED.read().unwrap_or_else(|e| e.into_inner());
+    let holder = |page: usize| all.range(..=page).next_back().filter(|e| *e.1 > page).map(|e| *e.0);
+    let (a, b) = (holder(first), holder(last.saturating_sub(1).max(first)));
+    drop(all);
+    let end_class = |page: usize| d3_class(page * PAGE, (page + 1) * PAGE);
+    let same = match (a, b) {
+        (Some(x), Some(y)) if x == y => "one reservation",
+        (Some(_), Some(_)) => "two reservations",
+        _ => "not both in known reservations",
+    };
+    format!("{} .. {}; {same}", end_class(first), end_class(last.saturating_sub(1).max(first)))
+}
+
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
@@ -727,6 +835,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let mut granularity = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let d2 = crate::askstat::call_began();
         let keep = no_reset();
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
@@ -743,6 +853,12 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         {
             tally(10, u64::from(failed));
             tally(11, started.elapsed().as_nanos() as u64);
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::askstat::call_ended(d2, (last - first) * PAGE, (!failed).then_some(count));
+        #[cfg(feature = "diagnostics")]
+        if failed {
+            crate::askstat::refused(first, last);
         }
         if failed {
             // (On the timeline: how many askings the kernel refuses.)
@@ -770,10 +886,17 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 _ => pages.push((page, part)),
             }
         }
+        #[cfg(feature = "diagnostics")]
+        crate::askstat::found_pages(&pages);
         if crate::scarlett_mem::on() {
             for &(page, parts) in &pages {
                 crate::scarlett_mem::written(page * PAGE, parts.count_ones());
             }
+        }
+        // Lever #2 ADAPTIVE: a block found written is no candidate to go
+        // cold, whichever asking found it.
+        if crate::adapt::armed() {
+            crate::adapt::found(&pages);
         }
         Some(pages)
     })
@@ -786,6 +909,50 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
+
+/// Lever #2 (`VICTORY_ASK_SPANS=2`; off by default; A/B-able in one run
+/// with `VICTORY_AB=<s>,VICTORY_ASK_SPANS` in diagnostics builds): a
+/// submission's joined askings end where a write-watched reservation ends
+/// ([`RESERVED`]), so a run never spans two reservations. Such a run was
+/// refused by the kernel and asked again by halves ([`ask_run`]): in D2
+/// (results\lever2-write-watch-design.md 10a) 144 refused calls and 138
+/// refused halves a frame under full RT, ~1.2 ms. The same pages are asked
+/// either way (each piece is asked; only which pieces share a call changes),
+/// so nothing a refresh reads goes unasked.
+fn ask_spans() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_ASK_SPANS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ASK_SPANS").is_ok_and(|v| v.trim() == "2"))
+}
+
+/// The write-watched reservations made (by [`PAGE`]: start -> end): xmem's
+/// for the title, and ours from `crate::upload::reserve` (lists' upload
+/// arenas, and the directory and 64 MiB arenas of title memory by address).
+static RESERVED: std::sync::RwLock<BTreeMap<usize, usize>> = std::sync::RwLock::new(BTreeMap::new());
+
+/// `[at, at + len)` was reserved with `MEM_WRITE_WATCH` (whatever
+/// `VICTORY_ASK_SPANS` is: only [`ask_spans`] reads the table).
+pub fn title_memory_reserved(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    let mut all = RESERVED.write().unwrap_or_else(|e| e.into_inner());
+    // A new reservation over old ones' addresses: they were let go.
+    let gone: Vec<usize> = all.range(..last).filter(|&(_, &end)| end > first).map(|(&s, _)| s).collect();
+    for s in gone {
+        all.remove(&s);
+    }
+    all.insert(first, last);
+}
+
+/// The end (by [`PAGE`]) of the known reservation that holds `page`.
+fn reservation_end(all: &BTreeMap<usize, usize>, page: usize) -> Option<usize> {
+    all.range(..=page).next_back().and_then(|(_, &end)| (end > page).then_some(end))
+}
 
 /// (Neptune) `VICTORY_UM_WATCH=1` merges `GetWriteWatch` queries up to 64 MiB apart
 /// (or `VICTORY_ASK_WIDE_MB=<mb>`) to slash 30-70 us kernel TLB-flush calls.
@@ -827,7 +994,8 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         // Not view memory known by its bits: the kernel would refuse the
         // asking (and, asked together with others, theirs).
         .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        // (Lever #2 ADAPTIVE: without its cold blocks.)
+        .flat_map(|&(start, end)| hot_pieces(start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.len() < 2 {
         return;
@@ -843,13 +1011,25 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     let mut runs = Vec::new();
     let mut i = 0;
     let (ahead_gap, ahead_max) = ahead_limits();
+    // `VICTORY_ASK_SPANS=2`: runs end with their reservation.
+    let reserved = ask_spans().then(|| RESERVED.read().unwrap_or_else(|e| e.into_inner()));
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
+        let limit = reserved.as_ref().map(|all| reservation_end(all, first));
         let mut k = i + 1;
         while k < pieces.len()
             && pieces[k].0 <= last + ahead_gap
             && last.max(pieces[k].1) - first <= ahead_max
+            // Lever #2 ADAPTIVE: not across cold blocks, left out.
+            && (pieces[k].0 <= last || crate::adapt::cold_now() <= 0 || known_cold_next(last, pieces[k].0, true) >= pieces[k].0)
+            && match (&reserved, limit) {
+                (None, _) => true,
+                // Inside the reservation `first` is in.
+                (Some(_), Some(Some(end))) => pieces[k].1 <= end,
+                // `first` in no known reservation: not into a known one.
+                (Some(all), _) => reservation_end(all, pieces[k].0).is_none(),
+            }
         {
             last = last.max(pieces[k].1);
             k += 1;
@@ -857,7 +1037,21 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         runs.push(i..k);
         i = k;
     }
+    drop(reserved);
+    #[cfg(feature = "diagnostics")]
+    crate::askstat::asked(
+        runs.iter()
+            .filter(|r| r.len() >= 2)
+            .map(|r| {
+                let first = pieces[r.start].0;
+                let last = pieces[r.clone()].iter().map(|p| p.1).max().unwrap_or(first);
+                ((last - first) * PAGE) as u64
+            })
+            .sum(),
+    );
     for (a, w) in spread_each(runs.len(), |r| {
+        #[cfg(feature = "diagnostics")]
+        let _kind = crate::askstat::kind(crate::askstat::Kind::Run);
         let (mut a, mut w) = (Vec::new(), Vec::new());
         ask_run(&pieces[runs[r].clone()], &mut a, &mut w);
         (a, w)
@@ -909,7 +1103,9 @@ fn refused_as_view(start: usize, end: usize) -> bool {
         return false;
     }
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    let refused = PROTECTED.any(first, last) || VIEWS.any(first, last);
+    // (Cold blocks of write-watched memory, Lever #2 ADAPTIVE, are read-only
+    // by our hand too, and the kernel still answers for them.)
+    let refused = PROTECTED.any_but(&COLD, first, last) || VIEWS.any(first, last);
     if refused {
         port6_count(P6_NOT_ASKED, 1);
     }
@@ -1240,15 +1436,343 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // other threads' askings again (0.5 ms a time, run fills-ab3), and no
     // other asking comes between the two parts.
     let _all = Asking::hold_all();
+    // Lever #2 ADAPTIVE: blocks gone hot, cold ones looked at, candidates
+    // made cold, before the asking; what it asked counted after.
+    let adaptive = crate::adapt::armed() && light();
+    if adaptive {
+        spent.next("asking: adaptive");
+        adapt_before();
+        spent.next("asking: ahead");
+    }
     if by_reservation() {
         ask_reservations_held(ranges);
-        spent.end();
+    } else {
+        ask_ahead_held(ranges, true);
+        spent.next("asking: the rest");
+        ask_rest(ranges, true);
+    }
+    if adaptive {
+        adapt_after();
+    }
+    spent.end();
+}
+
+/// Notes `written` (pages and their parts) as found by an asking with a
+/// number taken now (no asking stands: [`ask_once`] ended it).
+fn note_now(written: &[(usize, u16)]) {
+    if written.is_empty() {
         return;
     }
-    ask_ahead_held(ranges, true);
-    spent.next("asking: the rest");
-    ask_rest(ranges, true);
-    spent.end();
+    if port_journal() {
+        note_shared(written);
+        return;
+    }
+    let mut j = journal_mut();
+    let now = next_asking();
+    for &(page, parts) in written {
+        j.notes.note(page, parts, now);
+    }
+}
+
+/// The write-watched reservations, by block, in order.
+fn reserved_list() -> Vec<(usize, usize)> {
+    RESERVED.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&a, &b)| (a, b)).collect()
+}
+
+/// Lever #2 ADAPTIVE, before a submission's asking (all askings held, none
+/// standing): the blocks gone hot since the last are noted whole with a
+/// fresh number (R3); with the switch off every cold block is opened; else
+/// a few cold runs are asked of the kernel ([`adapt_audit`]), and runs of
+/// candidates made cold ([`make_cold`]), within the frame's budget (R5).
+fn adapt_before() {
+    let mut s = crate::adapt::state();
+    let back = crate::adapt::take_reheated();
+    if !back.is_empty() {
+        for &block in &back {
+            if s.table.reheated(block) {
+                crate::adapt::add(crate::adapt::S_DOUBLED, 1);
+            }
+        }
+        note_now(&back.iter().map(|&block| (block, WHOLE)).collect::<Vec<_>>());
+    }
+    s.frame(crate::frame::current());
+    if !crate::adapt::on() {
+        if crate::adapt::cold_now() > 0 {
+            adapt_all_hot(&mut s);
+        }
+        return;
+    }
+    adapt_audit(&mut s);
+    if s.off_now() {
+        return;
+    }
+    let budget = s.budget_left() as usize;
+    if budget == 0 {
+        return;
+    }
+    for (first, last) in s.table.runs(budget, crate::adapt::MOST_RUN) {
+        s.spend();
+        match make_cold(first, last) {
+            Ok(found) => {
+                crate::adapt::went_cold(last - first, found.len());
+                // Noted before the blocks are known by their bits (what
+                // `PUBLISHED` says: every earlier write is in the journal).
+                note_now(&found);
+                publish(&(first..last).collect::<Vec<_>>());
+                s.table.went_cold(first, last);
+            }
+            Err(bad) => s.table.failed(bad),
+        }
+    }
+}
+
+/// Lever #2 ADAPTIVE, after a submission's asking: what it asked (the
+/// standing asking's ranges, every page of which the kernel was asked) and
+/// what all kernel askings found written since the last, counted.
+fn adapt_after() {
+    let asked = journal().ahead.ranges.clone();
+    let (written, lost) = crate::adapt::take_found();
+    let reservations = reserved_list();
+    let mut s = crate::adapt::state();
+    if lost {
+        s.table.forget_quiet();
+    }
+    s.table.asking(&asked, &written, &reservations, |block| COLD.any(block, block + 1));
+}
+
+/// Makes the candidates `[first, last)` (blocks of one write-watched
+/// reservation) cold: read-only first, by one protection change, then the
+/// kernel asked over them with the reset; the pages it found are returned to
+/// be noted (then the blocks are known by their bits, [`publish`]). Never
+/// asked first and protected after: a write between the two would be in
+/// neither. `Err` with the blocks that cannot be (claimed by another,
+/// guarded already, not committed read-write private memory, ...), nothing
+/// changed.
+///
+/// The blocks' claims are held throughout (and the guards shared): a fault
+/// of the title's in one meanwhile waits for them, and then finds it guarded
+/// ([`open_faulted`]).
+fn make_cold(first: usize, last: usize) -> Result<Vec<(usize, u16)>, Vec<usize>> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+    };
+    if first >= last {
+        return Err(Vec::new());
+    }
+    // A write to it must be ours to take.
+    install();
+    let g = guards_shared();
+    let mut claims = Claims::none();
+    let bad: Vec<usize> = (first..last)
+        .filter(|&block| {
+            !claims.try_one(block)
+                || PROTECTED.any(block, block + 1)
+                || VIEWS.any(block, block + 1)
+                || COLD.any(block, block + 1)
+                || BESIDE.any(block, block + 1)
+                || g.protected.contains(block)
+                || g.absent.contains(block)
+                || g.deferred.contains(block)
+                || g.foreign.contains(&block)
+                || g.left_alone(block)
+        })
+        .collect();
+    if !bad.is_empty() {
+        return Err(bad);
+    }
+    // One region of committed private memory, read-write and nothing more
+    // (no write-combining or guard pages, which a protection change back
+    // would lose), the whole run.
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery((first * BLOCK) as *const _, &mut info, size_of_val(&info)) };
+    if n == 0
+        || info.State != MEM_COMMIT
+        || info.Type != MEM_PRIVATE
+        || info.Protect != PAGE_READWRITE
+        || (info.BaseAddress as usize).saturating_add(info.RegionSize) < last * BLOCK
+    {
+        return Err((first..last).collect());
+    }
+    // Guarded ahead of the protection: a fault meanwhile finds it so.
+    for block in first..last {
+        PROTECTED.set(block);
+        g.protected.insert(block);
+    }
+    let undo = |protect: Option<u32>| {
+        if let Some(old) = protect {
+            let mut was = 0;
+            // SAFETY: the run we just made read-only, back as it was.
+            unsafe { VirtualProtect((first * BLOCK) as *const _, (last - first) * BLOCK, old, &mut was) };
+        }
+        for block in first..last {
+            g.protected.remove(block);
+            PROTECTED.clear(block);
+        }
+    };
+    let mut old = 0;
+    #[cfg(feature = "diagnostics")]
+    let d2 = crate::askstat::protecting();
+    // SAFETY: committed private read-write memory of a write-watched
+    // reservation; only its protection changes.
+    let done = unsafe { VirtualProtect((first * BLOCK) as *const _, (last - first) * BLOCK, PAGE_READONLY, &mut old) } != 0;
+    #[cfg(feature = "diagnostics")]
+    {
+        drop(d2);
+        tally(5, (last - first) as u64);
+    }
+    if !done || old != PAGE_READWRITE {
+        undo(done.then_some(old));
+        return Err((first..last).collect());
+    }
+    // Then the kernel, with the reset: what was written before the
+    // protection is found here; what comes after faults.
+    let Some(found) = kernel_written(first, last) else {
+        undo(Some(PAGE_READWRITE));
+        return Err((first..last).collect());
+    };
+    for block in first..last {
+        g.clean.insert(block);
+        COLD.set(block);
+    }
+    drop(claims);
+    drop(g);
+    Ok(found)
+}
+
+/// Runs of cold blocks asked of the kernel a frame ([`adapt_audit`]), and
+/// the most blocks each.
+const AUDITS: usize = 2;
+const AUDIT_RUN: usize = 512;
+
+/// Lever #2 ADAPTIVE: a few runs of cold blocks asked of the kernel with the
+/// reset, round the cold blocks a frame at a time. A cold block is opened by
+/// a fault before anything is written to it, so the kernel should find
+/// nothing there; what it finds (a protection the title changed itself, a
+/// commit over it nobody told of) is noted with a fresh number, and the
+/// block opened and counted (`cold blocks written without a fault`).
+fn adapt_audit(s: &mut crate::adapt::State) {
+    for _ in 0..AUDITS {
+        let start = COLD.set_in(s.cursor, usize::MAX).next().or_else(|| COLD.set_in(0, usize::MAX).next());
+        let Some(start) = start else {
+            return;
+        };
+        let Some(end) = reservation_end(&RESERVED.read().unwrap_or_else(|e| e.into_inner()), start) else {
+            s.cursor = start + 1;
+            continue;
+        };
+        let mut last = start + 1;
+        while last < end && last - start < AUDIT_RUN && COLD.any(last, last + 1) {
+            last += 1;
+        }
+        s.cursor = last;
+        let Some(found) = kernel_written(start, last) else {
+            continue;
+        };
+        crate::adapt::add(crate::adapt::S_AUDITS, 1);
+        if found.is_empty() {
+            continue;
+        }
+        note_now(&found);
+        let mut silent: Vec<usize> = found.iter().map(|p| p.0).filter(|&b| COLD.any(b, b + 1)).collect();
+        silent.dedup();
+        if silent.is_empty() {
+            continue;
+        }
+        crate::adapt::add(crate::adapt::S_SILENT, silent.len() as u64);
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = silent.len() as u64;
+        if n >= SAID.load(std::sync::atomic::Ordering::Relaxed) {
+            SAID.store(n.saturating_mul(2), std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                target: "victory_gpu::host",
+                address = format_args!("{:#x}", silent[0] * BLOCK),
+                blocks = n,
+                "lever2 ADAPTIVE: cold blocks written without a fault (found by the audit; opened and noted)"
+            );
+        }
+        let g = guards();
+        for block in silent {
+            open(&g, block * BLOCK, (block + 1) * BLOCK);
+        }
+    }
+}
+
+/// Lever #2 ADAPTIVE switched off (an A/B's other arm): every cold block
+/// opened, a protection change a run, as [`unguard`] does a block.
+///
+/// A run of adjacent cold blocks can span two reservations (adjacent arenas),
+/// and one `VirtualProtect` cannot cross a reservation: then the run is opened
+/// a block at a time. A block's bits are cleared only once it is writable
+/// again (a block left read-only with its bits gone faults past the handler:
+/// the crash of the first in-run A/B, 2026-12-03); one that cannot be opened
+/// stays cold (the next frame tries again). We are the asking thread, so a
+/// write between the protection change and the bits is still asked of the
+/// kernel at the next asking.
+fn adapt_all_hot(s: &mut crate::adapt::State) {
+    let cold: Vec<usize> = COLD.set_in(0, usize::MAX).collect();
+    let opened = open_cold(&cold);
+    crate::adapt::all_hot(opened);
+    if opened == cold.len() {
+        s.table.all_hot();
+    }
+}
+
+/// [`adapt_all_hot`]'s opening of the cold blocks `cold` (sorted): how many
+/// were opened.
+fn open_cold(cold: &[usize]) -> usize {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    // SAFETY (both): blocks we made read-only; another protection found there
+    // (not ours) is put back.
+    let make_writable = |from: usize, to: usize| unsafe {
+        let mut old = 0;
+        if VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READWRITE, &mut old) == 0 {
+            return false;
+        }
+        if !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+            VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old);
+        }
+        true
+    };
+    let g = guards();
+    let mut opened = 0;
+    let mut i = 0;
+    while i < cold.len() {
+        let mut k = i + 1;
+        while k < cold.len() && cold[k] == cold[k - 1] + 1 {
+            k += 1;
+        }
+        let (from, to) = (cold[i], cold[k - 1] + 1);
+        let done: Vec<usize> = if make_writable(from, to) {
+            (from..to).collect()
+        } else {
+            (from..to).filter(|&block| make_writable(block, block + 1)).collect()
+        };
+        if done.len() < to - from {
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let n = (to - from - done.len()) as u64;
+            if n >= SAID.load(std::sync::atomic::Ordering::Relaxed) {
+                SAID.store(n.saturating_mul(2), std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    target: "victory_gpu::host",
+                    address = format_args!("{:#x}", from * BLOCK),
+                    blocks = n,
+                    "lever2 ADAPTIVE switched off: cold blocks that could not be opened stay cold"
+                );
+            }
+        }
+        for &block in &done {
+            g.protected.remove(block);
+            g.clean.remove(block);
+            PUBLISHED.clear(block);
+            COLD.clear(block);
+            PROTECTED.clear(block);
+        }
+        opened += done.len();
+        i = k;
+    }
+    opened
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
@@ -1274,13 +1798,23 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !held_ahead.holds(first, last) && !alone_ranges.iter().any(|&(a, b)| a <= first && last <= b) {
-            alone_ranges.push((first, last));
+        if held_ahead.holds_or_cold(first, last) {
+            continue;
+        }
+        // (Lever #2 ADAPTIVE: without its cold blocks; else the range.)
+        for (first, last) in hot_pieces(first, last) {
+            if !held_ahead.holds(first, last) && !alone_ranges.iter().any(|&(a, b)| a <= first && last <= b) {
+                alone_ranges.push((first, last));
+            }
         }
     }
     let mut ahead = held_ahead.take();
+    #[cfg(feature = "diagnostics")]
+    crate::askstat::asked(alone_ranges.iter().map(|&(first, last)| ((last - first) * PAGE) as u64).sum());
     let answers = spread_each(alone_ranges.len(), |r| {
         let (first, last) = alone_ranges[r];
+        #[cfg(feature = "diagnostics")]
+        let _kind = crate::askstat::kind(crate::askstat::Kind::Alone);
         #[cfg(feature = "diagnostics")]
         let asking = std::time::Instant::now();
         let found = kernel_written(first, last);
@@ -1333,7 +1867,6 @@ fn alone(start: usize, end: usize, pages: usize, took: std::time::Duration) {
 
 /// Diagnostics, for the frame lines: [`ALONE`] per frame, the busiest.
 #[cfg(feature = "diagnostics")]
-#[allow(dead_code)]
 pub(crate) fn alone_line(frames: f64) {
     let all = ALONE.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     if all.is_empty() {
@@ -1346,11 +1879,21 @@ pub(crate) fn alone_line(frames: f64) {
         .iter()
         .take(12)
         .map(|((s, e), (k, p, u))| {
-            format!("{s:#x}+{:#x} {:.1}x {:.1} pages {:.2} ms", e - s, *k as f64 / frames, *p as f64 / frames, *u as f64 / 1e3 / frames)
+            format!(
+                "{s:#x}+{:#x} ({}) {:.1}x {:.1} pages {:.2} ms",
+                e - s,
+                d3_class(*s, *e),
+                *k as f64 / frames,
+                *p as f64 / frames,
+                *u as f64 / 1e3 / frames
+            )
         })
         .collect();
+    // (Under the host's target, as the D2 line: the Play preset's
+    // VICTORY_LOG shows it.)
     tracing::info!(
-        "ranges a submission's asking asks about alone, per frame: {:.1} askings of {} ranges, {:.1} pages of 64 KiB found written, \
+        target: "victory_gpu::host",
+        "lever2 D3 ranges a submission's asking asks about alone, per frame: {:.1} askings of {} ranges, {:.1} pages of 64 KiB found written, \
          {:.2} ms; the costliest: {}",
         n as f64 / frames,
         all.len(),
@@ -1429,6 +1972,8 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
+    #[cfg(feature = "diagnostics")]
+    let _kind = crate::askstat::kind(crate::askstat::Kind::Half);
     ask_run(a, asked, written);
     ask_run(b, asked, written);
 }
@@ -1441,7 +1986,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)))
+    j.ahead.holds_or_cold(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -1450,11 +1995,25 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_from(start, end, guarded, true)
+}
+
+/// [`writes`] that always asks the kernel (or the guards), never the
+/// submission's standing asking (`crate::heap_twin`: an answer from before
+/// its count was read would hold too little). The answer is noted in the
+/// journal as any other, so no asker loses what this one finds.
+pub(crate) fn writes_fresh(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_from(start, end, false, false)
+}
+
+fn writes_from(start: usize, end: usize, guarded: bool, standing: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
     // notes are all in: a part at a time will do.)
-    let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)));
+    let ahead = |j: &Journal| {
+        (standing && j.ahead.holds_or_cold(first, last)).then(|| (j.ahead_asked, j.notes.range(first, last)))
+    };
     // A fresh number and the notes of the range, its parts held meanwhile
     // (renderer port #7, switch or not: who notes shared takes its number
     // holding the parts it notes in).
@@ -1487,10 +2046,18 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
+    // (Lever #2 D2: a flush span the standing asking does not hold.)
+    #[cfg(feature = "diagnostics")]
+    let _kind = crate::askstat::kind(if journal().kept {
+        crate::askstat::Kind::NotHeld
+    } else {
+        crate::askstat::Kind::Other
+    });
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse. With
-    // renderer port #6 also view memory known as such, [`VIEWS`].)
-    let protected = guarded && light() && PROTECTED.any(first, last);
+    // renderer port #6 also view memory known as such, [`VIEWS`]. Not cold
+    // blocks, [`COLD`]: write-watched memory, which the kernel answers for.)
+    let protected = guarded && light() && PROTECTED.any_but(&COLD, first, last);
     let viewed = guarded && !protected && known_views(first, last);
     if viewed {
         port6_count(P6_NOT_ASKED, 1);
@@ -1510,6 +2077,18 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
                 // Not a view after all (other memory there now): forgotten as
                 // one, and the kernel asked as before.
                 (first..last).for_each(|block| VIEWS.clear(block));
+                if let Some(pages) = kernel_written(first, last) {
+                    guards_asked = false;
+                    written = Some(pages);
+                }
+            }
+            if written.is_none() && protected && adapt_fallback() {
+                // Lever #2 ADAPTIVE (N11c): refused for a block read-only by our
+                // hand that the guards do not take for view memory: one of
+                // write-watched memory (a cold block being opened, say), which
+                // the kernel answers for. Asked: else the caller takes the
+                // memory for unwatched and copies it whole from then on.
+                adapt_refused(first, last);
                 if let Some(pages) = kernel_written(first, last) {
                     guards_asked = false;
                     written = Some(pages);
@@ -1561,12 +2140,48 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// Lever #2 ADAPTIVE (N11c): whether [`writes`] asks the kernel after all
+/// for a range the guards refused (switch armed, or cold blocks left from it).
+fn adapt_fallback() -> bool {
+    crate::adapt::armed() || crate::adapt::cold_now() > 0
+}
+
+/// Lever #2 ADAPTIVE (N11c): [`writes`] found `[first, last)` (blocks) read-only
+/// by our hand with no view there, and asks the kernel: counted, and said
+/// (with whether its first block is cold, what made the guards refuse it, and
+/// the blocks read-only and not cold) at 1, 2, 4, ... times.
+fn adapt_refused(first: usize, last: usize) {
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        let odd: Vec<usize> = (first..last).filter(|&b| PROTECTED.any(b, b + 1) && !COLD.any(b, b + 1)).take(4).collect();
+        tracing::warn!(
+            target: "victory_gpu::host",
+            times = n,
+            address = format_args!("{:#x}", first * BLOCK),
+            bytes = (last - first) * BLOCK,
+            first_cold = COLD.any(first, first + 1),
+            read_only_not_cold = format_args!("{:x?}", odd.iter().map(|b| b * BLOCK).collect::<Vec<_>>()),
+            "lever2 ADAPTIVE: a range of ours read-only and no view; asked of the kernel (else copied whole from then on)"
+        );
+    }
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
+/// Whether what is written in `[start, end)` from now on until the next
+/// asking would be noted before anyone reads it as [`nothing_new`] does: its
+/// blocks are known by their bits, or the standing asking holds it. (The
+/// first half of [`nothing_new`], without the walk over the pages' notes:
+/// `crate::refmemo`'s second way.)
+pub(crate) fn covered(start: usize, end: usize) -> bool {
+    published(start, end) || journal().ahead.holds_or_cold(start / PAGE, end.div_ceil(PAGE))
+}
+
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
@@ -1576,7 +2191,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.holds(first, last) {
+    if !known && !j.ahead.holds_or_cold(first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -2007,6 +2622,26 @@ impl Bits {
         self.news(false, block);
     }
 
+    /// Whether a bit of `[first, last)` is set here and not in `other`.
+    fn any_but(&self, other: &Bits, first: usize, last: usize) -> bool {
+        let mut block = first;
+        while block < last {
+            let word = block / 64;
+            let until = ((word + 1) * 64).min(last);
+            let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+            match self.piece(word) {
+                Some(piece) => {
+                    if piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::SeqCst) & !other.word(word) & mask != 0 {
+                        return true;
+                    }
+                    block = until;
+                }
+                None => block = (word / Bits::WORDS + 1) * Bits::WORDS * 64,
+            }
+        }
+        false
+    }
+
     /// Whether a bit of `[first, last)` is set.
     fn any(&self, first: usize, last: usize) -> bool {
         let mut block = first;
@@ -2073,6 +2708,23 @@ static PUBLISHED: Bits = Bits::new();
 /// lock ([`writing`]): some 700 pieces a frame are landed in memory that is
 /// no view.
 static PROTECTED: Bits = Bits::new();
+
+/// Lever #2 ADAPTIVE (`crate::adapt`, `VICTORY_ADAPTIVE=1`): the blocks of
+/// write-watched reservations ([`RESERVED`], private memory: no other view,
+/// R4) that the submissions' askings kept finding unwritten, made read-only
+/// ([`make_cold`]) and answered by their bits as guarded view memory is: in
+/// [`PROTECTED`], the guards' `protected` and `clean`, and [`PUBLISHED`].
+/// Not view memory: the kernel still answers for them (a write to one
+/// faults and opens it first), so a range with some of them is asked of the
+/// kernel, and never goes to the views' guards ([`guard`]). Cleared when
+/// opened ([`unguard`]).
+static COLD: Bits = Bits::new();
+
+thread_local! {
+    /// This thread opens a block for a write of the title's that faulted
+    /// ([`open_faulted`]): a cold block opened so counts as a cold fault.
+    static FAULTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// The blocks the title's bytes were put in beside their guards
 /// ([`put_beside`]) and that no asking has told as written since. Such a
@@ -2165,6 +2817,15 @@ pub(crate) fn opened_for_writing(at: usize) {
 /// and of its page's other views are waited for, in order: the block's state
 /// is changed by nobody else meanwhile, and other faults go on beside this.
 fn open_faulted(at: usize) -> (usize, std::time::Duration) {
+    /// [`FAULTING`] while this lives.
+    struct Faulting;
+    impl Drop for Faulting {
+        fn drop(&mut self) {
+            FAULTING.set(false);
+        }
+    }
+    FAULTING.set(true);
+    let _faulting = Faulting;
     let block = at / BLOCK;
     let began = std::time::Instant::now();
     if !port_guard() {
@@ -2302,6 +2963,11 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    // Lever #2 ADAPTIVE: committed again over cold blocks, the protection is
+    // the title's now: opened, and asked of the kernel again.
+    if len != 0 && COLD.any(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK)) {
+        open(&guards(), at, at.saturating_add(len));
+    }
     if len == 0 || !known_holes() {
         return;
     }
@@ -2353,9 +3019,10 @@ pub(crate) fn look_at_holes() {
 }
 
 /// Whether a block of `[start, end)` is view memory read-only by our hand:
-/// the kernel keeps no written pages of it and would refuse an asking.
+/// the kernel keeps no written pages of it and would refuse an asking. (Not
+/// cold blocks, [`COLD`], which it answers for.)
 pub(crate) fn guarded(start: usize, end: usize) -> bool {
-    PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
+    PROTECTED.any_but(&COLD, start / BLOCK, end.div_ceil(BLOCK))
 }
 
 /// Whether nothing of `[start, end)` can have been written since an asking
@@ -2794,6 +3461,8 @@ impl std::hash::Hasher for PageHash {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    // A write of ours in the graphics heap's twin: its next sync is made.
+    crate::heap_twin::ours(at, len);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -2947,7 +3616,10 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    // (A cold block, [`COLD`], is read-only by our hand and no view: Windows
+    // is asked, as for any other memory.)
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
+        && !COLD.any(first, first + 1)
         && (PROTECTED.any(first, first + 1) || {
             // (Renderer port #6: shared, a look only.)
             let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
@@ -3366,6 +4038,8 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let _d2 = crate::askstat::protecting();
     // SAFETY: title view memory; only its protection changes.
     let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
     #[cfg(feature = "diagnostics")]
@@ -3398,6 +4072,8 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let _d2 = crate::askstat::protecting();
         // SAFETY: title view memory; only its protection changes.
         let mut done = unsafe {
             VirtualProtect(
@@ -3553,6 +4229,8 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     }
     for &block in blocks {
         let mut old = 0;
+        #[cfg(feature = "diagnostics")]
+        let _d2 = crate::askstat::protecting();
         // SAFETY: a block we made read-only.
         unsafe {
             if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
@@ -3564,6 +4242,16 @@ fn unguard(g: &Guards, blocks: &[usize]) {
             }
         }
         PROTECTED.clear(block);
+        // Lever #2 ADAPTIVE: hot again, and asked of the kernel (noted whole
+        // with a fresh number at the next asking, R3). Its cold bit goes last,
+        // after the protection bit: a block read-only by our hand and not cold
+        // reads as view memory ([`guarded`], [`writes`]), and a refresh that
+        // looked in between found the kernel refused and the guards no view,
+        // and took its copy for memory nobody watches, copied whole at every
+        // refresh from then on (N11c: a 64 MiB ring buffer, 268 MB a frame).
+        if COLD.take(block) {
+            crate::adapt::reheated(block, FAULTING.get());
+        }
     }
     #[cfg(feature = "diagnostics")]
     if !blocks.is_empty() {
@@ -4113,7 +4801,11 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
+        // (The cold bit after the protection bit, as in [`unguard`].)
         PROTECTED.clear(block);
+        if COLD.take(block) {
+            crate::adapt::reheated(block, false);
+        }
     }
 }
 
@@ -4122,6 +4814,19 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (`VICTORY_WC_NO_BACK`: write-combined regions in it are forgotten.)
+    crate::shadow::write_combined_freed(at, len);
+    // A whole release clears the allocation's own length from the
+    // GPU-read-only map. Why: notes of touching allocations are merged into
+    // one interval, which need not start at `at`. (Called before the free, so
+    // the allocation can still be asked for its end; `at` alone, the exact
+    // start match, only when it cannot.)
+    let ro_len = if len == 0 && crate::shadow::gpu_readonly_above(at) {
+        allocation_end(at, at) - at
+    } else {
+        len
+    };
+    crate::shadow::gpu_readonly_freed(at, ro_len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
@@ -4296,8 +5001,15 @@ pub(crate) fn install() {
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
         // other reason).
-        for _ in 0..3 {
-            if !PROTECTED.any(block, block + 1) && writable(at) {
+        for n in 0..3 {
+            // Guarded no more: opened since this thread faulted. With
+            // `VICTORY_FAULT_AGAIN=1` the write is made again, once, before
+            // Windows is asked (`VirtualQuery` waits behind the opening
+            // fault's change of protection: 11-15 ms a frame of the title's
+            // threads in foxhound's cutscene timelines).
+            if !PROTECTED.any(block, block + 1)
+                && ((n == 0 && ours.is_none() && fault_again() && again(at)) || writable(at))
+            {
                 #[cfg(feature = "diagnostics")]
                 crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -4380,6 +5092,32 @@ fn not_rearmed(at: Option<usize>) {
     }
 }
 
+/// See the write-fault handler (`VICTORY_FAULT_AGAIN=1`; off by default).
+/// From foxhound v0.8.2 (its `VICTORY_FAULT_ASK=1` is the old way).
+fn fault_again() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FAULT_AGAIN"))
+}
+
+thread_local! {
+    /// The address this thread last sent back to its write, and when.
+    static AGAIN: std::cell::Cell<(usize, Option<std::time::Instant>)> = const { std::cell::Cell::new((0, None)) };
+}
+
+/// Whether a write fault at `at` is sent back to its write without asking
+/// Windows: not if this thread sent the same address back within the last
+/// millisecond (the page is read-only for another reason: then asked).
+fn again(at: usize) -> bool {
+    let now = std::time::Instant::now();
+    let (last, when) = AGAIN.get();
+    if last == at && when.is_some_and(|w| now.duration_since(w) < std::time::Duration::from_millis(1)) {
+        AGAIN.set((0, None));
+        return false;
+    }
+    AGAIN.set((at, Some(now)));
+    true
+}
+
 /// Whether `at` is committed read-write memory now.
 fn writable(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
@@ -4390,6 +5128,244 @@ fn writable(at: usize) -> bool {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+#[cfg(test)]
+mod ask_spans_tests {
+    use super::*;
+
+    #[test]
+    fn reservation_end_finds_the_reservation_that_holds_a_page() {
+        let all: BTreeMap<usize, usize> = [(10, 20), (20, 25), (40, 50)].into_iter().collect();
+        assert_eq!(reservation_end(&all, 9), None);
+        assert_eq!(reservation_end(&all, 10), Some(20));
+        assert_eq!(reservation_end(&all, 19), Some(20));
+        assert_eq!(reservation_end(&all, 20), Some(25));
+        assert_eq!(reservation_end(&all, 30), None);
+        assert_eq!(reservation_end(&all, 49), Some(50));
+        assert_eq!(reservation_end(&all, 50), None);
+    }
+
+    /// Our own write-watched reservations (`crate::upload::reserve`: lists'
+    /// uploads, the arenas of title memory by address) are in the table.
+    #[test]
+    fn upload_reservations_are_recorded() {
+        let len = 3 * PAGE;
+        let at = crate::upload::reserve(len).unwrap();
+        let all = RESERVED.read().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(reservation_end(&all, at / PAGE), Some((at + len) / PAGE));
+        assert_eq!(reservation_end(&all, (at + len) / PAGE - 1), Some((at + len) / PAGE));
+    }
+}
+
+#[cfg(test)]
+mod adaptive_tests {
+    use super::*;
+
+    #[test]
+    fn any_but_leaves_out_the_other_set() {
+        static A: Bits = Bits::new();
+        static B: Bits = Bits::new();
+        let base = 3 << 20;
+        A.set(base + 3);
+        A.set(base + 70);
+        B.set(base + 3);
+        assert!(!A.any_but(&B, base, base + 64));
+        assert!(A.any_but(&B, base, base + 71));
+        assert!(!A.any_but(&B, base + 71, base + 200));
+    }
+
+    /// Lever #2 ADAPTIVE: a cold block of write-watched memory is answered by
+    /// its bits, is not view memory to the guards, and a write opens it (and
+    /// the kernel then reports the write); freeing opens the rest.
+    #[test]
+    fn a_cold_block_is_known_by_its_bits_and_a_write_opens_it() {
+        let len = 4 * BLOCK;
+        let at = crate::upload::reserve(len).unwrap();
+        let (first, last) = (at / BLOCK, at / BLOCK + 4);
+        // Written before it goes cold: found by its asking, after the protection.
+        // SAFETY: our own fresh memory.
+        unsafe { (at as *mut u8).write(1) };
+        let found = make_cold(first, last).expect("made cold");
+        assert_eq!(found.iter().map(|p| p.0).collect::<Vec<_>>(), vec![first]);
+        crate::adapt::went_cold(4, found.len());
+        note_now(&found);
+        publish(&(first..last).collect::<Vec<_>>());
+        assert!(COLD.all(first, last) && PROTECTED.all(first, last));
+        assert!(published(at, at + len));
+        assert!(!guarded(at, at + len) && !refused_as_view(at, at + len));
+        // Made cold again: refused, nothing changed.
+        assert_eq!(make_cold(first, first + 1), Err(vec![first]));
+        let (n1, notes) = writes(at, at + len, true).unwrap();
+        assert!(notes.iter().any(|&(p, _)| p == first));
+        // A write faults and opens its block alone.
+        // SAFETY: as above; the handler opens it.
+        unsafe { ((at + BLOCK + 8) as *mut u8).write(7) };
+        assert!(!COLD.any(first + 1, first + 2) && !PROTECTED.any(first + 1, first + 2));
+        assert!(!published(at + BLOCK, at + 2 * BLOCK));
+        assert!(COLD.any(first, first + 1) && COLD.any(first + 2, last));
+        assert!(crate::adapt::take_reheated().contains(&(first + 1)));
+        // The kernel reports it, with a number after the first answer.
+        let (_, notes) = writes(at + BLOCK, at + 2 * BLOCK, true).unwrap();
+        assert!(notes.iter().any(|&(p, w)| p == first + 1 && w > n1), "{notes:?}");
+        // Read-only memory written so: what was put there is there.
+        // SAFETY: as above.
+        assert_eq!(unsafe { ((at + BLOCK + 8) as *const u8).read() }, 7);
+        title_memory_freed(at, len);
+        assert!(!COLD.any(first, last) && !PROTECTED.any(first, last));
+        // SAFETY: as above, open again.
+        unsafe { ((at + 3 * BLOCK) as *mut u8).write(2) };
+    }
+
+    /// Cold blocks are left out of the askings, and a range held around them
+    /// is held whole; one of them opened, it is not.
+    #[test]
+    fn askings_leave_cold_blocks_out_and_hold_around_them() {
+        let at = crate::upload::reserve(6 * BLOCK).unwrap();
+        let first = at / BLOCK;
+        let found = make_cold(first + 1, first + 5).expect("made cold");
+        crate::adapt::went_cold(4, found.len());
+        note_now(&found);
+        publish(&(first + 1..first + 5).collect::<Vec<_>>());
+        assert_eq!(hot_pieces(first, first + 6), vec![(first, first + 1), (first + 5, first + 6)]);
+        assert_eq!(hot_pieces(first + 1, first + 5), vec![]);
+        let mut ahead = Ahead::new();
+        ahead.set(vec![(first, first + 1), (first + 5, first + 6)]);
+        assert!(ahead.holds_or_cold(first, first + 6) && ahead.holds_or_cold(first + 2, first + 6));
+        // All cold: left to the bits (`published`), not held.
+        assert!(!ahead.holds_or_cold(first + 2, first + 4));
+        let mut part = Ahead::new();
+        part.set(vec![(first, first + 1)]);
+        assert!(!part.holds_or_cold(first, first + 6));
+        // Opened by a write: held no more.
+        // SAFETY: our own memory; the handler opens the block.
+        unsafe { ((at + 3 * BLOCK) as *mut u8).write(1) };
+        assert!(!ahead.holds_or_cold(first, first + 6));
+        assert_eq!(hot_pieces(first, first + 6), vec![(first, first + 1), (first + 3, first + 4), (first + 5, first + 6)]);
+        title_memory_freed(at, 6 * BLOCK);
+        assert!(!COLD.any(first, first + 6));
+    }
+
+    /// Switched off: cold blocks of two adjacent reservations (one run of
+    /// blocks that no one `VirtualProtect` covers) are all opened, and written
+    /// with no fault past the handler.
+    #[test]
+    fn switched_off_opens_cold_runs_across_adjacent_reservations() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // Two reservations of 2 blocks each, back to back (retried if another
+        // thread takes the addresses in between).
+        let (a, b) = (0..16)
+            .find_map(|_| {
+                // SAFETY: fresh allocations of our own, let go or kept below.
+                unsafe {
+                    let at = VirtualAlloc(std::ptr::null(), 4 * BLOCK, MEM_RESERVE, PAGE_READWRITE) as usize;
+                    assert!(at != 0);
+                    VirtualFree(at as *mut _, 0, MEM_RELEASE);
+                    let flags = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+                    let a = VirtualAlloc(at as *const _, 2 * BLOCK, flags, PAGE_READWRITE) as usize;
+                    let b = VirtualAlloc((at + 2 * BLOCK) as *const _, 2 * BLOCK, flags, PAGE_READWRITE) as usize;
+                    if a == at && b == at + 2 * BLOCK {
+                        return Some((a, b));
+                    }
+                    for p in [a, b] {
+                        if p != 0 {
+                            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+                        }
+                    }
+                    None
+                }
+            })
+            .expect("adjacent reservations");
+        let first = a / BLOCK;
+        for at in [a, b] {
+            let found = make_cold(at / BLOCK, at / BLOCK + 2).expect("made cold");
+            crate::adapt::went_cold(2, found.len());
+        }
+        assert!(COLD.all(first, first + 4) && PROTECTED.all(first, first + 4));
+        // One run of 4 blocks over both reservations.
+        assert_eq!(open_cold(&(first..first + 4).collect::<Vec<_>>()), 4);
+        crate::adapt::all_hot(4);
+        assert!(!COLD.any(first, first + 4) && !PROTECTED.any(first, first + 4));
+        for at in [a, a + BLOCK + 8, b, b + BLOCK + 8] {
+            // SAFETY: our own memory, writable again.
+            unsafe { (at as *mut u8).write(3) };
+        }
+        title_memory_freed(a, 4 * BLOCK);
+    }
+
+    /// N11c: a range of write-watched memory whose first block is cold and
+    /// another of which is read-only by our hand and not cold (a block being
+    /// opened, as `unguard` left it for a moment before the fix) is still
+    /// answered, by the kernel: before, the guards refused it (no view) and
+    /// the copy of it went unwatched, copied whole at every refresh. A write
+    /// there is reported.
+    #[test]
+    fn a_block_being_opened_beside_a_cold_one_is_still_asked() {
+        let len = 4 * BLOCK;
+        let at = crate::upload::reserve(len).unwrap();
+        let (first, last) = (at / BLOCK, at / BLOCK + 4);
+        let found = make_cold(first, last).expect("made cold");
+        crate::adapt::went_cold(4, found.len());
+        note_now(&found);
+        publish(&(first..last).collect::<Vec<_>>());
+        // Block 1 as a fault's opening had it between the bits: open, not
+        // known by its bits, not cold, still marked read-only by our hand.
+        {
+            let g = guards();
+            g.protected.remove(first + 1);
+            g.clean.remove(first + 1);
+        }
+        PUBLISHED.clear(first + 1);
+        assert!(COLD.take(first + 1));
+        // SAFETY: our own memory, made writable again as the opening does.
+        unsafe {
+            use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+            let mut old = 0;
+            assert!(VirtualProtect((at + BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0);
+            ((at + BLOCK + 16) as *mut u8).write(5);
+        }
+        assert!(PROTECTED.any(first + 1, first + 2) && COLD.any(first, first + 1));
+        assert!(guarded(at, at + len), "the moment the race needs");
+        let (_, notes) = writes(at, at + len, true).expect("asked of the kernel, not refused");
+        assert!(notes.iter().any(|&(p, _)| p == first + 1), "{notes:?}");
+        PROTECTED.clear(first + 1);
+        crate::adapt::reheated(first + 1, false);
+        title_memory_freed(at, len);
+        assert!(!COLD.any(first, last) && !PROTECTED.any(first, last));
+    }
+
+    /// The opening of a cold block (`unguard`) clears its cold bit after its
+    /// protection bit: it is never read-only by our hand and not cold.
+    #[test]
+    fn opening_a_cold_block_clears_cold_last() {
+        let at = crate::upload::reserve(2 * BLOCK).unwrap();
+        let first = at / BLOCK;
+        let found = make_cold(first, first + 2).expect("made cold");
+        crate::adapt::went_cold(2, found.len());
+        publish(&[first, first + 1]);
+        unguard(&guards(), &[first]);
+        assert!(!PROTECTED.any(first, first + 1) && !COLD.any(first, first + 1));
+        assert!(COLD.any(first + 1, first + 2) && PROTECTED.any(first + 1, first + 2));
+        // SAFETY: our own memory, opened.
+        unsafe { (at as *mut u8).write(9) };
+        title_memory_freed(at, 2 * BLOCK);
+    }
+
+    /// Memory that is not committed private read-write is never made cold.
+    #[test]
+    fn only_committed_read_write_private_memory_goes_cold() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, PAGE_WRITECOMBINE, VirtualAlloc};
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: fresh allocations.
+        let wc = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE | PAGE_WRITECOMBINE) } as usize;
+        let reserved = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert!(wc != 0 && reserved != 0);
+        for at in [wc, reserved] {
+            assert!(make_cold(at / BLOCK, at / BLOCK + 2).is_err());
+            assert!(!PROTECTED.any(at / BLOCK, at / BLOCK + 2) && !COLD.any(at / BLOCK, at / BLOCK + 2));
+        }
+    }
 }
 
 #[cfg(test)]

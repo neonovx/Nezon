@@ -102,3 +102,7 @@ crates/victory-formats/src/bcpack-tables.bin
 sl.*.dll
 nvngx_*.dll
 
+# Local run output (bench runs, freeze recorder, build logs)
+/bench/
+/freeze-rec/
+/build_*.log

@@ -22,6 +22,10 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+#[cfg(windows)]
+mod adapt;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod askstat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -33,10 +37,14 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+#[cfg(windows)]
+mod external;
 pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
+#[cfg(windows)]
+mod heap_twin;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
@@ -87,6 +95,8 @@ mod shadow;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
+#[cfg(windows)]
+pub mod streamline;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
@@ -107,6 +117,29 @@ mod texback;
 #[cfg(windows)]
 pub use host::on_failure;
 
+/// With `VICTORY_HEAP_TWIN` (off by default): the allocation type and bytes
+/// of the title's graphics heap reservation, which `xmem` then makes private
+/// memory the kernel watches for writes (`heap_twin`). `None`: off.
+#[cfg(windows)]
+pub fn heap_twin_wanted() -> Option<(u32, usize)> {
+    heap_twin::wanted()
+}
+
+/// The title's graphics heap is private memory at `[at, at + len)` (`xmem`,
+/// with [`heap_twin_wanted`]): its part after the layout's prefix gets a twin
+/// in the card's memory.
+#[cfg(windows)]
+pub fn title_heap_private(at: usize, len: usize) {
+    heap_twin::heap_private(at, len);
+}
+
+/// Bytes after the graphics heap's start that keep no twin (the layout's
+/// prefix), for `xmem`'s log line.
+#[cfg(windows)]
+pub fn heap_twin_prefix() -> usize {
+    heap_twin::prefix()
+}
+
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -122,8 +155,13 @@ pub fn frame_phase() -> u32 {
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
+pub use shadow::{gpu_ro_skip, title_memory_gpu_readonly, title_memory_gpu_writable};
+#[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_remapping_ranges, remap_ranges, Remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
+    title_memory_remapping, title_memory_remapping_ranges, remap_ranges, Remapping, title_memory_reserved, title_memory_splitting,
+    title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };
+#[cfg(windows)]
+pub use shadow::{title_memory_write_combined, wc_no_back};

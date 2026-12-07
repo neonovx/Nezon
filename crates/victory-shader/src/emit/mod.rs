@@ -646,7 +646,8 @@ thread_local! {
 /// - 18 `CS_ShadowRenderTiled*` shadow-mask programs (16x16 blocky shadows)
 /// - 5 water transmission volumetrics programs (dark blocks on and under water)
 /// - 7 atmospheric diffusion and sky probe programs (dark halos around the sky)
-const DEFAULT_WAVE_PAIRS_HASHES: [&str; 32] = [
+/// - 5 attach-mesh GPU particle programs (emitters refused otherwise)
+const DEFAULT_WAVE_PAIRS_HASHES: [&str; 37] = [
     // shadow mask (CS_ShadowRenderTiled*)
     "191ecaed66eea3b1", "1d44a723bdebbf27", "20b78ee12ecdb57d", "240cb516c1af0bc3",
     "31d703207b51549a", "466ec41d3f9d24c0", "56f3bf2d9388e5a7", "65de113e23fa4fdd",
@@ -670,6 +671,11 @@ const DEFAULT_WAVE_PAIRS_HASHES: [&str; 32] = [
     // It was left out once for coloured blocks on faces in single runs; those
     // came in about half of all runs whatever the switches (the bake copies).
     "6b82bc7d22016cb5", "02384a60fda6f2d0",
+    // attach-mesh GPU particles: 5 wave64 emitters that were refused in the
+    // 32-lane form (missing particles, BASELINE bug #8). Q2b in game: 5
+    // refusals -> 0, no faults; cost pair 46.2 vs 44.7 ms (2026-12-02).
+    "407eca669212d400", "5e3dd99e0f067aee", "18d957e62926ed3e", "ae0deeafe219c15c",
+    "57f1b81de55c2842",
 ];
 
 /// Whether the container with hash `hash` (16 hex digits) tries the paired

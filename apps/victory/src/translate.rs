@@ -396,7 +396,8 @@ pub fn run(
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
-    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let shader_dir = cfg.cache_subdir("shaders")?;
+    victory_hle::modules::d3d12x::use_shader_cache(shader_dir.clone());
     let paths = crate::default_paths(paths)?;
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -404,6 +405,41 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    // The loading window's bar (`progress`): shaders gone through of those the last such preload
+    // found, or, the first time, bytes read of the files there are to read.
+    let count_file = shader_dir.with_file_name("pipelines").join("preload-shaders.txt");
+    let (known, bytes_total) = if crate::progress::on() {
+        let known = std::fs::read_to_string(&count_file).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
+        let mut bytes = 0;
+        if known == 0 {
+            for root in &paths {
+                for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+                    let len = entry.metadata().map_or(0, |m| m.len());
+                    if entry.file_type().is_file() && len <= MAX_FILE {
+                        bytes += len;
+                    }
+                }
+            }
+        }
+        (known, bytes)
+    } else {
+        (0, 0)
+    };
+    let ticker = crate::progress::Ticker::new();
+    let handled = AtomicUsize::new(0);
+    let bytes_done = std::sync::atomic::AtomicU64::new(0);
+    let tell = |force: bool| {
+        let n = handled.load(Ordering::Relaxed) as u64;
+        let fraction = if known > 0 {
+            (n as f64 / known as f64).min(0.99)
+        } else if bytes_total > 0 {
+            bytes_done.load(Ordering::Relaxed) as f64 / bytes_total as f64
+        } else {
+            -1.0
+        };
+        ticker.tick(n, known, fraction, force);
+    };
+    tell(true);
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
             if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
@@ -435,10 +471,23 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                                     failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
                                 }
                             }
+                            handled.fetch_add(1, Ordering::Relaxed);
+                            tell(false);
                         }
                     });
                 }
             });
+            bytes_done.fetch_add(data.len() as u64, Ordering::Relaxed);
+            tell(false);
+        }
+    }
+    if crate::progress::on() {
+        let n = handled.load(Ordering::Relaxed) as u64;
+        ticker.tick(n, n, 1.0, true);
+        if let Some(dir) = count_file.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+        {
+            let _ = std::fs::write(&count_file, format!("{n}\n"));
         }
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());

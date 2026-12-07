@@ -23,7 +23,9 @@ if ($Safe) {
 } else {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
-if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
+# ADAPTIVE (cold title-memory blocks left out of the write watch) cuts ray-traced prep by 3-15 ms; it is left out of
+# plain launches because RT-off runs with it showed prep hitches (results\m4-m6-merge.md).
+if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1'; $settings.VICTORY_ADAPTIVE = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"

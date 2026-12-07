@@ -850,6 +850,11 @@ struct Views {
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
     shape_index: std::collections::BTreeMap<Shape, u32>,
+    /// Entries of views that no resource releases (constant buffer views
+    /// and views of placed memory kept as entries), oldest first, with the
+    /// generation each was made at: past [`ownerless_cap`] the oldest is
+    /// freed, so they cannot grow for the whole run.
+    ownerless: std::collections::VecDeque<(u32, u32)>,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -863,6 +868,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     free: Vec::new(),
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
+    ownerless: std::collections::VecDeque::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -949,6 +955,27 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     )
 }
 
+/// How many table entries of views without a resource are kept
+/// ([`Views::ownerless`]; `VICTORY_OWNERLESS_VIEWS=<n>`, 0 by default: all,
+/// as before; VIctory-NVIDIA keeps 1<<20). Once the shapes of placed views
+/// are full, every placed view the title writes becomes such an entry: kept
+/// for the run they took 16.7 GB after 70 minutes there. A descriptor names
+/// the view it was written with for a frame or a few, so the oldest of a
+/// million are long out of use.
+fn ownerless_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| std::env::var("VICTORY_OWNERLESS_VIEWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Whether views of placed buffers get shapes (`VICTORY_BUFFER_SHAPES=0`:
+/// not; they are then table entries, bounded by [`ownerless_cap`]). A
+/// shape holds the buffer's size, and the title places buffers of ever new
+/// sizes: 240,000 more shapes in five minutes of driving, for good.
+fn buffer_shapes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUFFER_SHAPES").is_none_or(|v| v != "0"))
+}
+
 /// The record words that name the view of placed memory at `address` with
 /// shape number `shape`.
 fn placed_words(shape: u32, address: u64) -> [u32; 2] {
@@ -966,6 +993,12 @@ impl Views {
             return None;
         }
         let at = self.shapes.len() as u32;
+        // Diagnostics: shapes grow by millions in a long drive; a run of
+        // new ones in a row, to see which words keep changing.
+        #[cfg(feature = "diagnostics")]
+        if (150_000..150_064).contains(&at) || (500_000..500_048).contains(&at) || (2_000_000..2_000_048).contains(&at) {
+            tracing::info!(at, unordered = shape.0, resource = ?shape.1, rest = ?shape.2, "a new shape of placed views");
+        }
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
         Some(at)
@@ -992,6 +1025,41 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
+        self.entry_kept(view, ownerless_cap())
+    }
+
+    /// [`entry`](Self::entry), keeping at most `cap` entries of views
+    /// without a resource (0: all). From VIctory-NVIDIA 89fd9361.
+    fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
+        let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+        let fresh = !self.index.contains_key(&view);
+        let words = self.entry_made(view);
+        if ownerless && fresh {
+            self.ownerless.push_back((words[0], words[1]));
+            while cap != 0 && self.ownerless.len() > cap {
+                let Some((i, generation)) = self.ownerless.pop_front() else { break };
+                self.free_ownerless(i, generation);
+            }
+        }
+        words
+    }
+
+    /// Frees entry `i` if it still holds the view it had at `generation`
+    /// (it may have been freed and made again for another view since): a
+    /// record naming it then reads as stale (no view).
+    fn free_ownerless(&mut self, i: u32, generation: u32) {
+        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+            return;
+        };
+        if current != generation || self.index.get(&view) != Some(&i) {
+            return;
+        }
+        self.index.remove(&view);
+        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        self.free.push(i);
+    }
+
+    fn entry_made(&mut self, view: View) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
@@ -1028,7 +1096,7 @@ fn words_for(view: View) -> [u32; 2] {
                     return words;
                 }
             }
-            View::Placed(unordered, resource, desc) => {
+            View::Placed(unordered, resource, desc) if resource[0] != 1 || buffer_shapes() => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
@@ -1161,7 +1229,22 @@ fn wait_for(resource: usize, handle: u64) {
         }
         slots.len() > MOST
     };
-    if many {
+    // A small texture written through unordered access alone may be taken
+    // from the heap by index only, by the programs that write it and those
+    // that read it: no list would ever name it, and the slot would wait for
+    // ever (`crate::resource::made_with_its_view`, VICTORY_UNORDERED_NOW_KB).
+    static UNORDERED_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = !many && crate::resource::made_with_its_view(resource as This);
+    if now {
+        let n = UNORDERED_NOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                n,
+                "host copies made for small unordered-access textures when their views were written into the view heap, since the start (VICTORY_UNORDERED_NOW_KB)"
+            );
+        }
+    }
+    if many || now {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
     } else if !crate::resource::host_waits(resource as This) {
@@ -1410,6 +1493,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = if placed_normal() { normal_placed(false, resource, desc) } else { (resource, desc) };
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1421,7 +1505,97 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = if placed_normal() { normal_placed(true, resource, desc) } else { (resource, desc) };
         record(handle, View::Placed(true, resource, desc));
+    }
+}
+
+/// Whether a placed view is kept without the bytes of its descriptions that
+/// no view reads ([`normal_placed`]; `VICTORY_PLACED_NORMAL=1`, off by
+/// default).
+fn placed_normal() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_NORMAL").is_some_and(|v| v == "1"))
+}
+
+/// A placed view's two descriptions with the words no view reads set to
+/// zero: the padding of the resource description (word 1, before the 64-bit
+/// alignment, and word 13, after the flags), the padding of a shader
+/// resource view's description (word 3: the union that follows starts on 8
+/// bytes), and the union's words past the member of the view's dimension, for
+/// shader resource and unordered access views alike (an unknown dimension
+/// keeps them all). Words 10 and on (the address and the console's own
+/// fields) are kept.
+///
+/// The title leaves those words as its stack held them, so the same view is a
+/// shape of its own nearly every time it is written (the shapes of placed
+/// views grew to millions in a long drive) and a record of its own, which the
+/// host takes for another view and makes its slot again. Done when the view is
+/// written, so both the shape and the record are the same for the same view.
+///
+/// From ProjectLeonida/mandy (`LEONIDA_PLACED_NORMAL`, on there), which has it
+/// from trustno1-coder/VIctory-NVIDIA 64d4931 (pull request 58, regiumlepidi).
+fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    resource[1] = 0;
+    resource[13] = 0;
+    // Where the union starts, and the words of it the dimension's member uses.
+    let (start, used) = if unordered {
+        // D3D12_UAV_DIMENSION: buffer, 1D, 1D array, 2D, 2D array, 2D MS, 2D MS array, 3D.
+        let used = match desc[1] {
+            1 => 7,
+            2 => 1,
+            3 => 3,
+            4 => 2,
+            5 => 4,
+            6 => 1,
+            7 => 2,
+            8 => 3,
+            _ => 8,
+        };
+        (2, used)
+    } else {
+        desc[3] = 0;
+        // D3D12_SRV_DIMENSION: buffer, 1D, 1D array, 2D, 2D array, 2D MS, 2D MS array, 3D,
+        // cube, cube array, acceleration structure.
+        let used = match desc[1] {
+            1 => 5,
+            2 => 3,
+            3 => 5,
+            4 => 4,
+            5 => 6,
+            6 => 1,
+            7 => 2,
+            8 => 3,
+            9 => 3,
+            10 => 5,
+            11 => 2,
+            _ => 6,
+        };
+        (4, used)
+    };
+    desc[(start + used).min(10)..10].fill(0);
+    (resource, desc)
+}
+
+#[cfg(test)]
+mod placed_normal_tests {
+    #[test]
+    fn padding_the_title_leaves_is_not_part_of_a_placed_view() {
+        // A raw buffer SRV: word 3 (padding) and word 9 (past the buffer member) differ.
+        let mut resource = [1u32; 14];
+        resource[1] = 0xdead;
+        resource[13] = 0xbeef;
+        let a = [39, 1, 0x1688, 537_752_016, 0, 0, 17, 0, 1, 13, 0x1000, 0xd, 0, 0, 0, 0];
+        let b = [39, 1, 0x1688, 12, 0, 0, 17, 0, 1, 99, 0x1000, 0xd, 0, 0, 0, 0];
+        let (ra, da) = super::normal_placed(false, resource, a);
+        let (_, db) = super::normal_placed(false, [1; 14], b);
+        assert_eq!(da, db);
+        assert_eq!((ra[1], ra[13]), (0, 0));
+        assert_eq!(da[10..12], [0x1000, 0xd], "the address is kept");
+        // A 2D texture UAV: mip and plane slices kept, the rest of the union cleared.
+        let uav = [28, 4, 3, 1, 7, 7, 7, 7, 7, 7, 0x2000, 0, 5, 0, 0, 0];
+        let (_, du) = super::normal_placed(true, [0; 14], uav);
+        assert_eq!(du, [28, 4, 3, 1, 0, 0, 0, 0, 0, 0, 0x2000, 0, 5, 0, 0, 0]);
     }
 }
 
@@ -1569,6 +1743,11 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    // Over the graphics heap's twin (`VICTORY_HEAP_TWIN`): noted.
+    #[cfg(windows)]
+    if placed {
+        crate::heap_twin::descriptor_heap(start, size);
+    }
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -1902,5 +2081,46 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+}
+
+#[cfg(test)]
+mod ownerless_tests {
+    use super::*;
+
+    /// Entries of views no resource releases stay under their cap: the
+    /// oldest go stale, the newest still name their views, entries are
+    /// reused rather than added, and views of resources are never dropped.
+    #[test]
+    fn ownerless_entries_are_capped() {
+        let mut views = Views {
+            list: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            shapes: Vec::new(),
+            shape_index: std::collections::BTreeMap::new(),
+            ownerless: std::collections::VecDeque::new(),
+        };
+        let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);
+        let named = |views: &Views, words: [u32; 2], view: &View| {
+            views.list.get(words[0] as usize).is_some_and(|(v, g)| *g == words[1] && v == view)
+        };
+        let words: Vec<[u32; 2]> = (0..10).map(|n| views.entry_kept(placed(n), 4)).collect();
+        assert_eq!(views.index.len(), 4, "four kept");
+        assert!(views.list.len() <= 5, "entries reused, not added: {}", views.list.len());
+        for n in 0..6 {
+            assert!(!named(&views, words[n], &placed(n as u32)), "entry {n} stale");
+        }
+        for n in 6..10 {
+            assert!(named(&views, words[n], &placed(n as u32)), "entry {n} kept");
+        }
+        assert_eq!(views.entry_kept(placed(9), 4), words[9]);
+        let shader = View::Shader(0x1234, None);
+        let kept = views.entry_kept(shader.clone(), 4);
+        for n in 10..40 {
+            views.entry_kept(placed(n), 4);
+        }
+        assert!(named(&views, kept, &shader));
     }
 }

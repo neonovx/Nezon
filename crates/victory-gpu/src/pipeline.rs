@@ -110,6 +110,13 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            // (diagnostics, `VICTORY_LOG_CS_NAMES=1`: each compute program's
+            // names in its container, by the hash the frame listings give)
+            #[cfg(feature = "diagnostics")]
+            if stage == "compute" && std::env::var_os("VICTORY_LOG_CS_NAMES").is_some_and(|v| v == "1") {
+                let names = crate::ambient::container_names(bytes);
+                tracing::info!(hash = &full.to_hex()[..16], names, "compute program");
+            }
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),

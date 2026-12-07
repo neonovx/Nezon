@@ -1,5 +1,8 @@
 import ctypes, sys
-dll = ctypes.WinDLL(r"F:\ProjectModding\Nsight\lib\x64\GFSDK_Aftermath_Lib.x64.dll")
+dll = ctypes.WinDLL(r"F:\ProjectModding\tools\Nsight\lib\x64\GFSDK_Aftermath_Lib.x64.dll")
+if len(sys.argv) < 2:
+    print("Aftermath DLL loaded; usage: python decode_aftermath.py <dump.nv-gpudmp> > dump.json", file=sys.stderr)
+    sys.exit(0)
 data = open(sys.argv[1], 'rb').read()
 dec = ctypes.c_void_p()
 r = dll.GFSDK_Aftermath_GpuCrashDump_CreateDecoder(0x21B, data, len(data), ctypes.byref(dec))

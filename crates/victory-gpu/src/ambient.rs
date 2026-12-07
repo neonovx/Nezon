@@ -81,6 +81,83 @@ pub(crate) enum Role {
     /// [`Role::Reflect`] is (`VICTORY_AMBIENT_REFLECT_GLASS=1`; after
     /// coastingVI's `Role::ReflectedAlpha`).
     ReflectGlass,
+    /// The temporal resolve of the glass layer's reflections
+    /// (`CS_TemporalResolve1_Alpha`, shader 34992f2b65a789a5; Darner's find):
+    /// it writes what see-through surfaces show as their reflection, after
+    /// [`Role::ReflectGlass`]'s hold has run, and builds it up from the
+    /// unheld sky over seconds (the glass door's fade to white after each
+    /// camera settle). Only with `VICTORY_GLASS_FIX` ([`glass_fix`]).
+    GlassResolve,
+}
+
+/// `VICTORY_GLASS_FIX` (off by default; only while the title's rays find
+/// nothing): what is done to [`Role::GlassResolve`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum GlassFix {
+    Off,
+    /// `skip`: the resolve does not run (as Darner has it with RT off); the
+    /// glass keeps no reflection of its own.
+    Skip,
+    /// `hold[:<multiple>]`: what it wrote is held to that multiple of the
+    /// ambient light around (0.5 if not given), as `hold_reflections` holds
+    /// the opaque surfaces' reflections.
+    Hold(f32),
+}
+
+fn parse_glass_fix(set: &str) -> GlassFix {
+    let set = set.trim().to_ascii_lowercase();
+    if set == "skip" {
+        return GlassFix::Skip;
+    }
+    match set.strip_prefix("hold") {
+        Some("") => GlassFix::Hold(0.5),
+        Some(rest) => rest
+            .strip_prefix(':')
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(GlassFix::Off, GlassFix::Hold),
+        None => GlassFix::Off,
+    }
+}
+
+pub(crate) fn glass_fix() -> GlassFix {
+    static SET: OnceLock<GlassFix> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = parse_glass_fix(&std::env::var("VICTORY_GLASS_FIX").unwrap_or_default());
+        if set != GlassFix::Off {
+            tracing::info!(?set, "glass reflections' temporal resolve (VICTORY_GLASS_FIX)");
+        }
+        set
+    })
+}
+
+/// `VICTORY_GLASS_TILES` (off by default; only while the title's rays find
+/// nothing): after [`Role::GlassResolve`], a tile of the glass reflections
+/// that many times darker than two or more of the tiles beside it takes
+/// their colour (`1`: 3). The tiles handed to rays stay dark without them:
+/// the black squares on glass table tops (results\visual-fix.md). 0: off.
+pub(crate) fn glass_tiles() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = parse_glass_tiles(&std::env::var("VICTORY_GLASS_TILES").unwrap_or_default());
+        if set > 0.0 {
+            tracing::info!(ratio = set, "dark tiles of the glass reflections filled (VICTORY_GLASS_TILES)");
+        }
+        set
+    })
+}
+
+fn parse_glass_tiles(set: &str) -> f32 {
+    match set.trim() {
+        "1" => 3.0,
+        v => v.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 1.0).unwrap_or(0.0),
+    }
+}
+
+/// Whether a dispatch of the program of `role` is left out
+/// (`VICTORY_GLASS_FIX=skip`, while the title's rays find nothing).
+pub(crate) fn skip_dispatch(role: Option<Role>) -> bool {
+    role == Some(Role::GlassResolve) && glass_fix() == GlassFix::Skip && !crate::pipeline::builder_runs()
 }
 
 /// The program's part in this, by its name in the container.
@@ -96,11 +173,38 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Reflect)
     } else if has(b"CS_DeferredFallbacksAlpha_SkyProbe") && reflect_glass() {
         Some(Role::ReflectGlass)
+    } else if has(b"CS_TemporalResolve1_Alpha") && (glass_fix() != GlassFix::Off || glass_tiles() > 0.0) {
+        Some(Role::GlassResolve)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
         None
     }
+}
+
+/// The program names (`CS_…`) in a container, for the diagnostics line.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn container_names(container: &[u8]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i + 3 < container.len() {
+        if &container[i..i + 3] == b"CS_" {
+            let end = container[i..]
+                .iter()
+                .position(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                .map_or(container.len(), |p| i + p);
+            if end - i > 5 {
+                let s = String::from_utf8_lossy(&container[i..end]).into_owned();
+                if !out.contains(&s) && out.len() < 6 {
+                    out.push(s);
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out.join(" ")
 }
 
 /// `CS_RayMiss_` and the eight hex digits of a variant's hash.
@@ -620,7 +724,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#if defined(RAISE) || defined(REFLECT)
+#if defined(RAISE) || defined(REFLECT) || defined(GLASS_TILES)
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -660,6 +764,54 @@ void hold_reflections(uint3 at : SV_DispatchThreadID) {
     if (has > cap) {
         light[p] = pack(seen_there * (cap / has));
     }
+}
+#endif
+
+#ifdef GLASS_TILES
+// The glass layer's resolved reflections (`Role::GlassResolve`, R9G9B9E5 as
+// R32_UINT). With rays off, the tiles the title hands to rays stay dark
+// (8x8 tiles of the half-size image, 16x16 here) among the sky probe's
+// tiles: black squares on glass table tops. A tile darker than `air` times
+// less than at least two of the four tiles beside it takes their colour,
+// nearer sides counting more (`VICTORY_GLASS_TILES`). One group a tile: its
+// own texels are read before any is written; a tile beside it may be being
+// filled meanwhile, which can only make that side brighter.
+groupshared float3 sums[5][256];
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void fill_tiles(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    int2 size = int2(width, height);
+    int2 p = int2(g.xy) * 16 + int2(t.xy);
+    bool inside = all(p < size);
+    sums[0][gi] = inside ? unpack(light[p]) : 0.0;
+    const int2 side[4] = { int2(-16, 0), int2(16, 0), int2(0, -16), int2(0, 16) };
+    for (uint s = 0; s < 4; s++) {
+        int2 q = p + side[s];
+        sums[s + 1][gi] = all(q >= 0) && all(q < size) ? unpack(light[q]) : 0.0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint n = 128; n > 0; n >>= 1) {
+        if (gi < n) {
+            for (uint k = 0; k < 5; k++) sums[k][gi] += sums[k][gi + n];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (!inside) return;
+    float mine = dot(sums[0][0], LUMA) / 256.0;
+    float3 fill = 0;
+    float weight = 0;
+    uint bright = 0;
+    for (uint s2 = 0; s2 < 4; s2++) {
+        float3 c = sums[s2 + 1][0] / 256.0;
+        if (dot(c, LUMA) > max(mine * air, 1e-4)) {
+            float d = s2 == 0 ? float(t.x) : s2 == 1 ? 15.0 - float(t.x) : s2 == 2 ? float(t.y) : 15.0 - float(t.y);
+            float w = 1.0 / (d + 1.0);
+            fill += w * c;
+            weight += w;
+            bright++;
+        }
+    }
+    if (bright >= 2) light[p] = pack(fill / weight);
 }
 #endif
 
@@ -804,6 +956,8 @@ struct Pass {
     reflect: ID3D12PipelineState,
     /// Only with `VICTORY_AMBIENT_REFLECT_GLASS=1`; one that does not build leaves the rest.
     reflect_glass: Option<ID3D12PipelineState>,
+    /// Only with `VICTORY_GLASS_TILES`; as above.
+    glass_tiles: Option<ID3D12PipelineState>,
     specular: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
@@ -844,6 +998,13 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     } else {
         None
     };
+    let glass_tiles = if glass_tiles() > 0.0 {
+        pipeline("GLASS_TILES", s!("fill_tiles"))
+            .inspect_err(|e| tracing::warn!(%e, "the glass reflections' tile fill did not build (VICTORY_GLASS_TILES)"))
+            .ok()
+    } else {
+        None
+    };
     let specular = pipeline("SPECULAR", s!("reflect_light"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
@@ -856,6 +1017,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         air,
         reflect,
         reflect_glass,
+        glass_tiles,
         specular,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
@@ -995,7 +1157,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         return false;
     }
     // With rays for reflections (`VICTORY_RT_PARTIAL`), what they found stays.
-    if matches!(role, Role::Miss | Role::Reflect | Role::ReflectGlass) && crate::pipeline::builder_runs() {
+    if matches!(role, Role::Miss | Role::Reflect | Role::ReflectGlass | Role::GlassResolve) && crate::pipeline::builder_runs() {
+        return false;
+    }
+    let glass_cap = match glass_fix() {
+        GlassFix::Hold(cap) => cap,
+        _ => 0.0,
+    };
+    let tiles = if role == Role::GlassResolve { pass.glass_tiles.as_ref() } else { None };
+    if role == Role::GlassResolve && glass_cap == 0.0 && tiles.is_none() {
         return false;
     }
     // The share of the estimate, and the constant (for reflections: the
@@ -1025,6 +1195,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     // (glass: the same cap, 0.5 when `VICTORY_AMBIENT_REFLECT` leaves it at 0)
     let reflect_cap = if role == Role::ReflectGlass && reflect_cap == 0.0 { 0.5 } else { reflect_cap };
+    // (the glass layer's resolve: its own cap)
+    let reflect_cap = if role == Role::GlassResolve { glass_cap } else { reflect_cap };
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -1045,7 +1217,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
     words[9] = most().to_bits();
-    words[10] = air_cap.to_bits();
+    // (the glass tiles' fill takes its ratio there)
+    words[10] = if role == Role::GlassResolve { glass_tiles() } else { air_cap }.to_bits();
     // (the miss program's pass takes the kept sky's most there)
     let sky_most = specular().map_or(1.0, |s| s.sky_most);
     words[11] = if role == Role::Miss { sky_most } else { reflect_cap }.to_bits();
@@ -1079,6 +1252,18 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Reflect => run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
+            Role::GlassResolve => {
+                if glass_cap > 0.0 {
+                    run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                }
+                // Twice: a dark tile among other dark ones has two bright
+                // sides only once those are filled (Neon's 2378 capture:
+                // 2,153 tiles the first time, 1,135 more the second).
+                if let Some(pso) = tiles {
+                    run(pso, views.size[0].div_ceil(16), views.size[1].div_ceil(16), 1);
+                    run(pso, views.size[0].div_ceil(16), views.size[1].div_ceil(16), 1);
+                }
+            }
             Role::ReflectGlass => match &pass.reflect_glass {
                 Some(pso) => run(pso, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
                 None => {}
@@ -1114,6 +1299,28 @@ mod tests {
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
         assert_eq!(parse("constant:nan"), Set::Off);
+    }
+
+    #[test]
+    fn glass_tiles_settings() {
+        assert_eq!(parse_glass_tiles(""), 0.0);
+        assert_eq!(parse_glass_tiles("0"), 0.0);
+        assert_eq!(parse_glass_tiles("1"), 3.0);
+        assert_eq!(parse_glass_tiles(" 5 "), 5.0);
+        assert_eq!(parse_glass_tiles("x"), 0.0);
+    }
+
+    #[test]
+    fn glass_fix_settings() {
+        assert_eq!(parse_glass_fix(""), GlassFix::Off);
+        assert_eq!(parse_glass_fix("0"), GlassFix::Off);
+        assert_eq!(parse_glass_fix("skip"), GlassFix::Skip);
+        assert_eq!(parse_glass_fix(" Skip "), GlassFix::Skip);
+        assert_eq!(parse_glass_fix("hold"), GlassFix::Hold(0.5));
+        assert_eq!(parse_glass_fix("hold:0.2"), GlassFix::Hold(0.2));
+        assert_eq!(parse_glass_fix("hold:x"), GlassFix::Off);
+        assert_eq!(parse_glass_fix("holder"), GlassFix::Off);
+        assert_eq!(role(b"..CS_TemporalResolve1_Alpha_68979fba_Wrapped.."), None);
     }
 
     #[test]

@@ -109,7 +109,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
-        || copy.grown.load(Relaxed)
+        || (copy.grown.load(Relaxed) && !crate::draw::grown_ahead())
         || copy.tiled.is_some()
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || !crate::pool::fresh(&copy.texture)
@@ -316,6 +316,13 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.note_held();
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        // A host copy that took the place of one with fewer levels
+        // (`VICTORY_GROWN_AHEAD=1`): the slots that show that one are made
+        // again at the next texture pass, as after a list's upload of it
+        // (`super::upload_from`).
+        if job.staging.first == job.staging.level0 && job.copy.grown.swap(false, Relaxed) {
+            crate::descriptor::host::levels_changed(job.staging.memory as u64);
+        }
     }
     for job in &jobs {
         let us = job.asked.elapsed().as_micros() as u64;

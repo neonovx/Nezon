@@ -926,6 +926,64 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Since the start, for the texture pass's line (`crate::host`, the meter):
+/// uploads staged here on the thread that records, of slots that show the
+/// texture by an earlier view (a host copy made again with more levels):
+/// count, microseconds, bytes; the same of the others; first uploads sent
+/// to the copy queue ([`crate::texture::ahead`]) and of them ones of such
+/// slots ([`grown_ahead`]); host copies asked for and their microseconds
+/// (where one is made); settles for free dynamic slots and their
+/// microseconds.
+pub(crate) static PASS_SPLIT: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+/// Whether a host copy made again with more levels (`crate::resource::want_level`)
+/// whose slot goes on showing the old one meanwhile is uploaded on the copy
+/// queue of first uploads ([`crate::texture::ahead`]), and the slot made from
+/// the new view once that has run (`VICTORY_GROWN_AHEAD=1`; off). Off, it is
+/// read, detiled and recorded here, on the thread that records the frame:
+/// while the title streams, such copies are several hundred a second.
+pub(crate) fn grown_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::texture::ahead::on() && std::env::var_os("VICTORY_GROWN_AHEAD").is_some_and(|v| v != "0")
+    })
+}
+
+/// Whether a want of free dynamic slots waits only until enough flights
+/// have landed to give them back (`VICTORY_SLOT_WAIT=1`; off), not for
+/// everything in the air ([`crate::host::settle_for_fence`]). While the
+/// title streams, the slots of the ~17 flights in the air run out up to
+/// 200 times a second and each wait was for all of them: 80 to 320 ms a
+/// second of such waits in the worst seconds, against 5 in the best.
+fn slot_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_WAIT").is_some_and(|v| v != "0"))
+}
+
+/// For want of free dynamic slots: waits for flights to land and asks
+/// `again` (timed); [`slot_wait`] says for how many.
+fn slots_after_wait(again: impl Fn() -> Option<u32>) -> Option<u32> {
+    let began = std::time::Instant::now();
+    let got = if slot_wait() {
+        loop {
+            if !crate::host::wait_one_landing() {
+                // Nothing in the air (or no relay): as before.
+                crate::host::settle_for_fence();
+                break again();
+            }
+            if let Some(first) = again() {
+                break Some(first);
+            }
+        }
+    } else {
+        crate::host::settle_for_fence();
+        again()
+    };
+    PASS_SPLIT[8].fetch_add(1, Ordering::Relaxed);
+    PASS_SPLIT[9].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    got
+}
+
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
@@ -2054,9 +2112,7 @@ impl State {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
             if writes {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(a, len, self.pipeline);
-                s.gpu_writes(list, a, len);
+                s.shader_writes(list, a, len, self.pipeline);
                 // No mark tells of these writes (`crate::marks::skip`).
                 crate::marks::root_writes(s.id());
             }
@@ -2094,10 +2150,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = host.dynamic(1).or_else(|| slots_after_wait(|| host.dynamic(1))) else {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -2168,10 +2221,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = host.dynamic(1).or_else(|| slots_after_wait(|| host.dynamic(1))) else {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -3084,7 +3134,13 @@ impl State {
                     continue;
                 }
             };
+            // A view over a texture the host copied into takes its levels
+            // from it first (`crate::texture::seed_later`, VICTORY_PLACED_COPIED).
+            crate::texture::seed_pending(list, resource);
+            let asked_copy = std::time::Instant::now();
             let texture = crate::resource::host_resource(resource);
+            PASS_SPLIT[6].fetch_add(1, Ordering::Relaxed);
+            PASS_SPLIT[7].fetch_add(asked_copy.elapsed().as_micros() as u64, Ordering::Relaxed);
             if crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -3142,7 +3198,10 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            // (`VICTORY_GROWN_AHEAD=1`: also a host copy made again with more
+            // levels, whose slot shows the old one until this has run.)
+            let grown = shows_other && grown_ahead();
+            let ahead = if (late || grown) && !tabled && texture.is_some_and(crate::pool::fresh) {
                 crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
             } else {
                 None
@@ -3154,6 +3213,8 @@ impl State {
                     host.texture_slot_show_ahead(job, index, handle);
                 }
                 if let Taken::New(job) = ahead {
+                    PASS_SPLIT[4].fetch_add(1, Ordering::Relaxed);
+                    PASS_SPLIT[5].fetch_add(u64::from(grown), Ordering::Relaxed);
                     crate::texture::ahead::send(job);
                 }
             }
@@ -3169,7 +3230,14 @@ impl State {
                 // (What was found mapped of it a moment ago is not asked
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
+                let staged_from = std::time::Instant::now();
                 readable(list, sampled.kind, view);
+                let us = staged_from.elapsed().as_micros() as u64;
+                let staged_bytes = crate::texture::staged(resource, false).map_or(0, |(bytes, _)| bytes);
+                let split = if shows_other { 0 } else { 2 };
+                PASS_SPLIT[split].fetch_add(1, Ordering::Relaxed);
+                PASS_SPLIT[split + 1].fetch_add(us, Ordering::Relaxed);
+                PASS_SPLIT[10 + split / 2].fetch_add(staged_bytes, Ordering::Relaxed);
                 crate::texture::PICKING.set(None);
             }
             // A failed or deferred staging allocation leaves this slot due.
@@ -3187,7 +3255,12 @@ impl State {
                 }
                 sync.publish.push((index, handle, key));
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
+            // (One whose upload went to the copy queue is made from its new
+            // view when that has run: `texture_slot_show_ahead` above.)
+            if shows_other
+                && ahead.is_none()
+                && let Some(handle) = heap.handle(index)
+            {
                 host.texture_slot_flip(list, index, handle);
             }
             if late && let Some(handle) = heap.handle(index) {
@@ -3358,6 +3431,10 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        // The glass layer's temporal resolve with `VICTORY_GLASS_FIX=skip`.
+        if crate::ambient::skip_dispatch(p.stages.first().and_then(|s| s.shader.ambient)) {
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -3484,6 +3561,8 @@ impl State {
             Role::Reflect => REFLECTIONS,
             Role::ReflectGlass => REFLECTIONS_GLASS,
             Role::Miss => MISS_LIGHT,
+            // (found by its format below: its one image it writes)
+            Role::GlassResolve => REFLECTIONS,
         };
         // Reject stencil-plane SRVs so Resolve/Miss never read stencil as depth
         // (port of VIctory-NVIDIA d226814, GPL-3.0-or-later).
@@ -3532,6 +3611,10 @@ impl State {
                 scan(ResourceType::Uav, &|d| {
                     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
                 })
+            }),
+            // The glass layer's reflections, R9G9B9E5 as R32_UINT.
+            Role::GlassResolve => scan(ResourceType::Uav, &|d| {
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 42
             }),
             _ => entry(ResourceType::Uav, at),
         };
@@ -3624,10 +3707,12 @@ impl State {
                 }
                 (Some(handle), [seen.Width as u32, seen.Height])
             }
-            Role::Radiance | Role::Air | Role::Reflect | Role::ReflectGlass => (None, [of.Width as u32, of.Height]),
+            Role::Radiance | Role::Air | Role::Reflect | Role::ReflectGlass | Role::GlassResolve => {
+                (None, [of.Width as u32, of.Height])
+            }
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if matches!(role, Role::Resolve | Role::Reflect) { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve | Role::Reflect | Role::GlassResolve) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         // (glass: R11G11B10_FLOAT or R16G16B16A16_FLOAT, either a float image)
         let format_ok = of.Format.0 == format || role == Role::ReflectGlass && of.Format.0 == 10;
@@ -4185,10 +4270,7 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
-            }) else {
+            let Some(first) = host.dynamic(n).or_else(|| slots_after_wait(|| host.dynamic(n))) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
@@ -4265,6 +4347,17 @@ impl State {
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         if let Some((buffer, gpu)) = constant_in_copy(list, address, size) {
+                            host.constant_at(index, &buffer, gpu, size);
+                            continue;
+                        }
+                        // Behind a copy at its place in this list that writes
+                        // it: done on the card here (`VICTORY_FILL_AT_PLACE`).
+                        if let Some((buffer, _, gpu)) = list.fill_at_place(
+                            address as usize,
+                            size as usize,
+                            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                            crate::host::FILL_TABLE,
+                        ) {
                             host.constant_at(index, &buffer, gpu, size);
                             continue;
                         }
@@ -4388,6 +4481,9 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if crate::streamline::hudless_wanted() {
+            self.before_shown_target(list, vertices == 3 && instances == 1);
+        }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -4402,11 +4498,18 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            let frontend = if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None };
+            if let Some(viewport) = frontend {
+                viewports(list, &[viewport]);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if frontend.is_some() {
+                viewports(list, &self.viewports);
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             list.note_work();
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -4422,6 +4525,81 @@ impl State {
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    }
+
+    /// With frame generation (`crate::streamline`), before a draw into one
+    /// colour target without depth: if the target is one the title presents,
+    /// the draw is told there, where the colour without the interface is
+    /// copied in front of the title's interface composite. `triangle`: one
+    /// triangle, one instance (the composite's shape). Only copies and
+    /// barriers are recorded; the target is moved back to a render target by
+    /// the draw's own preparation.
+    fn before_shown_target(&self, list: &HostList, triangle: bool) {
+        if self.depth != 0 {
+            return;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return;
+        };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if p.compute || p.mesh {
+            return;
+        }
+        crate::streamline::before_target_draw(list, target as This, p, triangle);
+    }
+
+    /// With a 1440p output (`VICTORY_NATIVE_1440P=1`, set by the runner when
+    /// it patches the image for it): the frontend's last triangle is drawn
+    /// in output pixels, but some screens project it against the legacy
+    /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
+    /// the projection lands on the 2560x1440 target. The scissor and target
+    /// stay 1440p. From DexNom's fork (`State::native_frontend_viewport`,
+    /// GPL-3.0-or-later).
+    fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"))
+            || self.depth != 0
+        {
+            return None;
+        }
+        let [viewport] = self.viewports.as_slice() else {
+            return None;
+        };
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+            return None;
+        }
+        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        if !pipeline.stages.iter().any(|stage| stage.shader.hash == "0602c2384acbb3b2")
+            || !pipeline.stages.iter().any(|stage| stage.shader.hash == "a78d088fa55aa495")
+        {
+            return None;
+        }
+        let Root::Table(table) = self.roots_ref(false).first()? else {
+            return None;
+        };
+        let View::Constant(address, 480) = crate::descriptor::view(table.checked_add(64)?)? else {
+            return None;
+        };
+        let mut matrix = [0u8; 64];
+        if !crate::host::read_into(address.checked_add(64)? as *const u8, &mut matrix) {
+            return None;
+        }
+        #[rustfmt::skip]
+        let legacy_projection: [f32; 16] = [
+            2.0 / 3840.0, 0.0, 0.0, 0.0,
+            0.0, -2.0 / 2160.0, 0.0, 0.0,
+            0.0, 0.0, -1.0, 0.0,
+            -1.0, 1.0, 0.0, 1.0,
+        ];
+        if !matrix.as_chunks::<4>().0.iter().zip(legacy_projection).all(|(word, expected)| f32::from_le_bytes(*word) == expected)
+        {
+            return None;
+        }
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("the frontend's legacy 4K projection drawn on the 1440p target"));
+        Some(D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..*viewport })
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
@@ -4498,6 +4676,9 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
+        if crate::streamline::hudless_wanted() {
+            self.before_shown_target(list, false);
+        }
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU).
         let lost = self.topology == RECTANGLES && !self.completes_rects();
@@ -5054,9 +5235,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
             if STORES.get() || !write_skip() {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(address, len, 0);
-                shadow.gpu_writes(list, address, len);
+                shadow.shader_writes(list, address, len, 0);
             } else {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -5071,6 +5250,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
+            crate::texture::seed_pending(list, *resource as This);
             let aliased = crate::resource::alias_of(*resource as This)
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
             if !aliased

@@ -384,8 +384,9 @@ enum Job {
     /// they run in.
     Run(usize, Vec<crate::list::Detached>, Vec<usize>),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
-    /// the parts of it are known when they are.
-    Lists(usize, Recordings),
+    /// the parts of it are known when they are. With the title's submission
+    /// count for the graphics heap's twin (`crate::heap_twin::stamp`; 0: none).
+    Lists(usize, Recordings, u64),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
@@ -417,7 +418,7 @@ impl Work for Job {
         match self {
             &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
-            Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
+            Job::Lists(_, lists, _) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
     }
@@ -427,10 +428,19 @@ impl Work for Job {
     }
 
     fn unfold(self) -> Vec<Self> {
-        let Job::Lists(queue, recordings) = self else {
+        let Job::Lists(queue, recordings, twin_seq) = self else {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
+        // When the title submitted them, for the graphics heap's twin (their
+        // host sides are there now that they are translated).
+        if twin_seq != 0 {
+            for &l in &lists {
+                if let Some(host) = crate::list::host_list(l) {
+                    host.twin_seq.store(twin_seq, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
         let jobs = jobs_of(queue as This, &lists);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
@@ -741,7 +751,9 @@ pub(super) fn submit(this: This, lists: &[This]) {
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-        LANE.push(queue, [Job::Lists(queue, recordings)]);
+        // (Read after `heap_twin::title_submits` counted this one: at least
+        // its count.)
+        LANE.push(queue, [Job::Lists(queue, recordings, crate::heap_twin::stamp())]);
         room(before + 1);
         return;
     }
