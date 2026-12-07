@@ -16,6 +16,18 @@ legally obtained copy of the game. The project is not affiliated with or
 endorsed by the game's developer, its publisher, or Microsoft. See
 [Assets and legal](#assets-and-legal).
 
+## Download
+
+The latest portable build is on the [Releases](https://github.com/neonovx/Nezon/releases) page:
+**[Nezon v1.0](https://github.com/neonovx/Nezon/releases/tag/v1.0)** (`nezon_release v1.0.rar`, about 207 MB).
+Unpack it anywhere and double-click `Launch Nezon.cmd`. The first time, it asks for the folder with
+your own dump. It holds the Play build (7a8d05c9 with the `unified` 2b2577b9 scripts), the
+launcher with hardware detection and a Game settings window, and the NVIDIA Streamline / DLSS
+runtime files. `SETUP.txt` inside it explains the rest. No game files are included.
+
+On an RTX 4090 with an i9-14900KF, the open world runs at about 30 fps with ray tracing off and
+about 19 fps with full ray tracing.
+
 ## Requirements
 
 - Windows 10 or 11, x64, a CPU with AVX2.
@@ -46,7 +58,7 @@ Other profiles:
 |---|---|---|
 | Play (default) | `cargo build --release --locked -p victory --features mimalloc` | `target\release\victory.exe` |
 | Diagnostics (frame stats, GPU markers, allocator counts) | `cargo build --locked --profile diag -p victory --features diagnostics` | `target\diag\victory.exe` |
-| DLSS / Frame Generation | check out the `dlss-framegen` branch, then the play build | `target\release\victory.exe` |
+| DLSS / Frame Generation | included in the play build, off unless `VICTORY_DLSS=1` / `VICTORY_FRAMEGEN=1` | `target\release\victory.exe` |
 
 `mimalloc` and `diagnostics` don't go together (diagnostics counts blocks with
 its own allocator).
@@ -67,6 +79,8 @@ Double-click `launcher\Launch.cmd`. It's a small WinForms window (nothing to
 install) over `scripts\play-nezon.ps1`:
 
 - **PLAY** runs `target\release\victory.exe` with the tuned preset (below).
+- **Ray tracing (full RT)** adds the full ray-tracing switches (`VICTORY_BVH_BUILDER`,
+  `VICTORY_PLACED_ORDER`, `VICTORY_ADAPTIVE`) to the preset. The choice is remembered.
 - **Save** is the save picker. "Your own save" plays your normal save folder as
   it is. Any other choice (a save from `tests.json`, a folder you browse to, a
   zip of save slots) is copied first and the copy is played, so the original is
@@ -91,20 +105,25 @@ powershell -ExecutionPolicy Bypass -File scripts\play-nezon.ps1 -Game 'D:\Games\
 
 | Parameter | Meaning |
 |---|---|
-| `-Preset coolfox` (default) / `none` | The tuned switch set below, or plain defaults |
+| `-Preset play` (default; `coolfox` is the old name) / `none` | The tuned switch set below, or plain defaults |
 | `-Console series-s` | Series S profile (default is Series X, 1440p inside) |
 | `-Cache <dir>` / `-Data <dir>` | Shader/pipeline cache and save folders |
 | `-NoWarm` | Skip the shader preload after a new build or driver |
 | `-Preload` | Preload shaders even when the build and driver haven't changed |
 | `-GpuMarkers` | Named ranges for Nsight Graphics (uses the diagnostics build) |
 
-On the first run of a new build or driver (or with `-Preload`) the game first
+On the first run of a new build, driver or switch set (RT off, full RT and Frame Generation each
+count as their own set), or with `-Preload`, the game first
 preloads shaders in its own process (`VICTORY_PRELOAD=1`): it translates every
 shader into the cache, then makes the pipelines earlier sessions drew with, so
-the driver's cache already holds them and the game stutters less. The window
+the driver's cache already holds them and the game stutters less.
+`scripts\early-seed.txt` adds about 5,400 pipelines known from RT-off and full-RT runs, so
+ray-traced launches don't build pipelines in game. New entries in it trigger one more preload. The window
 caption shows shader status while this runs (`VICTORY_SHADER_STATUS`).
 
-The log goes to `%TEMP%\ztrx.log`.
+The log goes to `%TEMP%\ztrx.log`. Run `scripts\watch-nezon.ps1` in a second window for live
+frame stats (fps, ms a frame, GPU wait and the running median) while the game plays. In game,
+F3 opens the stats panel.
 
 ## Switches
 
