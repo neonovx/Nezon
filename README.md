@@ -51,8 +51,10 @@ about 19 fps with full ray tracing.
 ```powershell
 git clone <this repository>
 cd Nezon
-# BCPack format tables (not tracked here): fetched from upstream VIctory and hash-checked
-powershell -ExecutionPolicy Bypass -File .\Initialize-FormatTables.ps1
+# BCPack format tables (not tracked here): the first build fetches them from upstream VIctory
+# and checks their hash (crates\victory-formats\build.rs runs Initialize-FormatTables.ps1).
+# To fetch them ahead of time or offline from a VIctory checkout:
+#   powershell -ExecutionPolicy Bypass -File .\Initialize-FormatTables.ps1 [-FromCheckout <path>]
 # The play build: release, mimalloc allocator
 cargo build --release --locked -p victory --features mimalloc
 ```
@@ -254,8 +256,8 @@ See [PROGRESS.md](PROGRESS.md) for what's done, what's being worked on, and what
   [docs/asset-policy.md](docs/asset-policy.md).
 - The one exception upstream VIctory makes is the BCPack format's constant
   tables (`crates/victory-formats/src/bcpack-tables.bin`). This repository
-  doesn't track it; `Initialize-FormatTables.ps1` fetches it from upstream
-  VIctory and checks its hash. The licence below does not cover it.
+  doesn't track it; `Initialize-FormatTables.ps1` (run by the build when the file is missing)
+  fetches it from upstream VIctory and checks its hash. The licence below does not cover it.
 - Logs, caches, shader caches, saves and pipeline books live outside the
   repository (`%LOCALAPPDATA%`, `%TEMP%`) and must stay there.
 - NVIDIA DLSS / Streamline binaries are not in the source tree. Get them from NVIDIA
