@@ -23,7 +23,12 @@ The latest portable build is on the [Releases](https://github.com/neonovx/Nezon/
 Unpack it anywhere and double-click `Launch Nezon.cmd`. The first time, it asks for the folder with
 your own dump. It holds the Play build (7a8d05c9 with the `unified` 2b2577b9 scripts), the
 launcher with hardware detection and a Game settings window, and the NVIDIA Streamline / DLSS
-runtime files. `SETUP.txt` inside it explains the rest. No game files are included.
+runtime files. `SETUP.txt` inside it explains the rest. No game files are included; the
+release does carry a pipeline-cache seed and saves made on the test PC.
+
+The release's launcher is the public version: no tests panel, and ray tracing, DLSS / Frame
+Generation and "Fresh copy each run" all start off. Save log and Open saved logs keep a copy of
+the game log for bug reports.
 
 On an RTX 4090 with an i9-14900KF, the open world runs at about 30 fps with ray tracing off and
 about 19 fps with full ray tracing.
@@ -80,7 +85,8 @@ install) over `scripts\play-nezon.ps1`:
 
 - **PLAY** runs `target\release\victory.exe` with the tuned preset (below).
 - **Ray tracing (full RT)** adds the full ray-tracing switches (`VICTORY_BVH_BUILDER`,
-  `VICTORY_PLACED_ORDER`, `VICTORY_ADAPTIVE`) to the preset. The choice is remembered.
+  `VICTORY_PLACED_ORDER`, `VICTORY_ADAPTIVE`) to the preset. The repo launcher remembers the
+  choice; the release launcher starts with it off.
 - **Save** is the save picker. "Your own save" plays your normal save folder as
   it is. Any other choice (a save from `tests.json`, a folder you browse to, a
   zip of save slots) is copied first and the copy is played, so the original is
@@ -90,8 +96,9 @@ install) over `scripts\play-nezon.ps1`:
   variables, arguments, and what to look for). **Copy as PowerShell** gives the
   same run as commands.
 - **Save log** keeps the run's log under `launcher\logs\` (git-ignored).
-- **DLSS Frame Generation** turns on when `tests.json`'s `framegen` entry points
-  at a DLSS build and a Streamline folder holding `sl.interposer.dll`.
+- **DLSS Frame Generation** (off unless ticked) runs the play build with DLSS Frame Generation
+  when `tests.json`'s `framegen` entry points at a Streamline folder holding
+  `sl.interposer.dll` (the release ships one in `streamline\`).
 - A lock file stops a launch while a benchmark or capture script is using the
   GPU, and the other way round.
 
@@ -159,7 +166,8 @@ play-nezon.ps1, bench.ps1 and shots.ps1). The main entries:
 | `VICTORY_LOADING_WINDOW` | 1 | Loading window while shaders preload |
 | `VICTORY_GPU_RO_SKIP`, `VICTORY_REFRESH_MEMO`, `VICTORY_MEMO_FINE` | 1, 2, 1 | Fewer title-memory refreshes |
 | `VICTORY_PLACED_NORMAL`, `VICTORY_PLACED_COPIED`, `VICTORY_UPLOAD_GUARD` | 1 | Placed views without padding, over host-written textures |
-| `VICTORY_TAKE_BLOCKS`, `VICTORY_WC_NO_BACK` | 1 | Write-watch block handling from the mandy fork || `VICTORY_LOG` | warn,victory_gpu::host=info | Quiet log plus one frame line every 5 s (read by `scripts\watch-nezon.ps1`) |
+| `VICTORY_TAKE_BLOCKS`, `VICTORY_WC_NO_BACK` | 1 | Write-watch block handling from the mandy fork |
+| `VICTORY_LOG` | warn,victory_gpu::host=info | Quiet log plus one frame line every 5 s (read by `scripts\watch-nezon.ps1`) |
 
 ### Notable fixes and features
 
@@ -224,13 +232,14 @@ architecture notes, the bug journal and findings.
 
 - `main`: the play tree (Nezon's `unified` line plus the launcher).
 - `unified`: the same line without the launcher merge.
-- `dlss-framegen`: DLSS and Frame Generation on top of `unified`.
+- `dlss-framegen`: the DLSS and Frame Generation work, now merged into `unified` (off by default).
+- `rt-preload`: shader preload per switch set and the early seed, now merged into `unified`.
 - `nezon-launcher`: the launcher's own history.
 - `fox-ports`: switches ported from foxhound v0.8.2 (all off; under test).
 - `pipeline-pieces`: pipelines built from loose pieces, from VIctory-NVIDIA-RT (off; under test).
 - `nv2-ports`: VMEM_ALIGN4 and DirectStorage staging fixes from VIctory-NVIDIA (off; under test).
 - `flam-ports`: constants heap read in place and ray-tracing arena fixes from VIctory-Flamingo-Drive (off; under test).
-- `ro-skip`: shader writes leave out GPU-read-only title memory (`VICTORY_GPU_RO_SKIP`, off; under test for the ray-tracing frame swings).
+- `ro-skip`: shader writes leave out GPU-read-only title memory (`VICTORY_GPU_RO_SKIP`), now merged into `unified` and on in the play preset.
 - `vchg-ports`: descriptor lease and root-view cache from the victory-changes build (off; under test).
 - `bside-ports`: full-RT fixes from Broadside-RT: demand-page limit, ambient for RT, BVH size answers (off; under test).
 - `rt-hw-clean`: hardware ray walks and memory serving from a Linux ray-tracing fork (off; tested and not adopted).
@@ -249,8 +258,9 @@ See [PROGRESS.md](PROGRESS.md) for what's done, what's being worked on, and what
   VIctory and checks its hash. The licence below does not cover it.
 - Logs, caches, shader caches, saves and pipeline books live outside the
   repository (`%LOCALAPPDATA%`, `%TEMP%`) and must stay there.
-- NVIDIA DLSS / Streamline binaries are not included. Get them from NVIDIA
-  under NVIDIA's licence.
+- NVIDIA DLSS / Streamline binaries are not in the source tree. Get them from NVIDIA
+  under NVIDIA's licence. The portable release ships NVIDIA's runtime DLLs with their
+  licence files.
 - Use this only with a copy of the game you own.
 
 ## Credits
