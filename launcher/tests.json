@@ -6,7 +6,7 @@
                     "parameters such as -Preset none, -Cache \u003cdir\u003e, -Data \u003cdir\u003e, -Console series-s),",
                     "look_for (what Neon should check), from (which thread asked), added (date).",
                     "Remove an entry once its result is in. Keep the file valid JSON (no trailing commas).",
-                    "saves: the Save drop-down (name, source folder or zip). The launcher plays a copy of each, never the source; nezon-*\\pristine folders and F:\\ProjectModding\\savefiles\\*.zip are also found by themselves."
+                    "saves: the Save drop-down (name, source folder or zip). The launcher plays a copy of each, never the source; nezon-*\\pristine folders and F:\\ProjectModding\\captures\\savefiles\\*.zip are also found by themselves."
                 ],
     "game":  "F:\\xboxgame1234\\game_scarlett_master.exe",
     "play":  {
@@ -20,8 +20,8 @@
                           ]
              },
     "framegen":  {
-                     "_note":  "DLSS Frame Generation, ported from VIctory-NVIDIA onto branch dlss-framegen (F:\\ProjectModding\\Nezon-dlss). The checkbox enables itself once exe exists and streamline_dir holds sl.interposer.dll (Streamline SDK v2.14.16 from NVIDIA GitHub). Point exe at target\\release\\victory.exe once the branch is merged into unified.",
-                     "exe":  "F:\\ProjectModding\\Nezon-dlss\\target\\release\\victory.exe",
+                     "_note":  "DLSS Frame Generation, ported from VIctory-NVIDIA, merged into unified 2026-12-05 (44e196bf, all off by default). The checkbox enables itself once exe exists and streamline_dir holds sl.interposer.dll (Streamline SDK v2.14.16 from NVIDIA GitHub).",
+                     "exe":  "target\\release\\victory.exe",
                      "streamline_dir":  "C:\\dev\\sdk\\streamline-sdk-v2.14.16\\bin\\x64",
                      "env":  {
                                  "VICTORY_DLSS":  "1",
@@ -29,10 +29,27 @@
                                  "VICTORY_FRAMEGEN":  "1",
                                  "VICTORY_THIN":  "1",
                                  "VICTORY_NATIVE_1440P":  "1",
+                                 "VICTORY_FRAMEGEN_SNAPSHOT":  "1",
                                  "VICTORY_LOG":  "info"
                              }
                  },
+    "raytracing":  {
+                       "_note":  "The 'Ray tracing (full RT)' checkbox: PLAY runs with these on top of the Play preset (BASELINE.md 'Opt-in': BVH_BUILDER + PLACED_ORDER, with ADAPTIVE). Unticked = the RT-off Play build. Add a switch here (e.g. VICTORY_FILL_AT_PLACE) to put it in the full-RT launch.",
+                       "env":  {
+                                   "VICTORY_BVH_BUILDER":  "1",
+                                   "VICTORY_PLACED_ORDER":  "1",
+                                   "VICTORY_ADAPTIVE":  "1"
+                               }
+                   },
     "saves":  [
+                  {
+                      "name":  "Chapter 1 - Boat Scene",
+                      "source":  "%LOCALAPPDATA%\\nezon-ch1-boat\\pristine"
+                  },
+                  {
+                      "name":  "Chapter 1 - Jason\u0027s House",
+                      "source":  "%LOCALAPPDATA%\\nezon-ch1-jason\\pristine"
+                  },
                   {
                       "name":  "Open world 70%",
                       "source":  "%LOCALAPPDATA%\\nezon-open\\pristine"
@@ -55,10 +72,143 @@
                   },
                   {
                       "name":  "Chapter 1 - Jason\u0027s House, slot on a copy of your save",
-                      "source":  "F:\\ProjectModding\\savefiles\\CHAPTER 1 - Jason\u0027s House.zip"
+                      "source":  "F:\\ProjectModding\\captures\\savefiles\\CHAPTER 1 - Jason\u0027s House.zip"
                   }
               ],
     "tests":  [
+                  {
+                      "name":  "Black sand C: fix on + game\u0027s own textures (AOT textures off)",
+                      "exe":  "F:\\ProjectModding\\targets\\target-revic\\diag\\victory.exe",
+                      "env":  {
+                                  "VICTORY_MESH_ONE_DIM":  "1",
+                                  "SCARLETT_AOT_TEXTURES":  "0",
+                                  "SCARLETT_SKIP_TEX_MAP":  "0",
+                                  "VICTORY_LOG":  "warn,victory_gpu::host=info"
+                              },
+                      "args":  [
+
+                               ],
+                      "look_for":  "Same save and beach spot as run B. The sand fix is on and the prebuilt texture shortcut is off (the game streams its own textures; loading may be slower). Do the rocks/shells on the sand still repeat as much as in B? Screenshot the same spot, close the game, and say whether it looks better, worse or the same as B.",
+                      "from":  "Badge sky tests thread (sand texture tiling)",
+                      "added":  "2026-12-02"
+                  },
+                  {
+                      "name":  "RenderDoc capture (F12): sand fix on, repeating sand texture",
+                      "exe":  "F:\\ProjectModding\\targets\\target-revic\\diag\\victory.exe",
+                      "renderdoc":  true,
+                      "env":  {
+                                  "VICTORY_MESH_ONE_DIM":  "1",
+                                  "VICTORY_LOG":  "warn,victory_gpu::host=info"
+                              },
+                      "args":  [
+
+                               ],
+                      "look_for":  "Same as run B (sand fix on), but under RenderDoc. Save \u0027Chapter 1 - Jason\u0027s House\u0027, load it in the game\u0027s menu, go to the beach where the rocks/shells repeat too much. Press F12 once or twice; the game freezes 10-60 s while the capture writes, wait until it moves before pressing again or quitting. Then close the game and tell Claude.",
+                      "from":  "Badge sky tests thread (sand texture tiling)",
+                      "added":  "2026-12-02"
+                  },
+                  {
+                      "name":  "RenderDoc capture (F12): glass glare + black spots",
+                      "exe":  "F:\\ProjectModding\\targets\\target-diagtools\\diag\\victory.exe",
+                      "renderdoc":  true,
+                      "env":  {
+                                  "VICTORY_LOG":  "warn,victory_gpu::host=info"
+                              },
+                      "args":  [
+
+                               ],
+                      "look_for":  "Diag build (unified 903a9e4f), Play preset, RT off, under RenderDoc. Pick \u0027Your own save\u0027 (or another) in Save above, then load the save yourself in the game\u0027s menu: nothing is pressed for you. Go to a spot: the Gone Fishing glass table (sky-white top with black squares), the fish tank, the badge card on the therapist\u0027s lanyard, black road markers, or black sand. Press F12 on the black spot; the game freezes 10-60 s while the capture writes, wait until it moves before pressing again or quitting. 2-3 presses per spot is plenty. Then close the game and tell Claude; captures land in F:\\ProjectModding\\captures\\rdcap\\\u003ctime\u003e_f12 (5-8 GB each).",
+                      "from":  "Badge sky tests thread",
+                      "added":  "2026-12-02"
+                  },
+                  {
+                      "name":  "Leak check drive (RAM leak fix on)",
+                      "exe":  "target\\leak-check\\victory.exe",
+                      "env":  {
+                                  "VICTORY_PLACED_NORMAL":  "1",
+                                  "VICTORY_LOG":  "warn,victory_gpu::host=info,victory_gpu::copystat=info"
+                              },
+                      "args":  [
+
+                               ],
+                      "look_for":  "Open world 70% save. Drive around normally for 20 minutes or more (longer is better), going to new areas. This is the diagnostics build, so it runs a little slower than Play. Watch for anything that looks new or wrong (missing or black objects, flickering textures). Afterwards close the game and send the log.",
+                      "from":  "Perf thread (RAM leak fix)",
+                      "added":  "2026-12-01"
+                  },
+                  {
+                      "name":  "mandy drive A: base (ports off)",
+                      "exe":  "F:\\ProjectModding\\worktrees\\Nezon-mandy\\bench\\mandy1.exe",
+                      "env":  {
+                                  "VICTORY_LOG":  "warn,victory_gpu::host=info"
+                              },
+                      "args":  [
+
+                               ],
+                      "look_for":  "Run A of 2. Open world 70% save. Drive the same kind of long route where travel freezes happen, about 4 minutes, and try to keep the route similar for both runs. Note the freezes you feel and the FPS in the title bar. Save the log afterwards. The first start compiles shaders for a minute (new exe).",
+                      "from":  "mandy review thread",
+                      "added":  "2026-12-01"
+                  },
+                  {
+                      "name":  "mandy drive B: ALIAS_LATER on (page mapping off the game\u0027s thread)",
+                      "exe":  "F:\\ProjectModding\\worktrees\\Nezon-mandy\\bench\\mandy1.exe",
+                      "env":  {
+                                  "VICTORY_ALIAS_LATER":  "1",
+                                  "VICTORY_LOG":  "warn,victory_gpu::host=info"
+                              },
+                      "args":  [
+
+                               ],
+                      "look_for":  "Run B of 2. Open world 70% save. Drive the same kind of long route where travel freezes happen, about 4 minutes, and try to keep the route similar for both runs. Note the freezes you feel and the FPS in the title bar. Save the log afterwards. Look also for anything wrong in the picture: textures missing, flashing or blocky.",
+                      "from":  "mandy review thread",
+                      "added":  "2026-12-01"
+                  },
+                  {
+                      "name":  "Full ray tracing + hardware ray walks (RTX cores)",
+                      "exe":  "F:\\ProjectModding\\archive\\Nezon-rt\\bench\\hwfix-rel.exe",
+                      "env":  {
+                                  "VICTORY_BVH_BUILDER":  "1",
+                                  "VICTORY_PLACED_ORDER":  "1",
+                                  "VICTORY_HW_RT":  "1",
+                                  "VICTORY_RAY_FLAT":  "drop",
+                                  "VICTORY_LOG":  "warn,victory_gpu::host=info,victory_gpu::rays=info"
+                              },
+                      "args":  [
+
+                               ],
+                      "look_for":  "Full ray tracing (real indirect light and shadows) with the card\u0027s RT cores doing the ray walks. The first start is slow (about a minute of ~1 fps while ray pipelines compile); after that it measured about 20% faster than plain full RT. Drive and walk for a few minutes. Check: lighting in interiors and shade, shadows, no black blocks or light leaking through walls, and the frame rate vs your memory of plain full RT. Save the log afterwards.",
+                      "from":  "Linux fork review thread (hardware RT)",
+                      "added":  "2026-11-30"
+                  },
+                  {
+                      "name":  "Long play (60+ min): RAM leak check, view-table cap on",
+                      "exe":  "F:\\ProjectModding\\archive\\Nezon-rt\\bench\\safe-diag.exe",
+                      "env":  {
+                                  "VICTORY_OWNERLESS_VIEWS":  "1048576",
+                                  "VICTORY_LOG":  "info"
+                              },
+                      "args":  [
+
+                               ],
+                      "look_for":  "Play normally for at least 60 minutes (driving and walking is fine; any save). This is a diagnostics build, so a little slower than Play. At the start and every ~15 minutes, note the RAM of victory.exe in Task Manager and whether the frame rate has dropped. The Linux fork found RAM climbing to 16.7 GB after 70 minutes with fps halved; this build caps that table. Save the log afterwards: lines with VICTORY_OWNERLESS_VIEWS show whether the cap kicked in.",
+                      "from":  "Linux fork review thread (RAM leak)",
+                      "added":  "2026-11-30"
+                  },
+                  {
+                      "name":  "Freeze recorder: one open-world drive (Series X)",
+                      "exe":  "target\\freeze-rec\\victory.exe",
+                      "env":  {
+                                  "VICTORY_TIMELINE":  "F:\\ProjectModding\\Nezon-perf\\freeze-rec\\drive.json",
+                                  "VICTORY_TIMELINE_AT":  "120",
+                                  "VICTORY_TIMELINE_ON_SLOW":  "250",
+                                  "VICTORY_LOG":  "info"
+                              },
+                      "args":  [
+
+                               ],
+                      "look_for":  "Open world 70% save. Drive the same kind of long route where travel freezes happen, about 5 minutes. This build is a little slower than Play because it records. Every freeze writes a file to F:\\ProjectModding\\Nezon-perf\\freeze-rec by itself, so you only need to save the log afterwards.",
+                      "from":  "Perf thread (travel freezes)",
+                      "added":  "2026-11-30"
+                  },
                   {
                       "name":  "Cafe scene: faces, cafe wall, glasses (reflect 0.5, glass off, upload-ahead off)",
                       "exe":  "target\\diag\\victory.exe",
@@ -90,13 +240,14 @@
                   },
                   {
                       "name":  "DLSS Frame Generation: first run (DLSS Quality, 1440p)",
-                      "exe":  "F:\\ProjectModding\\Nezon-dlss\\target\\release\\victory.exe",
+                      "exe":  "target\\release\\victory.exe",
                       "env":  {
                                   "VICTORY_DLSS":  "1",
                                   "VICTORY_DLSS_MODE":  "quality",
                                   "VICTORY_FRAMEGEN":  "1",
                                   "VICTORY_THIN":  "1",
                                   "VICTORY_NATIVE_1440P":  "1",
+                                 "VICTORY_FRAMEGEN_SNAPSHOT":  "1",
                                   "VICTORY_STREAMLINE_DIR":  "C:\\dev\\sdk\\streamline-sdk-v2.14.16\\bin\\x64",
                                   "VICTORY_LOG":  "info"
                               },
@@ -109,11 +260,12 @@
                   },
                   {
                       "name":  "Artifact hunt A: game\u0027s own FidelityFX path, no DLSS",
-                      "exe":  "F:\\ProjectModding\\Nezon-dlss\\target\\release\\victory.exe",
+                      "exe":  "target\\release\\victory.exe",
                       "env":  {
                                   "VICTORY_FSR_PATH":  "1",
                                   "VICTORY_DLSS_MODE":  "quality",
                                   "VICTORY_NATIVE_1440P":  "1",
+                                 "VICTORY_FRAMEGEN_SNAPSHOT":  "1",
                                   "VICTORY_LOG":  "info"
                               },
                       "args":  [
@@ -125,11 +277,12 @@
                   },
                   {
                       "name":  "Artifact hunt B: DLSS upscaling only, no frame gen",
-                      "exe":  "F:\\ProjectModding\\Nezon-dlss\\target\\release\\victory.exe",
+                      "exe":  "target\\release\\victory.exe",
                       "env":  {
                                   "VICTORY_DLSS":  "1",
                                   "VICTORY_DLSS_MODE":  "quality",
                                   "VICTORY_NATIVE_1440P":  "1",
+                                 "VICTORY_FRAMEGEN_SNAPSHOT":  "1",
                                   "VICTORY_THIN":  "1",
                                   "VICTORY_STREAMLINE_DIR":  "C:\\dev\\sdk\\streamline-sdk-v2.14.16\\bin\\x64",
                                   "VICTORY_LOG":  "info"
@@ -140,6 +293,19 @@
                       "look_for":  "Same save and spot. DLSS upscales but no frames are added. If the artifacts are here but not in test A, DLSS\u0027s inputs are off (smearing or trails behind moving things). If only the frame gen run has them, it is frame generation (doubled or warped edges when the camera turns).",
                       "from":  "DLSS port thread (artifact hunt)",
                       "added":  "2026-11-29"
+                  },
+                  {
+                      "name":  "Glass table black squares: fill on (visual-fix branch)",
+                      "exe":  "target\\release\\victory.exe",
+                      "env":  {
+                                  "VICTORY_GLASS_TILES":  "1"
+                              },
+                      "args":  [
+
+                               ],
+                      "look_for":  "Gone Fishing save: walk into the living room and look at the glass table (and the fish tank). The black square blocks in the table reflection should be gone or much fewer. Also check nothing new looks blocky or smeared on other glass, windows or water. Compare with the Main build at the same spot. RT off (the Play default).",
+                      "from":  "Merge black-sand fix and clear visual bugs",
+                      "added":  "2026-12-04"
                   }
               ]
 }

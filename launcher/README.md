@@ -4,7 +4,12 @@ Double-click `Launch.cmd`. It opens a small window over `scripts\play-nezon.ps1`
 (PowerShell WinForms, nothing to install).
 
 - **PLAY** runs the main build, `target\release\victory.exe` (unified, mimalloc),
-  with play-nezon.ps1's cool_fox preset.
+  with play-nezon.ps1's Play preset (scripts\play-preset.psd1).
+- **Ray tracing (full RT)** makes PLAY run full RT: the Play preset plus `VICTORY_BVH_BUILDER=1`,
+  `VICTORY_PLACED_ORDER=1` and `VICTORY_ADAPTIVE=1` (BASELINE.md "Opt-in"). The list is `raytracing.env`
+  in `tests.json` (the launcher falls back to those three without it). Unticked = the RT-off Play build.
+  Tests keep their own env. The choice is remembered in `%LOCALAPPDATA%\nezon-launcher\settings.json`.
+  The run's name, lock text and auto log name get "+ full RT".
 - **Tests** lists the runs other Claude threads want tried, from `tests.json`.
   Each shows its exe, variables, arguments and what to look for.
   **Copy as PowerShell** gives the same run as commands to paste.
@@ -22,6 +27,15 @@ Double-click `Launch.cmd`. It opens a small window over `scripts\play-nezon.ps1`
   here runs, `run-game.ps1` holds that lock, so benches wait for Neon to finish.
 - The run starts without the launcher's own `VICTORY_*` variables. A test's `env` wins
   over the preset, because play-nezon.ps1 only fills in variables that are not set.
+
+## RenderDoc capture tests
+
+A test with `"renderdoc": true` starts through `rd-game.ps1` instead of `run-game.ps1`. It runs the exe under
+RenderDoc (`rd_f12.py`, same injection as `scripts\rdcap.py`) with no frame/time trigger and no automatic key
+presses, so Neon loads the save in the game's menu and presses F12. Uses the Save choice, the test's env, and then
+the Play preset. Holds GAME_RUN.lock. Writes `F:\ProjectModding\captures\rdcap\<stamp>_f12` (5-8 GB per capture,
+env.txt, game log rd_f12.log). The game freezes 10-60 s per F12 while the capture writes. Quitting before it moves
+again leaves a corrupt .rdc.
 
 ## Adding a test (for Claude threads)
 
