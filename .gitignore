@@ -83,3 +83,10 @@ crates/victory-formats/src/bcpack-tables.bin
 /bench/*.log
 /bench/*.log.out
 /shots/
+
+# Local run output (bench runs, freeze recorder, build logs)
+/bench/
+/freeze-rec/
+/build_*.log
+# Launcher lives on the nezon-launcher branch
+/launcher/
