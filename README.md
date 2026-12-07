@@ -19,7 +19,7 @@ endorsed by the game's developer, its publisher, or Microsoft. See
 ## Download
 
 The latest portable build is on the [Releases](https://github.com/neonovx/Nezon/releases) page:
-**[Nezon v1.0](https://github.com/neonovx/Nezon/releases/tag/v1.0)** (`nezon_release v1.0.rar`, about 207 MB).
+**[Nezon v1.1](https://github.com/neonovx/Nezon/releases/tag/v1.1)** (`nezon_release v1.1.rar`, about 207 MB).
 Unpack it anywhere and double-click `Launch Nezon.cmd`. The first time, it asks for the folder with
 your own dump. It holds the Play build (7a8d05c9 with the `unified` 2b2577b9 scripts), the
 launcher with hardware detection and a Game settings window, and the NVIDIA Streamline / DLSS
